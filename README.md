@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chouwzi/PeerHost/releases"><img src="https://img.shields.io/badge/version-1.0.0-blue?style=flat-square" alt="Version" /></a>
+  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-1.0.0-blue?style=flat-square" alt="Version" /></a>
   <img src="https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/framework-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/tunnels-Cloudflare-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Tunnels" />
@@ -22,6 +22,42 @@
 ## Overview
 
 **PeerHost** is a distributed, hybrid peer-to-peer (P2P) hosting infrastructure engineered to eliminate the high cost of dedicated 24/7 game servers. By decoupling session coordination from heavy game server execution, PeerHost allows any player in a community to dynamically claim the host role, synchronize world state in real time, and route player traffic securely via **Cloudflare Tunnels** without requiring port forwarding or public IP exposure.
+
+---
+
+## System Requirements
+
+Hardware and runtime requirements are determined by PeerHost's architecture, which separates the lightweight FastAPI coordinator service from the Java-based Minecraft server process.
+
+### 1. Central Coordinator Server (VPS / Cloud Node)
+
+The coordinator server handles session locks, REST API routes, and world delta backups. It does **not** execute game logic or render chunks, making low-cost cloud instances sufficient.
+
+| Hardware Component | Minimum Requirement | Recommended Specification |
+| :--- | :--- | :--- |
+| **CPU Architecture** | 1 vCPU (x86_64 / ARM64) | 2 vCPUs |
+| **System Memory (RAM)** | 512 MB | 1 GB to 2 GB |
+| **Storage Capacity** | 5 GB (SSD) | 20 GB+ (SSD, depending on world size) |
+| **Network Upload/Download** | 20 Mbps bandwidth | 100 Mbps+ unmetered |
+| **Operating System** | Linux (Ubuntu 22.04 LTS / Debian 12) or Windows | Linux (Ubuntu 22.04 LTS) |
+| **Runtime Environment** | Python 3.11+ | Python 3.11+ with `uvicorn` & `SQLModel` |
+
+---
+
+### 2. Client Host Player (Game Server Execution Node)
+
+When a player claims the active host role, their local machine runs the Minecraft server engine (`server.jar`), the `cloudflared` TCP tunnel daemon, and the PeerHost sync engine.
+
+| Hardware Component | Minimum Requirement | Recommended Specification |
+| :--- | :--- | :--- |
+| **Processor (CPU)** | Quad-Core 3.0 GHz (e.g., Intel i5 8th Gen / Ryzen 5 2600) | Hexa-Core 3.5 GHz+ (e.g., Intel i5 12th Gen / Ryzen 5 5600X) |
+| **System Memory (RAM)** | **8 GB RAM** (4 GB allocated to Java heap `-Xmx4G`) | **16 GB RAM** (8 GB allocated to Java heap `-Xmx8G`) |
+| **Java Runtime Engine** | **JDK 17** (Required for Minecraft 1.20+) | **JDK 21 LTS** |
+| **Storage Media** | 10 GB High-Speed NVMe / SSD | 30 GB+ High-Speed NVMe |
+| **Network Upload Speed** | **10 Mbps** Upload (For 2–4 connected players) | **50 Mbps+** Upload (For 8+ connected players) |
+| **Operating System** | Windows 10/11 64-bit or Linux | Windows 11 64-bit |
+
+> **Note on Memory Allocation**: The Java heap size is configurable in `app/settings.json` via the `start_command` property (`java -Xms4G -Xmx4G -jar server.jar nogui`). Ensure the client machine has sufficient physical RAM to support both the Java heap and the operating system.
 
 ---
 
@@ -64,7 +100,7 @@ sequenceDiagram
 
 ## Client Quick Start (For Players)
 
-1. Download `PeerHost.exe` from the latest **[GitHub Releases](https://github.com/Chouwzi/PeerHost/releases)**.
+1. Download `PeerHost.exe` from the latest **[GitHub Releases](https://github.com/Chouwzi/PeerHost/releases/latest)**.
 2. Place `PeerHost.exe` in a dedicated local folder.
 3. Launch `PeerHost.exe` and enter your player username.
 4. Wait for automatic world synchronization.
@@ -73,11 +109,6 @@ sequenceDiagram
 ---
 
 ## Coordinator Server Setup (For Admins)
-
-### Requirements
-- **Python** 3.11+
-- **Java** JDK 17+ (for Minecraft server engine)
-- Cloudflare Domain & Account
 
 ### 1. Clone Repository & Install Dependencies
 ```bash

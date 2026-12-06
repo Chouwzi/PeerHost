@@ -1,0 +1,354 @@
+"""Single-source-of-truth Sync Policy and Client Distribution exclusion policies.
+
+All pattern comparisons normalize paths to POSIX form and apply Unicode case-folding
+(``str.casefold`` + ``fnmatch.fnmatchcase``) so policy enforcement is identical on
+case-sensitive POSIX and case-insensitive Windows NTFS filesystems.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from peerhost.shared.paths import PathTraversalError, normalize_rel_path
+
+DEFAULT_RESTRICTED_PATTERNS: tuple[str, ...] = (
+    "server.properties",
+    "permissions.json",
+    "ops.json",
+    "whitelist.json",
+    "banned-players.json",
+    "banned-ips.json",
+    "banned-*.json",
+    "eula.txt",
+    "server.jar",
+    "cert.pem",
+    "*.pem",
+    "*.key",
+    "config.yaml",
+    "cloudflared-tunnel/*.json",
+    "cloudflared-tunnel/config.yaml",
+    "meta/*",
+)
+
+DEFAULT_READONLY_PATTERNS: tuple[str, ...] = (
+    "cloudflared-tunnel/*",
+    "libraries/*",
+    "logs/*",
+    "versions/*",
+    "bundler/*",
+)
+
+DEFAULT_IGNORED_PATTERNS: tuple[str, ...] = (
+    "session.lock",
+    "*.tmp",
+    "*.log",
+    "*.lock",
+    "*.bak",
+    "*~",
+    "logs/*",
+    "crash-reports/*",
+    "__pycache__/*",
+    "desktop.ini",
+    ".DS_Store",
+    "Thumbs.db",
+)
+
+DEFAULT_USER_SAFE_PATTERNS: tuple[str, ...] = (
+    "options.txt",
+    "optionsof.txt",
+    "servers.dat",
+    "usercache.json",
+    "usernamecache.json",
+    "logs/*",
+    "crash-reports/*",
+    "debug/*",
+    "screenshots/*",
+    "saves/*",
+    "schematics/*",
+    "resourcepacks/*",
+    "shaderpacks/*",
+    "TLauncher*",
+    "skin_*",
+    ".auth/*",
+    "launcher_profiles.json",
+    "launcher_accounts.json",
+    "session.lock",
+    "libraries/*",
+    "versions/*",
+)
+
+# Host tunnel origin certificates and credential manifests that must never be
+# served in public/participant World manifests or unauthenticated downloads.
+DEFAULT_HOST_CREDENTIAL_PATTERNS: tuple[str, ...] = (
+    "cert.pem",
+    "*.pem",
+    "*.key",
+    "cloudflared-tunnel/config.yaml",
+    "cloudflared-tunnel/config.yml",
+    "cloudflared-tunnel/*.json",
+    "api_config.yaml",
+    "server_tunnel/*",
+)
+
+# Root-only credential filenames (avoids hiding unrelated nested mod configs
+# such as `plugins/MyPlugin/config.yaml` from World sync while still protecting
+# a top-level `config.yaml`).
+_ROOT_HOST_CREDENTIAL_NAMES: frozenset[str] = frozenset({"config.yaml", "config.yml"})
+
+DEFAULT_DIST_EXCLUDED_DIRS: tuple[str, ...] = (
+    "__pycache__",
+    ".git",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "world",
+    "logs",
+    "cache",
+    "runtime",
+    "dist",
+    "build",
+    "*.egg-info",
+)
+
+DEFAULT_DIST_EXCLUDED_FILES: tuple[str, ...] = (
+    "settings.json",
+    "launcher.py",
+    ".env",
+    ".env.*",
+    ".session_token",
+    "processes.json",
+    ".DS_Store",
+    "desktop.ini",
+    "Thumbs.db",
+)
+
+DEFAULT_DIST_EXCLUDED_GLOBS: tuple[str, ...] = (
+    "*.tmp",
+    "*.log",
+    "*.pyc",
+    "*.pyo",
+    "*.db",
+    "*.sqlite",
+    "*.sqlite*",
+    "*.pem",
+    "*.key",
+)
+
+
+def _dedupe_patterns(patterns: Iterable[str]) -> tuple[str, ...]:
+    """Deduplicate pattern strings case-insensitively while preserving order."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in patterns:
+        cleaned = raw.replace("\\", "/").strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+    return tuple(result)
+
+
+def _matches_any(folded_path: str, parts: list[str], patterns: tuple[str, ...]) -> bool:
+    """Case-folded match against full relative path, basename, and nested path suffixes."""
+    basename = parts[-1]
+    for raw_pattern in patterns:
+        pat = raw_pattern.casefold()
+        if "/" not in pat:
+            if fnmatch.fnmatchcase(folded_path, pat) or fnmatch.fnmatchcase(basename, pat):
+                return True
+        else:
+            if fnmatch.fnmatchcase(folded_path, pat):
+                return True
+            for idx in range(1, len(parts)):
+                suffix = "/".join(parts[idx:])
+                if fnmatch.fnmatchcase(suffix, pat):
+                    return True
+    return False
+
+
+def _prepare(rel_path: str) -> tuple[str, list[str]]:
+    normalized = normalize_rel_path(rel_path)
+    folded = normalized.casefold()
+    return folded, folded.split("/")
+
+
+@dataclass(frozen=True, slots=True)
+class SyncPolicy:
+    """Classification rules governing World file uploads, reverts, pruning, and manifests."""
+
+    restricted: tuple[str, ...] = DEFAULT_RESTRICTED_PATTERNS
+    readonly: tuple[str, ...] = DEFAULT_READONLY_PATTERNS
+    ignored: tuple[str, ...] = DEFAULT_IGNORED_PATTERNS
+    user_safe: tuple[str, ...] = DEFAULT_USER_SAFE_PATTERNS
+    host_credentials: tuple[str, ...] = DEFAULT_HOST_CREDENTIAL_PATTERNS
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "restricted", _dedupe_patterns(self.restricted))
+        object.__setattr__(self, "readonly", _dedupe_patterns(self.readonly))
+        object.__setattr__(self, "ignored", _dedupe_patterns(self.ignored))
+        object.__setattr__(self, "user_safe", _dedupe_patterns(self.user_safe))
+        object.__setattr__(self, "host_credentials", _dedupe_patterns(self.host_credentials))
+
+    def is_meta(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` sits inside or equals a ``meta`` segment."""
+        _, parts = _prepare(rel_path)
+        return "meta" in parts
+
+    def is_restricted(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` is server-owned and cannot be modified by a Host."""
+        folded, parts = _prepare(rel_path)
+        return _matches_any(folded, parts, self.restricted)
+
+    def is_readonly(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` is download-only infrastructure."""
+        folded, parts = _prepare(rel_path)
+        return _matches_any(folded, parts, self.readonly)
+
+    def is_ignored(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` is transient/ignored garbage or lock state."""
+        folded, parts = _prepare(rel_path)
+        return _matches_any(folded, parts, self.ignored)
+
+    def is_user_safe(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` is preserved locally during mirror-sync pruning."""
+        folded, parts = _prepare(rel_path)
+        return _matches_any(folded, parts, self.user_safe)
+
+    def is_host_credential_path(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` holds host Tunnel certificates or credentials."""
+        folded, parts = _prepare(rel_path)
+        if len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES:
+            return True
+        return _matches_any(folded, parts, self.host_credentials)
+
+    def can_upload(self, rel_path: str) -> tuple[bool, str | None]:
+        """Return ``(allowed, rejection_reason)`` for a Host uploading ``rel_path``."""
+        try:
+            normalized = normalize_rel_path(rel_path)
+        except PathTraversalError as exc:
+            return False, f"Invalid file path: {exc}"
+
+        folded = normalized.casefold()
+        parts = folded.split("/")
+        if "meta" in parts:
+            return False, f"Access to meta folder is restricted: '{normalized}'."
+        if (len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES) or _matches_any(
+            folded, parts, self.host_credentials
+        ):
+            return False, f"File '{normalized}' is a protected host credential."
+        if _matches_any(folded, parts, self.restricted):
+            return False, f"File '{normalized}' is restricted and cannot be modified by client."
+        if _matches_any(folded, parts, self.readonly):
+            return False, f"File '{normalized}' is read-only and cannot be uploaded by client."
+        if _matches_any(folded, parts, self.ignored):
+            return False, f"File '{normalized}' is ignored by server policy."
+        return True, None
+
+    def should_include_in_manifest(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` should appear in the World Manifest."""
+        try:
+            folded, parts = _prepare(rel_path)
+        except PathTraversalError:
+            return False
+        if "meta" in parts:
+            return False
+        if (len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES) or _matches_any(
+            folded, parts, self.host_credentials
+        ):
+            return False
+        return not _matches_any(folded, parts, self.ignored)
+
+    @classmethod
+    def from_server_config(cls, config: Mapping[str, Any] | Any) -> SyncPolicy:
+        """Build a :class:`SyncPolicy` from a mapping or config model.
+
+        Accepts a dict or ``WorldSyncConfigResponse``-like object and falls back to
+        module defaults for any omitted or ``None`` pattern list while always
+        preserving host credential exclusions.
+        """
+
+        def _extract(field_name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+            raw = (
+                config.get(field_name)
+                if isinstance(config, Mapping)
+                else getattr(config, field_name, None)
+            )
+            if raw is None:
+                return default
+            return _dedupe_patterns(raw)
+
+        return cls(
+            restricted=_extract("restricted", DEFAULT_RESTRICTED_PATTERNS),
+            readonly=_extract("readonly", DEFAULT_READONLY_PATTERNS),
+            ignored=_extract("ignored", DEFAULT_IGNORED_PATTERNS),
+            user_safe=_extract("user_safe", DEFAULT_USER_SAFE_PATTERNS),
+            host_credentials=DEFAULT_HOST_CREDENTIAL_PATTERNS,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DistributionPolicy:
+    """Shared path-segment and glob exclusions for Client Distribution manifests and downloads.
+
+    Matches directory exclusions against exact normalized path segments rather than
+    raw substrings so filenames like ``world_sync.py`` or ``catalogs.py`` remain
+    served while ``world/level.dat`` and ``logs/client.log`` are rejected identically
+    across manifest generation and file serving.
+    """
+
+    excluded_dirs: tuple[str, ...] = DEFAULT_DIST_EXCLUDED_DIRS
+    excluded_files: tuple[str, ...] = DEFAULT_DIST_EXCLUDED_FILES
+    excluded_globs: tuple[str, ...] = DEFAULT_DIST_EXCLUDED_GLOBS
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "excluded_dirs", _dedupe_patterns(self.excluded_dirs))
+        object.__setattr__(self, "excluded_files", _dedupe_patterns(self.excluded_files))
+        object.__setattr__(self, "excluded_globs", _dedupe_patterns(self.excluded_globs))
+
+    def is_excluded(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` is invalid or excluded from Client Distribution."""
+        try:
+            folded, parts = _prepare(rel_path)
+        except PathTraversalError:
+            return True
+
+        for segment in parts:
+            for dir_pat in self.excluded_dirs:
+                if fnmatch.fnmatchcase(segment, dir_pat.casefold()):
+                    return True
+
+        filename = parts[-1]
+        for file_pat in self.excluded_files:
+            if fnmatch.fnmatchcase(filename, file_pat.casefold()):
+                return True
+
+        return _matches_any(folded, parts, self.excluded_globs)
+
+    def is_allowed(self, rel_path: str) -> bool:
+        """Return ``True`` if ``rel_path`` may be published and served in Client Distribution."""
+        return not self.is_excluded(rel_path)
+
+
+DEFAULT_SYNC_POLICY: SyncPolicy = SyncPolicy()
+DEFAULT_DISTRIBUTION_POLICY: DistributionPolicy = DistributionPolicy()
+
+__all__ = [
+    "DEFAULT_DISTRIBUTION_POLICY",
+    "DEFAULT_DIST_EXCLUDED_DIRS",
+    "DEFAULT_DIST_EXCLUDED_FILES",
+    "DEFAULT_DIST_EXCLUDED_GLOBS",
+    "DEFAULT_HOST_CREDENTIAL_PATTERNS",
+    "DEFAULT_IGNORED_PATTERNS",
+    "DEFAULT_READONLY_PATTERNS",
+    "DEFAULT_RESTRICTED_PATTERNS",
+    "DEFAULT_SYNC_POLICY",
+    "DEFAULT_USER_SAFE_PATTERNS",
+    "DistributionPolicy",
+    "SyncPolicy",
+]

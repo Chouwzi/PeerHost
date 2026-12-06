@@ -1,0 +1,578 @@
+"""Cross-platform Minecraft Java server lifecycle manager with allowlisted JVM arguments.
+
+Security and reliability fixes over legacy ``client/services/game_server.py``:
+- Launches from structured ``WorldSyncConfigResponse`` fields (``jvm_min_memory``,
+  ``jvm_max_memory``, ``server_jar``) validated against strict regexes and
+  :func:`resolve_within` — never executes arbitrary unvalidated ``start_command``.
+- When ``allow_legacy_start_command=True`` is explicitly enabled, rejects shell
+  metacharacters, restricts executable basename to ``{"java", "java.exe"}``, and
+  validates every JVM argument against an explicit safe allowlist.
+- Resolves ``java`` cross-platform via :func:`executable_name` without blocking the loop.
+- Drains **both** ``stdout`` and ``stderr`` with :func:`drain_stream` to eliminate
+  pipe buffer deadlocks, and cancels both drain tasks cleanly on stop.
+- Always calls ``process_tracker.unregister("game_server")`` on both graceful stop
+  and forced kill.
+- Terminates process trees via :func:`terminate_process_tree` (zero ``shell=True``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import re
+import shlex
+import shutil
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import anyio
+
+from peerhost.shared.paths import executable_name, normalize_rel_path, resolve_within
+from peerhost.shared.process import ProcessTracker, drain_stream, terminate_process_tree
+from peerhost.shared.protocol import WorldSyncConfigResponse
+
+_default_logger = logging.getLogger(__name__)
+
+_WIN_CREATE_NO_WINDOW = 0x08000000
+_MEMORY_SPEC_RE = re.compile(r"^[0-9]+[MGmg]$")
+_SHELL_METACHAR_RE = re.compile(r"[;&|`$><\r\n\x00(){}]")
+_ALLOWED_JAVA_EXECUTABLES: frozenset[str] = frozenset({"java", "java.exe"})
+
+# Static allowlisted JVM flags (excludes -javaagent, -agentlib, -XX:OnError, -cp, etc.).
+_ALLOWED_STATIC_JVM_FLAGS: frozenset[str] = frozenset(
+    {
+        "-XX:+UseG1GC",
+        "-XX:+UseZGC",
+        "-XX:+ZGenerational",
+        "-XX:+ParallelRefProcEnabled",
+        "-XX:+UnlockExperimentalVMOptions",
+        "-XX:+DisableExplicitGC",
+        "-XX:+AlwaysPreTouch",
+        "-XX:+PerfDisableSharedMem",
+        "-XX:+UseStringDeduplication",
+        "-Dfile.encoding=UTF-8",
+        "-Dterminal.jline=false",
+        "-Dterminal.ansi=true",
+        "-server",
+    }
+)
+
+_ALLOWED_PARAM_JVM_FLAG_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^-Xm[sx][0-9]+[MGmg]$"),
+    re.compile(r"^-XX:MaxGCPauseMillis=[0-9]{1,5}$"),
+    re.compile(r"^-XX:G1NewSizePercent=[0-9]{1,3}$"),
+    re.compile(r"^-XX:G1MaxNewSizePercent=[0-9]{1,3}$"),
+    re.compile(r"^-XX:G1HeapRegionSize=[0-9]+[MGmg]$"),
+    re.compile(r"^-XX:G1ReservePercent=[0-9]{1,3}$"),
+    re.compile(r"^-XX:G1HeapWastePercent=[0-9]{1,3}$"),
+    re.compile(r"^-XX:G1MixedGCCountTarget=[0-9]{1,3}$"),
+    re.compile(r"^-XX:InitiatingHeapOccupancyPercent=[0-9]{1,3}$"),
+    re.compile(r"^-XX:G1MixedGCLiveThresholdPercent=[0-9]{1,3}$"),
+    re.compile(r"^-XX:G1RSetUpdatingPauseTimePercent=[0-9]{1,3}$"),
+    re.compile(r"^-XX:SurvivorRatio=[0-9]{1,3}$"),
+    re.compile(r"^-XX:MaxTenuringThreshold=[0-9]{1,3}$"),
+    re.compile(r"^-XX:ConcGCThreads=[0-9]{1,3}$"),
+    re.compile(r"^-XX:ParallelGCThreads=[0-9]{1,3}$"),
+)
+
+_ALLOWED_SERVER_ARGS: frozenset[str] = frozenset({"nogui", "--nogui"})
+_KEY_LOG_MARKERS: tuple[str, ...] = ("Done", "Stopping", "Saving", "Saved")
+
+
+class CommandValidationError(ValueError):
+    """Raised when a JVM memory value, server JAR path, or legacy command fails validation."""
+
+
+def validate_memory_spec(spec: str, *, field_name: str = "memory") -> str:
+    """Validate a JVM heap memory specification (e.g. ``'4G'``, ``'2048M'``)."""
+    if not isinstance(spec, str):
+        raise CommandValidationError(f"Invalid {field_name}: must be a string.")
+    cleaned = spec.strip()
+    if _MEMORY_SPEC_RE.fullmatch(cleaned) is None or int(cleaned[:-1]) <= 0:
+        raise CommandValidationError(
+            f"Invalid {field_name} {spec!r}: expected positive integer followed by M or G."
+        )
+    return cleaned.upper()
+
+
+def validate_server_jar(world_dir: Path, server_jar: str) -> str:
+    """Validate that ``server_jar`` resolves strictly inside ``world_dir`` as a ``.jar`` path.
+
+    Rejects control characters and leading ``@`` / ``-`` (both before and after path
+    normalization) to block OpenJDK ``@argfile`` expansion and CLI option injection.
+    """
+    if not isinstance(server_jar, str):
+        raise CommandValidationError("server_jar must be a non-empty relative path.")
+    if any(ch in server_jar for ch in ("\x00", "\r", "\n")):
+        raise CommandValidationError(
+            f"Unsafe server_jar path {server_jar!r}: contains forbidden control characters."
+        )
+    cleaned = server_jar.strip()
+    if not cleaned:
+        raise CommandValidationError("server_jar must be a non-empty relative path.")
+    if cleaned.startswith(("@", "-")):
+        raise CommandValidationError(
+            f"Unsafe server_jar path {server_jar!r}: must not start with '@' or '-'."
+        )
+    try:
+        normalized = normalize_rel_path(cleaned)
+        if normalized.startswith(("@", "-")):
+            raise CommandValidationError(
+                f"Unsafe server_jar path {server_jar!r}: must not start with '@' or '-'."
+            )
+        resolve_within(world_dir, normalized)
+    except CommandValidationError:
+        raise
+    except ValueError as exc:
+        raise CommandValidationError(f"Unsafe server_jar path {server_jar!r}: {exc}") from exc
+    if not normalized.casefold().endswith(".jar"):
+        raise CommandValidationError(f"Invalid server_jar {server_jar!r}: must end with '.jar'.")
+    return normalized
+
+
+def is_allowed_jvm_flag(flag: str) -> bool:
+    """Return ``True`` if ``flag`` matches the strict allowlist of safe JVM flags."""
+    if flag.startswith("@"):
+        return False
+    if flag in _ALLOWED_STATIC_JVM_FLAGS:
+        return True
+    for pattern in _ALLOWED_PARAM_JVM_FLAG_RES:
+        if pattern.fullmatch(flag) is not None:
+            if flag.startswith(("-Xms", "-Xmx")):
+                return int(flag[4:-1]) > 0
+            return True
+    return False
+
+
+def _ensure_no_argfile_tokens(argv: list[str]) -> list[str]:
+    """Defense-in-depth invariant ensuring no JVM or server argument triggers ``@argfile``."""
+    for arg in argv[1:]:
+        if arg.startswith("@"):
+            raise CommandValidationError(f"Disallowed '@argfile' argument in command: {arg!r}.")
+    return argv
+
+
+def _parse_legacy_start_command(
+    raw_command: str,
+    world_dir: Path,
+    java_executable: str,
+) -> list[str]:
+    if _SHELL_METACHAR_RE.search(raw_command):
+        raise CommandValidationError(
+            "Legacy start_command contains disallowed shell metacharacters."
+        )
+    try:
+        tokens = shlex.split(raw_command, posix=(sys.platform != "win32"))
+    except ValueError as exc:
+        raise CommandValidationError(f"Unable to parse legacy start_command: {exc}") from exc
+
+    if sys.platform == "win32":
+        tokens = [tok.strip('"') for tok in tokens]
+    if not tokens:
+        raise CommandValidationError("Legacy start_command must not be empty.")
+
+    exe_name = Path(tokens[0]).name.casefold()
+    if exe_name not in _ALLOWED_JAVA_EXECUTABLES:
+        raise CommandValidationError(
+            f"Legacy start_command executable {tokens[0]!r} is not allowed; expected java."
+        )
+
+    validated_args: list[str] = [java_executable]
+    saw_jar = False
+    saw_disable_argfiles = False
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok.startswith("@"):
+            raise CommandValidationError(
+                f"Disallowed '@argfile' token in legacy start_command: {tok!r}."
+            )
+        if tok == "--disable-@files" and not saw_jar:
+            if not saw_disable_argfiles:
+                validated_args.append(tok)
+                saw_disable_argfiles = True
+            idx += 1
+            continue
+        if tok == "-jar":
+            if saw_jar:
+                raise CommandValidationError("Duplicate '-jar' flag in legacy start_command.")
+            if idx + 1 >= len(tokens):
+                raise CommandValidationError("Missing JAR path after '-jar' in start_command.")
+            jar_rel = validate_server_jar(world_dir, tokens[idx + 1])
+            if not saw_disable_argfiles:
+                validated_args.append("--disable-@files")
+                saw_disable_argfiles = True
+            validated_args.extend(["-jar", jar_rel])
+            saw_jar = True
+            idx += 2
+            continue
+        if not saw_jar:
+            if not is_allowed_jvm_flag(tok):
+                raise CommandValidationError(
+                    f"Disallowed JVM flag in legacy start_command: {tok!r}."
+                )
+            validated_args.append(tok)
+        else:
+            if tok not in _ALLOWED_SERVER_ARGS:
+                raise CommandValidationError(
+                    f"Disallowed server argument in legacy start_command: {tok!r}."
+                )
+            validated_args.append(tok)
+        idx += 1
+
+    if not saw_jar:
+        raise CommandValidationError("Legacy start_command must specify '-jar <server.jar>'.")
+    return _ensure_no_argfile_tokens(validated_args)
+
+
+def build_java_command(
+    config: WorldSyncConfigResponse,
+    world_dir: Path,
+    java_executable: str,
+    *,
+    allow_legacy_start_command: bool = False,
+    extra_jvm_flags: Sequence[str] = (),
+) -> list[str]:
+    """Build a safe ``argv`` list for starting the Minecraft Java server.
+
+    By default, ignores ``config.start_command`` and constructs the command strictly
+    from ``jvm_min_memory``, ``jvm_max_memory``, and ``server_jar``. Always emits
+    ``--disable-@files`` before ``-jar`` and forbids ``@``-prefixed arguments so
+    OpenJDK cannot expand ``@argfile`` option files. Only inspects
+    ``config.start_command`` when ``allow_legacy_start_command=True`` (still enforcing
+    shell-metacharacter rejection, ``java`` allowlist, flag allowlist, and
+    :func:`resolve_within` on the JAR path).
+    """
+    if not java_executable or any(ch in java_executable for ch in ("\x00", "\r", "\n")):
+        raise CommandValidationError("Invalid java executable path.")
+
+    if allow_legacy_start_command and config.start_command and config.start_command.strip():
+        return _parse_legacy_start_command(config.start_command.strip(), world_dir, java_executable)
+
+    min_mem = validate_memory_spec(config.jvm_min_memory, field_name="jvm_min_memory")
+    max_mem = validate_memory_spec(config.jvm_max_memory, field_name="jvm_max_memory")
+    jar_rel = validate_server_jar(world_dir, config.server_jar)
+
+    safe_flags: list[str] = []
+    for flag in extra_jvm_flags:
+        if not is_allowed_jvm_flag(flag):
+            raise CommandValidationError(f"Disallowed JVM flag: {flag!r}.")
+        safe_flags.append(flag)
+
+    return _ensure_no_argfile_tokens(
+        [
+            java_executable,
+            f"-Xms{min_mem}",
+            f"-Xmx{max_mem}",
+            *safe_flags,
+            "--disable-@files",
+            "-jar",
+            jar_rel,
+            "nogui",
+        ]
+    )
+
+
+async def verify_java_executable(java_path: str, *, timeout: float = 10.0) -> bool:
+    """Return ``True`` if ``java_path -version`` executes cleanly off-blocking."""
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = _WIN_CREATE_NO_WINDOW
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            java_path,
+            "-version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            **kwargs,
+        )
+    except OSError:
+        return False
+
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        if proc.pid:
+            await anyio.to_thread.run_sync(terminate_process_tree, proc.pid)
+        return False
+    return proc.returncode == 0 or "version" in stderr.decode("utf-8", errors="ignore").lower()
+
+
+async def resolve_java_executable(
+    runtime_dir: Path,
+    *,
+    verify: bool = True,
+    log: logging.Logger | None = None,
+) -> str:
+    """Resolve the Java runtime executable cross-platform.
+
+    Priority:
+    1. System ``java`` when ``<runtime_dir>/.use_system_java`` marker exists and works.
+    2. Portable ``<runtime_dir>/java/bin/<java[.exe]>`` if present and executable.
+    3. Fallback to system ``java`` on ``PATH``.
+    """
+    active_log = log or _default_logger
+    java_name = executable_name("java")
+    marker = runtime_dir / ".use_system_java"
+    portable = runtime_dir / "java" / "bin" / java_name
+    system_java = shutil.which(java_name) or shutil.which("java")
+
+    if marker.is_file() and system_java:
+        if not verify or await verify_java_executable(system_java):
+            active_log.info("[GameServer] Using system Java: %s", system_java)
+            return system_java
+        active_log.warning(
+            "[GameServer] .use_system_java exists but system Java verification failed."
+        )
+
+    if portable.is_file():
+        portable_str = str(portable.resolve())
+        if not verify or await verify_java_executable(portable_str):
+            active_log.info("[GameServer] Using portable Java: %s", portable_str)
+            return portable_str
+        active_log.warning("[GameServer] Portable Java verification failed: %s", portable_str)
+
+    if system_java and (not verify or await verify_java_executable(system_java)):
+        active_log.info("[GameServer] Falling back to system Java: %s", system_java)
+        return system_java
+
+    raise FileNotFoundError(
+        f"No working Java executable found (checked {portable} and system PATH)."
+    )
+
+
+class GameServerManager:
+    """Manages the local Minecraft server subprocess lifecycle cleanly across platforms."""
+
+    def __init__(
+        self,
+        world_dir: Path,
+        *,
+        runtime_dir: Path | None = None,
+        process_tracker: ProcessTracker | None = None,
+        allow_legacy_start_command: bool = False,
+        on_log_line: Callable[[str, bool], None] | None = None,
+        on_ready: Callable[[], None] | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self._world_dir = world_dir.resolve()
+        self._runtime_dir = (
+            runtime_dir.resolve() if runtime_dir is not None else self._world_dir.parent / "runtime"
+        )
+        self._process_tracker = process_tracker
+        self._allow_legacy_start_command = allow_legacy_start_command
+        self._on_log_line = on_log_line
+        self._on_ready = on_ready
+        self._log = logger or _default_logger
+
+        self._process: asyncio.subprocess.Process | None = None
+        self._stdout_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._last_config: WorldSyncConfigResponse | None = None
+
+        self.server_ready = asyncio.Event()
+        self.world_saved = asyncio.Event()
+
+    @property
+    def world_dir(self) -> Path:
+        """Resolved Minecraft working directory."""
+        return self._world_dir
+
+    @property
+    def pid(self) -> int | None:
+        """Current server PID if running or recently started."""
+        return self._process.pid if self._process is not None else None
+
+    @property
+    def last_config(self) -> WorldSyncConfigResponse | None:
+        """Last :class:`WorldSyncConfigResponse` used to launch the server."""
+        return self._last_config
+
+    def is_running(self) -> bool:
+        """Return ``True`` if the managed Java process is currently alive."""
+        return self._process is not None and self._process.returncode is None
+
+    async def start(
+        self,
+        config: WorldSyncConfigResponse,
+        *,
+        java_executable: str | None = None,
+        extra_jvm_flags: Sequence[str] = (),
+    ) -> bool:
+        """Launch the Minecraft server using validated structured (or opt-in legacy) args."""
+        if self.is_running():
+            self._log.warning("[GameServer] Server is already running.")
+            return True
+
+        java_exe = (
+            java_executable
+            if java_executable is not None
+            else await resolve_java_executable(self._runtime_dir, log=self._log)
+        )
+        cmd_args = build_java_command(
+            config,
+            self._world_dir,
+            java_exe,
+            allow_legacy_start_command=self._allow_legacy_start_command,
+            extra_jvm_flags=extra_jvm_flags,
+        )
+        self._last_config = config
+
+        kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = _WIN_CREATE_NO_WINDOW
+
+        await anyio.to_thread.run_sync(lambda: self._world_dir.mkdir(parents=True, exist_ok=True))
+        self._log.debug("[GameServer] Launching: %s", cmd_args)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd_args,
+            cwd=str(self._world_dir),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.PIPE,
+            **kwargs,
+        )
+        self._process = proc
+        self.server_ready.clear()
+        self.world_saved.clear()
+
+        if self._process_tracker is not None and proc.pid:
+            self._process_tracker.register("game_server", proc.pid, executable_name("java"))
+
+        self._stdout_task = asyncio.create_task(
+            drain_stream(proc.stdout, self._handle_stdout_line),
+            name="peerhost-game-server-stdout",
+        )
+        self._stderr_task = asyncio.create_task(
+            drain_stream(proc.stderr, self._handle_stderr_line),
+            name="peerhost-game-server-stderr",
+        )
+        self._log.info("[GameServer] Started Minecraft server (PID: %s).", proc.pid)
+        return True
+
+    async def send_command(self, command: str) -> bool:
+        """Send a single-line console command to the running Minecraft server's ``stdin``."""
+        if not self.is_running() or self._process is None or self._process.stdin is None:
+            return False
+        cleaned = command.strip()
+        if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+            raise ValueError("Server console command must be a non-empty single line.")
+        try:
+            self._process.stdin.write((cleaned + "\n").encode("utf-8"))
+            await self._process.stdin.drain()
+            return True
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            self._log.warning("[GameServer] Failed sending command: %s", exc)
+            return False
+
+    async def stop(self, *, save_timeout: float = 15.0, exit_timeout: float = 15.0) -> None:
+        """Gracefully stop the Minecraft server, falling back to tree kill on timeout.
+
+        Always cancels both ``stdout`` and ``stderr`` drain tasks and always unregisters
+        ``"game_server"`` from :class:`ProcessTracker`.
+        """
+        proc = self._process
+        if proc is None:
+            return
+
+        self._log.info("[GameServer] Stopping Minecraft server (PID: %s)...", proc.pid)
+        try:
+            if proc.returncode is None:
+                if proc.stdin is not None:
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
+                        proc.stdin.write(b"stop\n")
+                        await proc.stdin.drain()
+
+                if self.server_ready.is_set():
+                    try:
+                        await asyncio.wait_for(self.world_saved.wait(), timeout=save_timeout)
+                        self._log.info("[GameServer] World save confirmation received.")
+                    except TimeoutError:
+                        self._log.warning(
+                            "[GameServer] Timed out waiting for world save confirmation; "
+                            "waiting for process exit."
+                        )
+
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=exit_timeout)
+                    self._log.info("[GameServer] Server stopped gracefully.")
+                except TimeoutError:
+                    self._log.warning("[GameServer] Graceful shutdown timed out; terminating tree.")
+                    await anyio.to_thread.run_sync(self.force_kill_sync)
+        except OSError as exc:
+            self._log.error("[GameServer] Shutdown error: %s", exc)
+            await anyio.to_thread.run_sync(self.force_kill_sync)
+        finally:
+            await self._cancel_drains()
+            if self._process_tracker is not None:
+                self._process_tracker.unregister("game_server")
+            self._process = None
+
+    def force_kill_sync(self, *, timeout: float = 5.0) -> None:
+        """Synchronously terminate the server process tree without ``shell=True``."""
+        proc = self._process
+        try:
+            if proc is not None and proc.pid and proc.returncode is None:
+                terminate_process_tree(proc.pid, timeout=timeout)
+                self._log.warning(
+                    "[GameServer] Force-killed server process tree (PID: %s).",
+                    proc.pid,
+                )
+        finally:
+            if self._process_tracker is not None:
+                self._process_tracker.unregister("game_server")
+            self._process = None
+
+    async def _cancel_drains(self) -> None:
+        tasks = [t for t in (self._stdout_task, self._stderr_task) if t is not None]
+        self._stdout_task = None
+        self._stderr_task = None
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _handle_stdout_line(self, line: str) -> None:
+        stripped = line.strip()
+        if not stripped:
+            return
+        if any(marker in stripped for marker in _KEY_LOG_MARKERS):
+            self._log.info("[Minecraft] %s", stripped)
+        else:
+            self._log.debug("[Minecraft] %s", stripped)
+
+        if self._on_log_line is not None:
+            self._on_log_line(stripped, False)
+
+        if "Done" in stripped and "For help, type" in stripped and not self.server_ready.is_set():
+            self.server_ready.set()
+            self._log.info("[GameServer] Minecraft server is ready for connections.")
+            if self._on_ready is not None:
+                self._on_ready()
+
+        if "All dimensions are saved" in stripped:
+            self.world_saved.set()
+
+    def _handle_stderr_line(self, line: str) -> None:
+        stripped = line.strip()
+        if not stripped:
+            return
+        self._log.warning("[Minecraft:stderr] %s", stripped)
+        if self._on_log_line is not None:
+            self._on_log_line(stripped, True)
+
+
+__all__ = [
+    "CommandValidationError",
+    "GameServerManager",
+    "build_java_command",
+    "is_allowed_jvm_flag",
+    "resolve_java_executable",
+    "validate_memory_spec",
+    "validate_server_jar",
+    "verify_java_executable",
+]

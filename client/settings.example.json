@@ -1,0 +1,6 @@
+{
+  "server_url": "https://your-peerhost-server.example.com",
+  "host_id": "",
+  "watch_dir": "./world",
+  "debug": false
+}

@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from peerhost.server.api.deps import (
+    check_download_rate_limit,
     check_rate_limit,
     get_distribution_store,
     require_read_auth,
@@ -44,28 +45,24 @@ async def get_client_manifest(
 @router.get(
     f"{ROUTE_CLIENT_FILES}/{{file_path:path}}",
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_read_auth)],
+    dependencies=[
+        Depends(check_download_rate_limit("client_download")),
+        Depends(require_read_auth),
+    ],
 )
 async def get_client_file(
     file_path: str,
     dist_store: Annotated[ClientDistributionStore, Depends(get_distribution_store)],
 ) -> StreamingResponse:
     """Stream an allowlisted file from the Client Distribution bundle."""
-    resolved = dist_store.resolve_file(file_path)
-    if resolved is None:
+    opened = dist_store.open_file(file_path)
+    if opened is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found or access denied.",
         )
 
-    try:
-        size = resolved.stat().st_size
-    except OSError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="File not found or access denied.",
-        ) from exc
-
+    resolved, size = opened
     return stream_file_response(resolved, size)
 
 
@@ -73,7 +70,10 @@ async def get_client_file(
     ROUTE_LAUNCHER_SOURCE,
     status_code=status.HTTP_200_OK,
     response_class=PlainTextResponse,
-    dependencies=[Depends(require_read_auth)],
+    dependencies=[
+        Depends(check_rate_limit("launcher_source")),
+        Depends(require_read_auth),
+    ],
 )
 async def get_launcher_source(
     dist_store: Annotated[ClientDistributionStore, Depends(get_distribution_store)],

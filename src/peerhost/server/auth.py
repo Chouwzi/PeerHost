@@ -173,9 +173,19 @@ class TokenService:
     @staticmethod
     def verify_api_key(provided: str | None, expected: str) -> bool:
         """Compare a caller-supplied API key with the configured secret in constant time."""
-        if not provided or not expected:
+        if (
+            not isinstance(provided, str)
+            or not isinstance(expected, str)
+            or not provided
+            or not expected
+        ):
             return False
-        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+        try:
+            provided_bytes = provided.encode("utf-8")
+            expected_bytes = expected.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return hmac.compare_digest(provided_bytes, expected_bytes)
 
 
 __all__ = [

@@ -48,13 +48,45 @@ class RateLimiter:
         """Sliding window duration in seconds."""
         return self._window_seconds
 
-    def allow(self, key: str) -> tuple[bool, int]:
+    def _resolve_limit(self, max_requests: int | None) -> int:
+        limit = self._max_requests if max_requests is None else max_requests
+        if limit < 1:
+            raise ValueError("max_requests must be at least 1.")
+        return limit
+
+    def check(self, key: str, *, max_requests: int | None = None) -> tuple[bool, int]:
+        """Check whether ``key`` is currently below its rate limit without recording a hit.
+
+        Returns:
+            ``(allowed, retry_after_seconds)``. When ``allowed`` is ``True``,
+            ``retry_after_seconds`` is ``0``.
+        """
+        limit = self._resolve_limit(max_requests)
+        now = self._clock()
+        cutoff = now - self._window_seconds
+
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                return True, 0
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if not bucket:
+                self._buckets.pop(key, None)
+                return True, 0
+            if len(bucket) >= limit:
+                wait = max(1, math.ceil((bucket[0] + self._window_seconds) - now))
+                return False, wait
+            return True, 0
+
+    def allow(self, key: str, *, max_requests: int | None = None) -> tuple[bool, int]:
         """Record a request for ``key`` if permitted.
 
         Returns:
             ``(allowed, retry_after_seconds)``. When ``allowed`` is ``True``,
             ``retry_after_seconds`` is ``0``.
         """
+        limit = self._resolve_limit(max_requests)
         now = self._clock()
         cutoff = now - self._window_seconds
 
@@ -69,7 +101,7 @@ class RateLimiter:
                 while bucket and bucket[0] <= cutoff:
                     bucket.popleft()
 
-            if len(bucket) >= self._max_requests:
+            if len(bucket) >= limit:
                 wait = max(1, math.ceil((bucket[0] + self._window_seconds) - now))
                 return False, wait
 
@@ -79,12 +111,19 @@ class RateLimiter:
     def _evict_if_full_locked(self, cutoff: float) -> None:
         if len(self._buckets) < self._max_keys:
             return
-        # First drop oldest buckets that have completely expired.
+        # First scan for and drop all buckets whose timestamps have completely expired.
+        expired_keys: list[str] = []
+        for candidate_key, candidate_bucket in self._buckets.items():
+            while candidate_bucket and candidate_bucket[0] <= cutoff:
+                candidate_bucket.popleft()
+            if not candidate_bucket:
+                expired_keys.append(candidate_key)
+        for candidate_key in expired_keys:
+            self._buckets.pop(candidate_key, None)
+
+        # If still at capacity, evict the least-recently-used buckets.
         while len(self._buckets) >= self._max_keys:
-            oldest_key, oldest_bucket = next(iter(self._buckets.items()))
-            while oldest_bucket and oldest_bucket[0] <= cutoff:
-                oldest_bucket.popleft()
-            self._buckets.pop(oldest_key, None)
+            self._buckets.popitem(last=False)
 
     def reset(self) -> None:
         """Clear all tracked rate-limit buckets."""

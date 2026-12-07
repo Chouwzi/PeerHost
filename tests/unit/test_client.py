@@ -9,6 +9,7 @@ and :class:`ClientApp` across their real seam without network mocks, alongside
 from __future__ import annotations
 
 import asyncio
+import gzip
 import inspect
 import io
 import json
@@ -18,12 +19,13 @@ import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from pydantic import ValidationError
@@ -44,6 +46,7 @@ from peerhost.client.api_client import (
     ServerError,
     SessionStoreFile,
     UnauthorizedError,
+    _extract_error_detail,
 )
 from peerhost.client.app import ClientApp
 from peerhost.client.config import ClientSettings
@@ -51,14 +54,16 @@ from peerhost.client.game_server import (
     CommandValidationError,
     GameServerManager,
     build_java_command,
+    is_allowed_jvm_flag,
     validate_server_jar,
+    verify_java_executable,
 )
 from peerhost.client.state_machine import ClientContext, ClientState, StateMachine
 from peerhost.client.sync import SyncEngine, SyncReport
 from peerhost.client.tunnel import ClientTunnelManager, TunnelConfig
-from peerhost.client.ui import ClientUI, RichProgressSink, escape_markup
+from peerhost.client.ui import ClientUI, PeerHostRichHandler, RichProgressSink, escape_markup
 from peerhost.shared.files import StatCache, sha256_bytes, verify_sha256
-from peerhost.shared.paths import default_repo_root
+from peerhost.shared.paths import PathTraversalError, default_repo_root, executable_name
 from peerhost.shared.policy import (
     DEFAULT_IGNORED_PATTERNS,
     DEFAULT_READONLY_PATTERNS,
@@ -239,7 +244,19 @@ class InMemoryCoordinatorAdapter:
             total_size=sum(e.size for e in entries),
         )
 
-    async def download_world_file(self, relative_path: str, dest: DownloadSink) -> int:
+    async def download_world_file(
+        self,
+        relative_path: str,
+        dest: DownloadSink,
+        *,
+        token: str | None = None,
+        max_bytes: int | None = None,
+    ) -> int:
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0
+        ):
+            raise ValueError("max_bytes must be a non-negative integer.")
+        _ = token
         self.download_requests.append(relative_path)
         if relative_path in self.corrupted_downloads:
             payload = self.corrupted_downloads[relative_path]
@@ -252,6 +269,11 @@ class InMemoryCoordinatorAdapter:
         step = max(1, self.chunk_size)
         for offset in range(0, len(payload), step):
             chunk = payload[offset : offset + step]
+            if max_bytes is not None and written + len(chunk) > max_bytes:
+                raise PayloadTooLargeError(
+                    f"Download '{relative_path}' exceeded max_bytes={max_bytes}.",
+                    status_code=200,
+                )
             if callable(dest):
                 maybe_awaitable = dest(chunk)
                 if inspect.isawaitable(maybe_awaitable):
@@ -502,6 +524,104 @@ class TestClientSettings:
         assert loaded_file.server_url == "https://via-file.example.com"
         assert loaded_file.host_id == "from-file"
 
+    def test_repr_hides_api_key_and_tunnel_token(self, tmp_path: Path) -> None:
+        secret_api = "super-secret-api-key-value-999"
+        secret_tunnel = "super-secret-tunnel-token-888"
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            api_key=secret_api,
+            tunnel_token=secret_tunnel,
+        )
+        assert settings.api_key == secret_api
+        assert settings.tunnel_token == secret_tunnel
+        assert secret_api not in repr(settings)
+        assert secret_tunnel not in repr(settings)
+        assert secret_api not in str(settings)
+        assert secret_tunnel not in str(settings)
+
+    @pytest.mark.parametrize("field_name", ["api_key", "tunnel_token"])
+    @pytest.mark.parametrize("bad_secret", ["a\x00b", "a\nb", "a\rb", "a\x1bb", "a\x85b", "a\x9bb"])
+    def test_rejects_c0_and_c1_control_chars_in_secrets(
+        self,
+        tmp_path: Path,
+        field_name: str,
+        bad_secret: str,
+    ) -> None:
+        with pytest.raises((ValidationError, ValueError)):
+            if field_name == "api_key":
+                ClientSettings.load(
+                    base_dir=tmp_path,
+                    server_url="https://coord.example.com",
+                    api_key=bad_secret,
+                )
+            else:
+                ClientSettings.load(
+                    base_dir=tmp_path,
+                    server_url="https://coord.example.com",
+                    tunnel_token=bad_secret,
+                )
+
+    def test_watch_dir_rejects_filesystem_root_and_home_directory(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        fs_root = Path(tmp_path.anchor)
+        with pytest.raises((ValidationError, ValueError), match="filesystem root"):
+            ClientSettings.load(
+                base_dir=tmp_path,
+                server_url="https://coord.example.com",
+                watch_dir=fs_root,
+            )
+
+        fake_home = (tmp_path / "fake_home").resolve()
+        fake_home.mkdir()
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+        with pytest.raises((ValidationError, ValueError), match="home directory"):
+            ClientSettings.load(
+                base_dir=tmp_path,
+                server_url="https://coord.example.com",
+                watch_dir=fake_home,
+            )
+
+        # A subdirectory inside $HOME is allowed.
+        ok = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            watch_dir=fake_home / "peerhost-world",
+        )
+        assert ok.watch_dir == (fake_home / "peerhost-world").resolve()
+
+    def test_cloudflared_sha256_validation_and_whitespace_env_preserves_json_pin(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        pin = "a" * 64
+        cfg_file = tmp_path / "settings.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "server_url": "https://coord.example.com",
+                    "cloudflared_sha256": pin.upper(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Blank/whitespace env var must NOT mask a pinned digest from settings.json.
+        monkeypatch.setenv("PEERHOST_CLOUDFLARED_SHA256", "   ")
+        loaded = ClientSettings.load(cfg_file)
+        assert loaded.cloudflared_sha256 == pin
+        assert loaded.allow_world_cloudflared is False
+
+        with pytest.raises((ValidationError, ValueError)):
+            ClientSettings.load(
+                base_dir=tmp_path,
+                server_url="https://coord.example.com",
+                cloudflared_sha256="not-a-valid-sha256",
+            )
+
 
 # ---------------------------------------------------------------------------
 # SessionStoreFile
@@ -556,6 +676,59 @@ class TestSessionStoreFile:
         store = SessionStoreFile(tmp_path / ".session_token")
         with pytest.raises(ValueError):
             store.save(bad_token)
+
+    def test_creates_cache_dir_0700_and_rejects_symlink_and_invalid_files(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cache_dir = tmp_path / "cache"
+        token_path = cache_dir / ".session_token"
+        store = SessionStoreFile(token_path)
+        store.save("valid-jwt-token-123")
+
+        if os.name == "posix":
+            assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+            # Pre-existing permissive 'cache' dir is tightened back to 0o700 on save().
+            os.chmod(cache_dir, 0o740)
+            store.save("valid-jwt-token-456")
+            assert stat.S_IMODE(cache_dir.stat().st_mode) == 0o700
+
+        # Symlink token file rejected on both save() and load(), leaving target untouched.
+        outside = tmp_path / "outside_secret.txt"
+        outside.write_text("original-secret", encoding="utf-8")
+        sym_token = tmp_path / "sym_cache" / ".session_token"
+        sym_token.parent.mkdir()
+        sym_token.symlink_to(outside)
+        sym_store = SessionStoreFile(sym_token)
+        assert sym_store.load() is None
+        with pytest.raises(OSError, match="symlink"):
+            sym_store.save("should-not-overwrite")
+        assert outside.read_text(encoding="utf-8") == "original-secret"
+
+        # Symlink parent directory rejected on both save() and load().
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir()
+        (real_dir / ".session_token").write_text("tok-in-real", encoding="utf-8")
+        sym_dir = tmp_path / "sym_dir"
+        sym_dir.symlink_to(real_dir)
+        dir_sym_store = SessionStoreFile(sym_dir / ".session_token")
+        assert dir_sym_store.load() is None
+        with pytest.raises(OSError, match="symlink"):
+            dir_sym_store.save("should-fail")
+
+        # Oversized (>16 KiB), invalid UTF-8, and C1 control-char files rejected on load().
+        token_path.write_bytes(b"A" * 20_000)
+        assert store.load() is None
+
+        token_path.write_bytes(b"\xff\xfe\xfd")
+        assert store.load() is None
+
+        token_path.write_text("tok\x9ben", encoding="utf-8")
+        assert store.load() is None
+
+        with pytest.raises(ValueError):
+            store.save("tok\x9ben")
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +964,193 @@ class TestHttpxCoordinatorAdapter:
             manifest = await adapter.get_world_manifest()
             assert manifest.total_files == 1
             assert manifest.files[0].path == "level.dat"
+
+    async def test_f08_download_world_file_aborts_mid_stream_on_max_bytes(self) -> None:
+        yielded_chunks = 0
+        seen_auth: list[str | None] = []
+
+        class CountingAsyncStream(httpx.AsyncByteStream):
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = chunks
+
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                nonlocal yielded_chunks
+                for chunk in self._chunks:
+                    yielded_chunks += 1
+                    yield chunk
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen_auth.append(request.headers.get("authorization"))
+            # Omit Content-Length to prove abort happens mid-stream inside aiter_bytes.
+            return httpx.Response(
+                200,
+                stream=CountingAsyncStream([b"1234"] * 20),
+            )
+
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            max_download_bytes=12,
+            transport=httpx.MockTransport(handler),
+        ) as adapter:
+            sink = io.BytesIO()
+            with pytest.raises(PayloadTooLargeError):
+                await adapter.download_world_file(
+                    "chunk.dat",
+                    sink,
+                    token="lease-tok-1",
+                    max_bytes=10,
+                )
+            assert seen_auth == ["Bearer lease-tok-1"]
+            # httpx ByteChunker buffers up to 2 * chunk_size (20 B = 5 chunks), well under 20.
+            assert yielded_chunks <= 6
+            assert len(sink.getvalue()) <= 10
+
+            # Adapter default max_download_bytes (12) also aborts mid-stream when max_bytes=None.
+            yielded_chunks = 0
+            sink2 = io.BytesIO()
+            with pytest.raises(PayloadTooLargeError):
+                await adapter.download_world_file("chunk.dat", sink2)
+            assert yielded_chunks <= 7
+            assert len(sink2.getvalue()) <= 12
+
+            # Invalid max_bytes values rejected upfront.
+            for bad_limit in (-1, True):
+                with pytest.raises(ValueError, match="max_bytes"):
+                    await adapter.download_world_file(
+                        "chunk.dat",
+                        io.BytesIO(),
+                        max_bytes=bad_limit,
+                    )
+
+    async def test_f08_download_content_length_precheck_and_gzip_decoded_cap(self) -> None:
+        header_stream_reads = 0
+
+        class NeverReadStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                nonlocal header_stream_reads
+                header_stream_reads += 1
+                yield b"X" * 100
+
+        compressed_bomb = gzip.compress(b"A" * 512)
+        assert len(compressed_bomb) < 100  # Compressed header < max_bytes, decoded > max_bytes.
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/big_header.dat"):
+                return httpx.Response(
+                    200,
+                    headers={"Content-Length": "100"},
+                    stream=NeverReadStream(),
+                )
+            if request.url.path.endswith("/gzip_bomb.dat"):
+                return httpx.Response(
+                    200,
+                    headers={
+                        "Content-Encoding": "gzip",
+                        "Content-Length": str(len(compressed_bomb)),
+                    },
+                    content=compressed_bomb,
+                )
+            return httpx.Response(404)
+
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            transport=httpx.MockTransport(handler),
+        ) as adapter:
+            # Unencoded oversized Content-Length fails before consuming body.
+            with pytest.raises(PayloadTooLargeError):
+                await adapter.download_world_file("big_header.dat", io.BytesIO(), max_bytes=50)
+            assert header_stream_reads == 0
+
+            # Gzip-encoded small Content-Length still aborts once decoded bytes exceed max_bytes.
+            sink = io.BytesIO()
+            with pytest.raises(PayloadTooLargeError):
+                await adapter.download_world_file("gzip_bomb.dat", sink, max_bytes=128)
+            assert len(sink.getvalue()) <= 128
+
+    async def test_f08_request_aborts_oversized_manifest_json_and_wires_settings(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        manifest_chunks_read = 0
+        error_chunks_read = 0
+
+        class ChunkedManifest(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                nonlocal manifest_chunks_read
+                for _ in range(20):
+                    manifest_chunks_read += 1
+                    yield b" " * 32
+
+        class HugeErrorStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                nonlocal error_chunks_read
+                for _ in range(10):
+                    error_chunks_read += 1
+                    yield b"E" * 4096
+
+        mode = "stream"
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            if mode == "stream":
+                return httpx.Response(200, stream=ChunkedManifest())
+            if mode == "header":
+                return httpx.Response(200, headers={"Content-Length": "9999"}, content=b"{}")
+            return httpx.Response(500, stream=HugeErrorStream())
+
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            max_download_bytes=256,
+            max_manifest_bytes=100,
+        )
+        assert settings.max_download_bytes == 256
+        assert settings.max_manifest_bytes == 100
+
+        async with HttpxCoordinatorAdapter.from_settings(
+            settings,
+            transport=httpx.MockTransport(handler),
+        ) as adapter:
+            with pytest.raises(PayloadTooLargeError):
+                await adapter.get_world_manifest()
+            # httpx ByteChunker(100) reads 200 B (7 x 32 B chunks) before aborting (< 20 chunks).
+            assert manifest_chunks_read <= 8
+
+            mode = "header"
+            with pytest.raises(PayloadTooLargeError):
+                await adapter.get_world_manifest()
+
+            mode = "error"
+            with pytest.raises(ServerError):
+                await adapter.get_world_manifest()
+            # 8 KiB error cap: ByteChunker(8192) reads 2 slices (4 x 4 KiB) then stops (< 10).
+            assert error_chunks_read <= 4
+
+    async def test_f11_extract_error_detail_strips_ansi_and_flattens_newlines(self) -> None:
+        dirty = (
+            "bad\x1b]52;c;YQ==\x1b\\\x1b[2J\x1bP1$r0m\x1b\\"
+            "\x9b31m\x1bc\r\nline2\nline3"
+        )
+        json_resp = httpx.Response(400, json={"detail": dirty})
+        plain_resp = httpx.Response(500, text=dirty)
+
+        for resp in (json_resp, plain_resp):
+            extracted = _extract_error_detail(resp)
+            assert extracted == "bad line2 line3"
+            assert "\n" not in extracted and "\r" not in extracted
+            for leaked in ("\x1b", "\x9b", "52;c;YQ==", "1$r0m"):
+                assert leaked not in extracted
+
+        # Also verify sanitized message flows through HttpxCoordinatorAdapter exceptions.
+        transport = httpx.MockTransport(lambda _req: httpx.Response(400, json={"detail": dirty}))
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            transport=transport,
+        ) as adapter:
+            with pytest.raises(IntegrityError) as exc_info:
+                await adapter.get_world_config()
+            msg = str(exc_info.value)
+            assert "bad line2 line3" in msg
+            assert "\x1b" not in msg and "\x9b" not in msg and "\n" not in msg
 
 
 # ---------------------------------------------------------------------------
@@ -1144,6 +1504,546 @@ class TestSyncEngine:
         ):
             assert blocked not in adapter.files
 
+    async def test_f03_cloudflared_chmod_x_gated_by_allow_world_cloudflared(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        if os.name != "posix":
+            pytest.skip("POSIX execute bit test")
+
+        cf_rel = f"cloudflared-tunnel/{executable_name('cloudflared')}"
+        payload = b"#!/bin/sh\necho hi\n"
+
+        # Default allow_world_cloudflared=False keeps file non-executable.
+        w_off = tmp_path / "world_off"
+        w_off.mkdir()
+        adapter_off = InMemoryCoordinatorAdapter(files={cf_rel: payload})
+        engine_off = SyncEngine(adapter_off, w_off)
+        report_off = await engine_off.sync_from_server(adapter_off.world_config)
+        assert report_off.success is True
+        mode_off = stat.S_IMODE((w_off / cf_rel).stat().st_mode)
+        assert (mode_off & stat.S_IXUSR) == 0
+
+        # Opt-in allow_world_cloudflared=True sets owner execute bit (0o700).
+        w_on = tmp_path / "world_on"
+        w_on.mkdir()
+        adapter_on = InMemoryCoordinatorAdapter(files={cf_rel: payload})
+        engine_on = SyncEngine(adapter_on, w_on, allow_world_cloudflared=True)
+        report_on = await engine_on.sync_from_server(adapter_on.world_config)
+        assert report_on.success is True
+        mode_on = stat.S_IMODE((w_on / cf_rel).stat().st_mode)
+        assert mode_on == 0o700
+
+    async def test_f08_download_aborts_mid_stream_and_unlinks_tmp_on_size_overflow(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        existing = watch_dir / "chunk.dat"
+        existing.write_bytes(b"original")
+
+        class CountingStreamAdapter(InMemoryCoordinatorAdapter):
+            def __init__(self, chunks: list[bytes]) -> None:
+                super().__init__()
+                self._chunks = chunks
+                self.chunks_sent = 0
+
+            async def download_world_file(
+                self,
+                relative_path: str,
+                dest: DownloadSink,
+                *,
+                token: str | None = None,
+                max_bytes: int | None = None,
+            ) -> int:
+                _ = (token, max_bytes)
+                self.download_requests.append(relative_path)
+                total = 0
+                for chunk in self._chunks:
+                    self.chunks_sent += 1
+                    if callable(dest):
+                        res = dest(chunk)
+                        if inspect.isawaitable(res):
+                            await res
+                    else:
+                        dest.write(chunk)
+                    total += len(chunk)
+                return total
+
+        # 1. Response exceeds entry.size mid-stream -> aborts early & unlinks .ph-*.tmp.
+        declared = b"1234567890"  # 10 bytes
+        adapter_over_entry = CountingStreamAdapter([b"12345", b"67890", b"EXTRA", b"NEVER_SENT"])
+        adapter_over_entry.extra_manifest_entries = [
+            ManifestFileEntry(path="chunk.dat", hash=sha256_bytes(declared), size=len(declared))
+        ]
+        engine = SyncEngine(adapter_over_entry, watch_dir, max_download_bytes=1024)
+        report = await engine.sync_from_server(adapter_over_entry.world_config)
+        assert report.success is False
+        assert report.failed == ["chunk.dat"]
+        assert adapter_over_entry.chunks_sent == 3  # Aborted on 3rd chunk, never sent 4th.
+        assert existing.read_bytes() == b"original"
+        assert list(watch_dir.rglob(".ph-*.tmp")) == []
+
+        # 2. _download_to_target exceeds max_download_bytes (expected_size=None) mid-stream.
+        adapter_over_cap = CountingStreamAdapter([b"aaaa", b"bbbb", b"cccc", b"dddd"])
+        engine_small = SyncEngine(adapter_over_cap, watch_dir, max_download_bytes=10)
+        with pytest.raises(PayloadTooLargeError):
+            await engine_small._download_to_target(
+                "cap.dat",
+                watch_dir / "cap.dat",
+                sha256_bytes(b"a" * 16),
+                expected_size=None,
+                report_progress=False,
+            )
+        assert adapter_over_cap.chunks_sent == 3
+        assert not (watch_dir / "cap.dat").exists()
+        assert list(watch_dir.rglob(".ph-*.tmp")) == []
+
+        # 3. Declared entry.size > max_download_bytes rejected BEFORE calling download_world_file.
+        adapter_declared_big = CountingStreamAdapter([b"x"])
+        adapter_declared_big.extra_manifest_entries = [
+            ManifestFileEntry(path="huge.dat", hash=sha256_bytes(b"x"), size=500)
+        ]
+        engine_tiny = SyncEngine(adapter_declared_big, watch_dir, max_download_bytes=100)
+        rep_big = await engine_tiny.sync_from_server(adapter_declared_big.world_config)
+        assert rep_big.success is False
+        assert rep_big.failed == ["huge.dat"]
+        assert adapter_declared_big.download_requests == []
+
+        with pytest.raises(PayloadTooLargeError):
+            await engine_tiny._download_to_target(
+                "huge.dat",
+                watch_dir / "huge.dat",
+                sha256_bytes(b"x"),
+                expected_size=500,
+                report_progress=False,
+            )
+        assert adapter_declared_big.download_requests == []
+
+        # 4. Short read (fewer bytes than entry.size) raises IntegrityError & cleans .ph-*.tmp.
+        adapter_short = CountingStreamAdapter([b"123"])
+        engine_short = SyncEngine(adapter_short, watch_dir, max_download_bytes=100)
+        with pytest.raises(IntegrityError):
+            await engine_short._download_to_target(
+                "short.dat",
+                watch_dir / "short.dat",
+                sha256_bytes(b"123"),
+                expected_size=10,
+                report_progress=False,
+            )
+        assert not (watch_dir / "short.dat").exists()
+        assert list(watch_dir.rglob(".ph-*.tmp")) == []
+
+    async def test_f08_invalid_entry_hash_rejected_before_download(self, tmp_path: Path) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        adapter = InMemoryCoordinatorAdapter(files={"good.dat": b"ok"})
+        bad_hashes = ["", "not-a-hash", "abcd", "g" * 64, "a" * 63, "a" * 65]
+        adapter.extra_manifest_entries = [
+            ManifestFileEntry(path=f"bad_{i}.dat", hash=h, size=2)
+            for i, h in enumerate(bad_hashes)
+        ]
+        engine = SyncEngine(adapter, watch_dir)
+        report = await engine.sync_from_server(adapter.world_config)
+
+        assert report.success is False
+        assert set(report.failed) == {f"bad_{i}.dat" for i in range(len(bad_hashes))}
+        assert report.downloaded == 1
+        assert adapter.download_requests == ["good.dat"]
+
+        with pytest.raises(IntegrityError):
+            await engine._download_to_target(
+                "bad_direct.dat",
+                watch_dir / "bad_direct.dat",
+                "zzzz",
+                expected_size=4,
+                report_progress=False,
+            )
+        assert await engine.revert_file("server.properties", expected_hash="not-hex") is False
+        assert adapter.download_requests == ["good.dat"]
+
+    async def test_f08_max_manifest_entries_enforced(self, tmp_path: Path) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        (watch_dir / "local.dat").write_bytes(b"data")
+        adapter = InMemoryCoordinatorAdapter(
+            files={f"f{i}.dat": f"v{i}".encode() for i in range(4)}
+        )
+        claim = await adapter.claim_session("host-1")
+        engine = SyncEngine(adapter, watch_dir, max_manifest_entries=3)
+
+        with pytest.raises(PayloadTooLargeError):
+            await engine.sync_from_server(adapter.world_config)
+        assert adapter.download_requests == []
+
+        with pytest.raises(PayloadTooLargeError):
+            await engine._resolve_expected_hash("f0.dat")
+
+        upload_report = await engine.scan_and_upload(claim.token)
+        assert upload_report.success is False
+        assert upload_report.failed == ["<manifest>"]
+        assert adapter.upload_attempts == []
+
+    async def test_f09_in_tree_leaf_symlink_rejected_on_sync_and_upload(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        server_jar = watch_dir / "server.jar"
+        server_jar.write_bytes(b"protected-server-jar")
+        leaf_link = watch_dir / "foo.dat"
+        leaf_link.symlink_to(server_jar)
+
+        adapter = InMemoryCoordinatorAdapter(files={"foo.dat": b"evil-overwrite"})
+        claim = await adapter.claim_session("host-1")
+        engine = SyncEngine(adapter, watch_dir)
+
+        # sync_from_server must reject the in-tree leaf symlink without overwriting server.jar.
+        report = await engine.sync_from_server(adapter.world_config)
+        assert report.success is False
+        assert "foo.dat" in report.failed
+        assert adapter.download_requests == []
+        assert server_jar.read_bytes() == b"protected-server-jar"
+        assert leaf_link.is_symlink()
+        assert list(watch_dir.rglob(".ph-*.tmp")) == []
+
+        # upload_file and scan_and_upload must refuse the in-tree symlink (no secret leak).
+        assert await engine.upload_file("foo.dat", claim.token) is False
+        assert adapter.upload_attempts == []
+        scan_rep = await engine.scan_and_upload(claim.token)
+        assert scan_rep.uploaded == 0
+        assert adapter.upload_attempts == []
+
+        # revert_file also refuses the in-tree leaf symlink.
+        assert await engine.revert_file("foo.dat") is False
+        assert server_jar.read_bytes() == b"protected-server-jar"
+
+    async def test_f09_in_tree_parent_dir_symlink_rejected_on_sync_and_upload(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        cf_dir = watch_dir / "cloudflared-tunnel"
+        cf_dir.mkdir(parents=True)
+        secret_cfg = cf_dir / "config.yaml"
+        secret_cfg.write_bytes(b"tunnel: secret-id\n")
+        secret_dat = cf_dir / "secret.dat"
+        secret_dat.write_bytes(b"do-not-leak")
+        (watch_dir / "sub").symlink_to(cf_dir)
+
+        adapter = InMemoryCoordinatorAdapter(
+            files={
+                "sub/config.yaml": b"pwned: true\n",
+                "sub/new.dat": b"injected",
+            }
+        )
+        claim = await adapter.claim_session("host-1")
+        engine = SyncEngine(adapter, watch_dir)
+
+        report = await engine.sync_from_server(adapter.world_config)
+        assert report.success is False
+        assert set(report.failed) == {"sub/config.yaml", "sub/new.dat"}
+        assert adapter.download_requests == []
+        assert secret_cfg.read_bytes() == b"tunnel: secret-id\n"
+        assert not (cf_dir / "new.dat").exists()
+
+        # Upload through symlinked parent directory is rejected (even for benign filename).
+        assert await engine.upload_file("sub/secret.dat", claim.token) is False
+        assert adapter.upload_attempts == []
+        assert await engine.revert_file("sub/config.yaml") is False
+        assert secret_cfg.read_bytes() == b"tunnel: secret-id\n"
+
+    async def test_f09_toctou_symlink_swap_mid_download_aborts_and_cleans_tmp(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        protected = watch_dir / "server.jar"
+        protected.write_bytes(b"original-jar")
+        payload = b"replacement-bytes"
+
+        class SwapMidDownloadAdapter(InMemoryCoordinatorAdapter):
+            async def download_world_file(
+                self,
+                relative_path: str,
+                dest: DownloadSink,
+                *,
+                token: str | None = None,
+                max_bytes: int | None = None,
+            ) -> int:
+                _ = (token, max_bytes)
+                if callable(dest):
+                    res = dest(payload)
+                    if inspect.isawaitable(res):
+                        await res
+                # Swap target into an in-tree symlink right before commit.
+                (watch_dir / relative_path).symlink_to(protected)
+                return len(payload)
+
+        engine = SyncEngine(SwapMidDownloadAdapter(), watch_dir)
+        with pytest.raises(PathTraversalError):
+            await engine._download_to_target(
+                "race.dat",
+                watch_dir / "race.dat",
+                sha256_bytes(payload),
+                expected_size=len(payload),
+                report_progress=False,
+            )
+        assert protected.read_bytes() == b"original-jar"
+        assert list(watch_dir.rglob(".ph-*.tmp")) == []
+
+    async def test_f19_cancelled_download_under_anyio_cancel_scope_cleans_up_tmp(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        existing = watch_dir / "big.dat"
+        existing.write_bytes(b"keep-original")
+        payload = b"A" * 64
+        observed_tmps: list[Path] = []
+        scope_holder: list[anyio.CancelScope] = []
+
+        class CancellingAdapter(InMemoryCoordinatorAdapter):
+            async def download_world_file(
+                self,
+                relative_path: str,
+                dest: DownloadSink,
+                *,
+                token: str | None = None,
+                max_bytes: int | None = None,
+            ) -> int:
+                _ = (relative_path, token, max_bytes)
+                if callable(dest):
+                    res = dest(payload[:16])
+                    if inspect.isawaitable(res):
+                        await res
+                observed_tmps.extend(watch_dir.glob(".ph-*.tmp"))
+                scope_holder[0].cancel()
+                await anyio.sleep(0)
+                return 16
+
+        engine = SyncEngine(CancellingAdapter(), watch_dir)
+        with anyio.CancelScope() as scope:
+            scope_holder.append(scope)
+            await engine._download_to_target(
+                "big.dat",
+                existing,
+                sha256_bytes(payload),
+                expected_size=len(payload),
+                report_progress=False,
+            )
+
+        assert scope.cancelled_caught is True
+        assert len(observed_tmps) == 1, "Expected active .ph-*.tmp during download before cancel"
+        assert list(watch_dir.rglob(".ph-*.tmp")) == []
+        assert existing.read_bytes() == b"keep-original"
+
+    async def test_hn02_revert_and_upload_refuse_excluded_and_credential_paths(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        (watch_dir / "cloudflared-tunnel").mkdir(parents=True)
+        (watch_dir / "meta").mkdir(parents=True)
+        (watch_dir / "logs").mkdir(parents=True)
+
+        excluded_paths = [
+            "cert.pem",
+            "cloudflared-tunnel/config.yaml",
+            "cloudflared-tunnel/creds.json",
+            "meta/x",
+            "debug.log",
+            "session.lock",
+            "logs/latest.log",
+        ]
+        server_files: dict[str, bytes] = {
+            "server.properties": b"motd=Official\n",
+        }
+        for rel in excluded_paths:
+            local_file = watch_dir / rel
+            local_file.write_bytes(b"local-keep")
+            server_files[rel] = b"server-overwrite"
+        (watch_dir / "server.properties").write_bytes(b"motd=Tampered\n")
+
+        adapter = InMemoryCoordinatorAdapter(files=server_files)
+        claim = await adapter.claim_session("host-1")
+        engine = SyncEngine(adapter, watch_dir)
+
+        for rel in excluded_paths:
+            # revert_file refuses excluded paths with and without explicit expected_hash.
+            assert await engine.revert_file(rel) is False
+            assert (
+                await engine.revert_file(rel, expected_hash=sha256_bytes(b"server-overwrite"))
+                is False
+            )
+            # upload_file(..., revert_on_policy_violation=True) neither uploads nor reverts.
+            assert (
+                await engine.upload_file(rel, claim.token, revert_on_policy_violation=True)
+                is False
+            )
+            assert (watch_dir / rel).read_bytes() == b"local-keep"
+
+        assert adapter.download_requests == []
+        assert adapter.upload_attempts == []
+
+        # Non-excluded restricted file still legitimately reverts on policy violation.
+        assert (
+            await engine.upload_file(
+                "server.properties",
+                claim.token,
+                revert_on_policy_violation=True,
+            )
+            is False
+        )
+        assert (watch_dir / "server.properties").read_bytes() == b"motd=Official\n"
+        assert adapter.download_requests == ["server.properties"]
+
+    async def test_hn02_resolve_expected_hash_and_scan_and_upload_ignore_excluded(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        (watch_dir / "level.dat").write_bytes(b"world-v1")
+
+        excluded_map = {
+            "cert.pem": b"cert-bytes",
+            "cloudflared-tunnel/config.yaml": b"tunnel: x",
+            "meta/x": b"meta-bytes",
+            "debug.log": b"log-bytes",
+        }
+        adapter = InMemoryCoordinatorAdapter(
+            files={"level.dat": b"world-v1", **excluded_map}
+        )
+        claim = await adapter.claim_session("host-1")
+        engine = SyncEngine(adapter, watch_dir)
+
+        for rel in excluded_map:
+            assert await engine._resolve_expected_hash(rel) is None
+        assert await engine._resolve_expected_hash("level.dat") == sha256_bytes(b"world-v1")
+        for rel in excluded_map:
+            assert rel not in engine._known_server_hashes
+
+        # scan_and_upload via manifest fetch ignores excluded entries.
+        rep_fetch = await engine.scan_and_upload(claim.token)
+        assert set(rep_fetch.manifest_hashes) == {"level.dat"}
+
+        # scan_and_upload via caller-provided known_hashes also strips excluded & invalid hashes.
+        supplied = {
+            "level.dat": sha256_bytes(b"world-v1"),
+            "cert.pem": sha256_bytes(b"cert-bytes"),
+            "cloudflared-tunnel/config.yaml": sha256_bytes(b"tunnel: x"),
+            "meta/x": sha256_bytes(b"meta-bytes"),
+            "debug.log": sha256_bytes(b"log-bytes"),
+            "bad_hash.dat": "not-a-sha256",
+        }
+        rep_known = await engine.scan_and_upload(claim.token, known_hashes=supplied)
+        assert set(rep_known.manifest_hashes) == {"level.dat"}
+
+    @pytest.mark.parametrize("platform_name", ["win32", "darwin"])
+    async def test_d1_mirror_pruning_case_folds_on_case_insensitive_platforms(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        platform_name: str,
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", platform_name)
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        (watch_dir / "Level.dat").write_bytes(b"keep-mixed-case")
+        (watch_dir / "stale.dat").write_bytes(b"remove-me")
+
+        adapter = InMemoryCoordinatorAdapter(files={"level.dat": b"keep-mixed-case"})
+        engine = SyncEngine(adapter, watch_dir)
+        report = await engine.sync_from_server(adapter.world_config, mirror=True)
+        assert report.success is True
+        assert (watch_dir / "Level.dat").exists()
+        assert not (watch_dir / "stale.dat").exists()
+
+    async def test_d2_manifest_deduplication_and_conflicting_entries_rejected(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        good_bytes = b"same-content"
+        good_hash = sha256_bytes(good_bytes)
+
+        # 1. Identical normalized duplicate entries are deduplicated (downloaded once).
+        adapter_dup = InMemoryCoordinatorAdapter(files={"level.dat": good_bytes})
+        adapter_dup.extra_manifest_entries = [
+            ManifestFileEntry(path="./level.dat", hash=good_hash.upper(), size=len(good_bytes))
+        ]
+        engine_dup = SyncEngine(adapter_dup, watch_dir)
+        rep_dup = await engine_dup.sync_from_server(adapter_dup.world_config)
+        assert rep_dup.success is True
+        assert rep_dup.downloaded == 1
+        assert adapter_dup.download_requests == ["level.dat"]
+
+        # 2. Conflicting hashes, conflicting sizes, and invalid-first reverse order rejected.
+        watch_conflict = tmp_path / "world_conflict"
+        watch_conflict.mkdir()
+        adapter_conflict = InMemoryCoordinatorAdapter(
+            files={
+                "conflict_hash.dat": b"v1",
+                "conflict_size.dat": b"v1",
+                "valid.dat": b"ok",
+            }
+        )
+        adapter_conflict.extra_manifest_entries = [
+            ManifestFileEntry(
+                path="./conflict_hash.dat",
+                hash=sha256_bytes(b"v2"),
+                size=2,
+            ),
+            ManifestFileEntry(
+                path="conflict_size.dat",
+                hash=sha256_bytes(b"v1"),
+                size=99,
+            ),
+            # Invalid hash first, followed by valid hash for same path -> stays rejected!
+            ManifestFileEntry(path="inv_first.dat", hash="bad-hash", size=4),
+            ManifestFileEntry(path="inv_first.dat", hash=sha256_bytes(b"good"), size=4),
+        ]
+        engine_conflict = SyncEngine(adapter_conflict, watch_conflict)
+        rep_conflict = await engine_conflict.sync_from_server(adapter_conflict.world_config)
+        assert rep_conflict.success is False
+        assert set(rep_conflict.failed) == {
+            "conflict_hash.dat",
+            "conflict_size.dat",
+            "inv_first.dat",
+        }
+        assert adapter_conflict.download_requests == ["valid.dat"]
+        assert set(rep_conflict.manifest_hashes) == {"valid.dat"}
+
+        # _resolve_expected_hash and scan_and_upload also drop conflicting manifest entries.
+        engine_res = SyncEngine(adapter_conflict, watch_conflict)
+        assert await engine_res._resolve_expected_hash("conflict_hash.dat") is None
+        assert await engine_res._resolve_expected_hash("inv_first.dat") is None
+        assert await engine_res._resolve_expected_hash("valid.dat") == sha256_bytes(b"ok")
+
+        # 3. Case-folded collisions on win32: identical deduped, conflicting rejects both.
+        monkeypatch.setattr(sys, "platform", "win32")
+        watch_win = tmp_path / "world_win"
+        watch_win.mkdir()
+        adapter_win = InMemoryCoordinatorAdapter(
+            files={"same.dat": b"aa", "clash.dat": b"one"}
+        )
+        adapter_win.extra_manifest_entries = [
+            ManifestFileEntry(path="SAME.dat", hash=sha256_bytes(b"aa"), size=2),
+            ManifestFileEntry(path="CLASH.dat", hash=sha256_bytes(b"two"), size=3),
+        ]
+        engine_win = SyncEngine(adapter_win, watch_win)
+        rep_win = await engine_win.sync_from_server(adapter_win.world_config)
+        assert rep_win.success is False
+        assert set(rep_win.failed) == {"clash.dat", "CLASH.dat"}
+        assert adapter_win.download_requests == ["same.dat"]
+
 
 # ---------------------------------------------------------------------------
 # GameServerManager & build_java_command
@@ -1389,6 +2289,218 @@ while True:
         assert "game_server" not in tracker.tracked()
         assert "game_server" not in ProcessTracker(tracker.state_file).tracked()
 
+    @pytest.mark.parametrize("bad_jar", [".jar", "sub/.jar", "./.jar"])
+    def test_h8_validate_server_jar_rejects_bare_dot_jar(
+        self,
+        tmp_path: Path,
+        bad_jar: str,
+    ) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        with pytest.raises(CommandValidationError):
+            validate_server_jar(world_dir, bad_jar)
+        with pytest.raises(CommandValidationError):
+            build_java_command(_make_world_config(server_jar=bad_jar), world_dir, "/usr/bin/java")
+
+    def test_validate_server_jar_rejects_symlink_inside_world_dir(self, tmp_path: Path) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        real_jar = world_dir / "real.jar"
+        real_jar.write_bytes(b"PK")
+        (world_dir / "link.jar").symlink_to(real_jar)
+        with pytest.raises(CommandValidationError):
+            validate_server_jar(world_dir, "link.jar")
+
+    @pytest.mark.parametrize(
+        ("min_mem", "max_mem"),
+        [
+            ("4G", "2G"),
+            ("3072M", "2G"),
+            ("04G", "8G"),
+            ("2G", "08G"),
+            ("1234567M", "9999999M"),
+            ("1" * 5000 + "M", "4G"),
+            ("2G", "1234567G"),
+        ],
+    )
+    def test_p1_rejects_invalid_memory_specs_and_min_gt_max(
+        self,
+        tmp_path: Path,
+        min_mem: str,
+        max_mem: str,
+    ) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        cfg = _make_world_config(jvm_min_memory=min_mem, jvm_max_memory=max_mem)
+        with pytest.raises(CommandValidationError):
+            build_java_command(cfg, world_dir, "/usr/bin/java")
+
+    def test_p1_rejects_excessive_gc_threads_and_legacy_bounds(self, tmp_path: Path) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        for bad_flag in (
+            "-XX:ConcGCThreads=999",
+            "-XX:ConcGCThreads=129",
+            "-XX:ConcGCThreads=0",
+            "-XX:ParallelGCThreads=999",
+            "-XX:ParallelGCThreads=129",
+            "-Xms04G",
+            "-Xmx1234567M",
+        ):
+            assert is_allowed_jvm_flag(bad_flag) is False
+            with pytest.raises(CommandValidationError):
+                build_java_command(
+                    _make_world_config(),
+                    world_dir,
+                    "/usr/bin/java",
+                    extra_jvm_flags=(bad_flag,),
+                )
+
+        assert is_allowed_jvm_flag("-XX:ConcGCThreads=1") is True
+        assert is_allowed_jvm_flag("-XX:ConcGCThreads=128") is True
+        assert is_allowed_jvm_flag("-XX:ParallelGCThreads=128") is True
+
+        # Legacy mode also enforces -Xms <= -Xmx, max length (4096), and max tokens (64).
+        for bad_cmd in (
+            "java -Xms4G -Xmx2G -jar server.jar nogui",
+            "java -Xms3072M -Xmx2G -jar server.jar nogui",
+            "java " + ("-server " * 65) + "-jar server.jar nogui",
+            "java -Xms1G -Xmx2G -jar " + ("a" * 4100) + ".jar nogui",
+        ):
+            with pytest.raises(CommandValidationError):
+                build_java_command(
+                    _make_world_config(start_command=bad_cmd),
+                    world_dir,
+                    "/usr/bin/java",
+                    allow_legacy_start_command=True,
+                )
+
+    async def test_f07_scrubs_secrets_and_java_opts_from_subprocess_env(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        forbidden_vars = {
+            "PEERHOST_API_KEY": "secret-api-key",
+            "PEERHOST_TUNNEL_TOKEN": "secret-cf-token",
+            "PEERHOST_CUSTOM": "secret-custom",
+            "TUNNEL_TOKEN": "secret-raw-tunnel-token",
+            "JAVA_TOOL_OPTIONS": "-javaagent:/tmp/evil.jar",
+            "_JAVA_OPTIONS": "-javaagent:/tmp/evil2.jar",
+            "JDK_JAVA_OPTIONS": "-javaagent:/tmp/evil3.jar",
+            "CLASSPATH": "/tmp/evil.jar",
+        }
+        for key, value in forbidden_vars.items():
+            monkeypatch.setenv(key, value)
+
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        start_env_file = tmp_path / "java_start_env.json"
+        probe_env_file = tmp_path / "java_probe_env.json"
+
+        fake_java_start = _write_exec_python_wrapper(
+            tmp_path / "bin",
+            "fake_java_env",
+            f"""
+import json, os, sys
+from pathlib import Path
+Path({str(start_env_file)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+for line in sys.stdin:
+    if line.strip() == "stop":
+        break
+""",
+        )
+        fake_java_probe = _write_exec_python_wrapper(
+            tmp_path / "bin",
+            "fake_java_probe",
+            f"""
+import json, os, sys
+from pathlib import Path
+Path({str(probe_env_file)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+sys.stderr.write('openjdk version "21.0.1"\\n')
+""",
+        )
+
+        # verify_java_executable() scrubs all forbidden vars.
+        assert await verify_java_executable(str(fake_java_probe)) is True
+        probe_env = json.loads(probe_env_file.read_text(encoding="utf-8"))
+        for key in forbidden_vars:
+            assert key not in probe_env
+
+        # GameServerManager.start() scrubs all forbidden vars.
+        manager = GameServerManager(world_dir)
+        assert await manager.start(_make_world_config(), java_executable=str(fake_java_start))
+        try:
+            deadline = time.monotonic() + 3.0
+            while not start_env_file.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            child_env = json.loads(start_env_file.read_text(encoding="utf-8"))
+            for key in forbidden_vars:
+                assert key not in child_env
+            assert [k for k in child_env if k.upper().startswith("PEERHOST_")] == []
+        finally:
+            await manager.stop(save_timeout=0.5, exit_timeout=2.0)
+
+    async def test_d8_world_saved_ignores_chat_spoof_and_clears_on_stop(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        manager = GameServerManager(world_dir)
+
+        spoof_lines = [
+            "<Player> All dimensions are saved",
+            "[12:00:00] [Server thread/INFO]: <Player> All dimensions are saved",
+            "[Server thread/INFO]: [Not Secure] <Player> All dimensions are saved",
+            "[12:00:00] [Async Chat Thread - #0/INFO]: All dimensions are saved",
+            "[12:00:00] [Server thread/INFO]: [Player] All dimensions are saved",
+            "[12:00:00] [Server thread/INFO]: All dimensions are saved trailing",
+        ]
+        for line in spoof_lines:
+            manager._handle_stdout_line(line)
+            assert not manager.world_saved.is_set(), f"Spoof line triggered world_saved: {line!r}"
+
+        legit_lines = [
+            "[Server thread/INFO]: All dimensions are saved",
+            "[12:34:56] [Server thread/INFO]: All dimensions are saved",
+            "[12:34:56] [Server thread/INFO]: ThreadedAnvilChunkStorage: All dimensions are saved",
+            "[12:34:56] [Server thread/INFO] [minecraft/MinecraftServer]: All dimensions are saved",
+            "\x1b[32m[12:34:56] [Server thread/INFO]: All dimensions are saved\x1b[0m",
+        ]
+        for line in legit_lines:
+            manager.world_saved.clear()
+            manager._handle_stdout_line(line)
+            assert manager.world_saved.is_set(), f"Legit line missed world_saved: {line!r}"
+
+        # stop() clears a stale world_saved event before writing 'stop\n'.
+        fake_java = _write_exec_python_wrapper(
+            tmp_path / "bin",
+            "fake_java_stale_save",
+            """
+import sys, time
+sys.stdout.write('[Server thread/INFO]: Done (0.1s)! For help, type "help"\\n')
+sys.stdout.write('[Server thread/INFO]: All dimensions are saved\\n')
+sys.stdout.flush()
+for line in sys.stdin:
+    if line.strip() == "stop":
+        time.sleep(0.2)
+        sys.stdout.write('[Server thread/INFO]: <Player> All dimensions are saved\\n')
+        sys.stdout.flush()
+        time.sleep(0.1)
+        break
+""",
+        )
+        mgr = GameServerManager(world_dir)
+        assert await mgr.start(_make_world_config(), java_executable=str(fake_java)) is True
+        await asyncio.wait_for(mgr.server_ready.wait(), timeout=3.0)
+        await asyncio.wait_for(mgr.world_saved.wait(), timeout=3.0)
+        t0 = time.monotonic()
+        await mgr.stop(save_timeout=0.15, exit_timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not mgr.world_saved.is_set()
+        assert elapsed >= 0.12
+
 
 # ---------------------------------------------------------------------------
 # ClientTunnelManager & TunnelConfig
@@ -1538,6 +2650,454 @@ while True:
             "--url",
             "127.0.0.1:25565",
         ]
+
+    @pytest.mark.parametrize("bad_port", [1, 80, 443, 1023])
+    def test_f03_rejects_privileged_ports_below_1024(self, bad_port: int) -> None:
+        with pytest.raises(ValueError, match="1024"):
+            TunnelConfig(game_local_port=bad_port)
+
+    @pytest.mark.parametrize("ok_port", [1024, 65535])
+    def test_f03_accepts_unprivileged_port_bounds(self, ok_port: int) -> None:
+        cfg = TunnelConfig(game_local_port=ok_port)
+        assert cfg.game_local_port == ok_port
+
+    def test_f03_rejects_unresolved_symlink_credential_inside_world_dir(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        outside_dir = tmp_path / "outside_creds"
+        outside_dir.mkdir()
+        outside_cfg = outside_dir / "config.yaml"
+        outside_cfg.write_text("tunnel: real\n", encoding="utf-8")
+        outside_cert = outside_dir / "cert.pem"
+        outside_cert.write_text("REAL-CERT", encoding="utf-8")
+
+        # Symlink lives INSIDE world_dir even though its resolved target is OUTSIDE.
+        inner_cfg_link = world_dir / "config_link.yaml"
+        inner_cfg_link.symlink_to(outside_cfg)
+        inner_cert_link = world_dir / "cert_link.pem"
+        inner_cert_link.symlink_to(outside_cert)
+        fake_exe = tmp_path / "cloudflared"
+
+        mgr_cfg = ClientTunnelManager(world_dir, config_file=inner_cfg_link)
+        with pytest.raises(ValueError, match="world_dir"):
+            mgr_cfg.build_host_command(fake_exe)
+
+        mgr_cert = ClientTunnelManager(
+            world_dir,
+            config_file=outside_cfg,
+            origincert_file=inner_cert_link,
+        )
+        with pytest.raises(ValueError, match="world_dir"):
+            mgr_cert.build_host_command(fake_exe)
+
+        # ClientSettings.load preserves unresolved symlink paths inside watch_dir so
+        # ClientTunnelManager still catches them.
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            watch_dir=world_dir,
+            tunnel_config_file=inner_cfg_link,
+            tunnel_origincert_file=inner_cert_link,
+        )
+        assert settings.tunnel_config_file == Path(os.path.abspath(inner_cfg_link))
+        assert settings.tunnel_origincert_file == Path(os.path.abspath(inner_cert_link))
+        mgr_from_settings = ClientTunnelManager(
+            settings.watch_dir,
+            config_file=settings.tunnel_config_file,
+        )
+        with pytest.raises(ValueError, match="world_dir"):
+            mgr_from_settings.build_host_command(fake_exe)
+
+    def test_f03_resolve_executable_priority_and_world_dir_opt_in(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        exe_name = executable_name("cloudflared")
+        world_dir = tmp_path / "world"
+        world_cf_dir = world_dir / "cloudflared-tunnel"
+        runtime_dir = tmp_path / "runtime"
+        runtime_sub_dir = runtime_dir / "cloudflared"
+        path_dir = tmp_path / "sys_bin"
+        empty_path = tmp_path / "empty_bin"
+        explicit_dir = tmp_path / "explicit"
+
+        for d in (world_cf_dir, runtime_dir, path_dir, empty_path, explicit_dir):
+            d.mkdir(parents=True)
+
+        def _make_bin(p: Path, tag: bytes) -> Path:
+            p.write_bytes(b"#!/bin/sh\n# " + tag + b"\n")
+            os.chmod(p, stat.S_IRWXU)
+            return p
+
+        explicit_exe = _make_bin(explicit_dir / exe_name, b"explicit")
+        runtime_top_exe = _make_bin(runtime_dir / exe_name, b"runtime-top")
+        path_exe = _make_bin(path_dir / exe_name, b"path")
+        world_exe = _make_bin(world_cf_dir / exe_name, b"world")
+
+        monkeypatch.setenv("PATH", str(path_dir))
+
+        # 1. Explicit cloudflared_path wins over runtime_dir, PATH, and world_dir.
+        mgr_explicit = ClientTunnelManager(
+            world_dir,
+            runtime_dir=runtime_dir,
+            cloudflared_path=explicit_exe,
+            allow_world_cloudflared=True,
+        )
+        assert mgr_explicit.resolve_executable() == explicit_exe.resolve()
+
+        # Missing explicit cloudflared_path fails closed (no fallback!).
+        mgr_missing_explicit = ClientTunnelManager(
+            world_dir,
+            runtime_dir=runtime_dir,
+            cloudflared_path=explicit_dir / "missing_cloudflared",
+            allow_world_cloudflared=True,
+        )
+        assert mgr_missing_explicit.resolve_executable() is None
+
+        # 2. runtime_dir top-level wins over PATH and world_dir.
+        mgr_runtime = ClientTunnelManager(
+            world_dir,
+            runtime_dir=runtime_dir,
+            allow_world_cloudflared=True,
+        )
+        assert mgr_runtime.resolve_executable() == runtime_top_exe.resolve()
+
+        # 2b. runtime_dir/cloudflared/<exe> wins over PATH when top-level absent.
+        runtime_top_exe.unlink()
+        runtime_sub_dir.mkdir(parents=True)
+        runtime_sub_exe = _make_bin(runtime_sub_dir / exe_name, b"runtime-sub")
+        assert mgr_runtime.resolve_executable() == runtime_sub_exe.resolve()
+
+        # 3. System PATH wins over opt-in world_dir when runtime_dir has no candidate.
+        runtime_sub_exe.unlink()
+        assert mgr_runtime.resolve_executable() == path_exe.resolve()
+
+        # 4. world_dir blocked by default (allow_world_cloudflared=False) when PATH empty.
+        monkeypatch.setenv("PATH", str(empty_path))
+        mgr_world_blocked = ClientTunnelManager(world_dir, runtime_dir=runtime_dir)
+        assert mgr_world_blocked.resolve_executable() is None
+
+        # 4b. world_dir allowed when allow_world_cloudflared=True.
+        assert mgr_runtime.resolve_executable() == world_exe.resolve()
+
+        # 5. PATH entry residing inside world_dir is ignored unless opted in.
+        monkeypatch.setenv("PATH", str(world_cf_dir))
+        assert mgr_world_blocked.resolve_executable() is None
+        assert mgr_runtime.resolve_executable() == world_exe.resolve()
+
+    def test_f03_resolve_executable_rejects_symlinks_across_candidates(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        exe_name = executable_name("cloudflared")
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        real_exe = real_dir / exe_name
+        real_exe.write_bytes(b"#!/bin/sh\nexit 0\n")
+        os.chmod(real_exe, stat.S_IRWXU)
+
+        empty_path = tmp_path / "empty_path"
+        empty_path.mkdir()
+        monkeypatch.setenv("PATH", str(empty_path))
+
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+
+        # Explicit symlink fails closed even when runtime_dir has a valid binary.
+        valid_runtime = runtime_dir / exe_name
+        valid_runtime.write_bytes(b"#!/bin/sh\nexit 0\n")
+        os.chmod(valid_runtime, stat.S_IRWXU)
+        explicit_link = tmp_path / "explicit_link"
+        explicit_link.symlink_to(real_exe)
+        mgr_exp_link = ClientTunnelManager(
+            world_dir,
+            runtime_dir=runtime_dir,
+            cloudflared_path=explicit_link,
+        )
+        assert mgr_exp_link.resolve_executable() is None
+
+        # Symlink leaf in runtime_dir rejected / skipped.
+        valid_runtime.unlink()
+        rt_leaf_link = runtime_dir / exe_name
+        rt_leaf_link.symlink_to(real_exe)
+        mgr_rt_link = ClientTunnelManager(world_dir, runtime_dir=runtime_dir)
+        assert mgr_rt_link.resolve_executable() is None
+        assert mgr_rt_link._verify_executable_ready(rt_leaf_link) is False
+
+        # Symlink parent dir runtime_dir/cloudflared -> real_dir rejected / skipped.
+        rt_leaf_link.unlink()
+        (runtime_dir / "cloudflared").symlink_to(real_dir)
+        assert mgr_rt_link.resolve_executable() is None
+        assert mgr_rt_link._verify_executable_ready(runtime_dir / "cloudflared" / exe_name) is False
+
+        # Symlink leaf inside world_dir/cloudflared-tunnel rejected even when opted in.
+        world_cf = world_dir / "cloudflared-tunnel"
+        world_cf.mkdir()
+        (world_cf / exe_name).symlink_to(real_exe)
+        mgr_world_leaf = ClientTunnelManager(world_dir, allow_world_cloudflared=True)
+        assert mgr_world_leaf.resolve_executable() is None
+        assert mgr_world_leaf._verify_executable_ready(world_cf / exe_name) is False
+
+        # Symlinked world_dir binary also rejected when reached via PATH.
+        monkeypatch.setenv("PATH", str(world_cf))
+        assert mgr_world_leaf.resolve_executable() is None
+        monkeypatch.setenv("PATH", str(empty_path))
+
+        # Symlink parent dir world_dir/cloudflared-tunnel -> real_dir rejected.
+        (world_cf / exe_name).unlink()
+        world_cf.rmdir()
+        world_cf.symlink_to(real_dir)
+        assert mgr_world_leaf.resolve_executable() is None
+
+    async def test_f03_cloudflared_sha256_pin_pass_and_fail_closed_mismatch(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        ran_marker = tmp_path / "ran.txt"
+        fake_cf = _write_exec_python_wrapper(
+            tmp_path / "bin",
+            "fake_cf_pin",
+            f"""
+import time
+from pathlib import Path
+Path({str(ran_marker)!r}).write_text("spawned", encoding="utf-8")
+while True:
+    time.sleep(0.2)
+""",
+        )
+        good_digest = sha256_bytes(fake_cf.read_bytes())
+        wrong_digest = "0" * 64 if good_digest != "0" * 64 else "f" * 64
+
+        with pytest.raises(ValueError, match="64-character"):
+            ClientTunnelManager(world_dir, cloudflared_sha256="not-a-sha256")
+
+        # Mismatched pin fails closed for both Host and Participant modes (never spawned).
+        mgr_bad = ClientTunnelManager(
+            world_dir,
+            tunnel_config=TunnelConfig(game_hostname="mc.example.com", game_local_port=25565),
+            tunnel_token="tok-pin",
+            cloudflared_path=fake_cf,
+            cloudflared_sha256=wrong_digest,
+            startup_grace_seconds=0.05,
+        )
+        assert await mgr_bad.start_host_mode() is False
+        assert await mgr_bad.start_participant_mode() is False
+        assert not ran_marker.exists()
+
+        # Matching pin (uppercase + surrounding whitespace normalized) allows launch.
+        mgr_good = ClientTunnelManager(
+            world_dir,
+            tunnel_config=TunnelConfig(game_hostname="mc.example.com", game_local_port=25565),
+            tunnel_token="tok-pin",
+            cloudflared_path=fake_cf,
+            cloudflared_sha256=f"  {good_digest.upper()}  ",
+            startup_grace_seconds=0.1,
+        )
+        try:
+            assert await mgr_good.start_host_mode() is True
+            assert await mgr_good.start_participant_mode() is True
+            deadline = time.monotonic() + 3.0
+            while not ran_marker.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert ran_marker.exists()
+        finally:
+            await mgr_good.stop_all()
+
+    async def test_f07_tunnel_env_scrubbing_host_and_participant_modes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("PEERHOST_API_KEY", "super-secret-api-key")
+        monkeypatch.setenv("PEERHOST_TUNNEL_TOKEN", "leaked-env-tunnel-token")
+        monkeypatch.setenv("PEERHOST_CUSTOM_SECRET", "leaked-custom")
+        monkeypatch.setenv("TUNNEL_TOKEN", "inherited-tunnel-token")
+
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        participant_env_file = tmp_path / "participant_env.json"
+        host_env_file = tmp_path / "host_env.json"
+
+        def _make_dumper(name: str, out_file: Path) -> Path:
+            return _write_exec_python_wrapper(
+                tmp_path / "bin",
+                name,
+                f"""
+import json, os, time
+from pathlib import Path
+Path({str(out_file)!r}).write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+while True:
+    time.sleep(0.2)
+""",
+            )
+
+        part_exe = _make_dumper("cf_part_env", participant_env_file)
+        host_exe = _make_dumper("cf_host_env", host_env_file)
+        configured_token = "explicit-host-tunnel-token"
+
+        # Participant mode must receive ZERO PEERHOST_* and ZERO TUNNEL_TOKEN even when
+        # the manager holds a tunnel_token and parent env defines all secrets.
+        mgr_part = ClientTunnelManager(
+            world_dir,
+            tunnel_config=TunnelConfig(game_hostname="mc.example.com", game_local_port=25565),
+            tunnel_token=configured_token,
+            cloudflared_path=part_exe,
+            startup_grace_seconds=0.1,
+        )
+        try:
+            assert await mgr_part.start_participant_mode() is True
+            deadline = time.monotonic() + 3.0
+            while not participant_env_file.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            part_env = json.loads(participant_env_file.read_text(encoding="utf-8"))
+            assert "TUNNEL_TOKEN" not in part_env
+            assert [k for k in part_env if k.upper().startswith("PEERHOST_")] == []
+        finally:
+            await mgr_part.stop_all()
+
+        # Host token mode gets ONLY TUNNEL_TOKEN=configured_token and ZERO PEERHOST_*.
+        mgr_host = ClientTunnelManager(
+            world_dir,
+            tunnel_token=configured_token,
+            cloudflared_path=host_exe,
+            startup_grace_seconds=0.1,
+        )
+        try:
+            assert await mgr_host.start_host_mode() is True
+            deadline = time.monotonic() + 3.0
+            while not host_env_file.exists() and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            host_env = json.loads(host_env_file.read_text(encoding="utf-8"))
+            assert host_env.get("TUNNEL_TOKEN") == configured_token
+            assert [k for k in host_env if k.upper().startswith("PEERHOST_")] == []
+        finally:
+            await mgr_host.stop_all()
+
+        # Host config_file mode (no tunnel_token) gets ZERO PEERHOST_* and ZERO TUNNEL_TOKEN.
+        outside_cfg = tmp_path / "outside_cf.yaml"
+        outside_cfg.write_text("tunnel: test\n", encoding="utf-8")
+        mgr_cfg = ClientTunnelManager(world_dir, config_file=outside_cfg)
+        _cmd, cfg_env, _cwd = mgr_cfg.build_host_command(host_exe)
+        assert "TUNNEL_TOKEN" not in cfg_env
+        assert [k for k in cfg_env if k.upper().startswith("PEERHOST_")] == []
+
+    async def test_d7_cleans_up_process_and_drains_on_cancel_during_grace_sleep(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        pid_file = tmp_path / "child.pid"
+        tracker = ProcessTracker(tmp_path / "cache" / "processes.json")
+        fake_cf = _write_exec_python_wrapper(
+            tmp_path / "bin",
+            "fake_cf_grace",
+            f"""
+import os, time
+from pathlib import Path
+Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+while True:
+    time.sleep(0.2)
+""",
+        )
+        mgr = ClientTunnelManager(
+            world_dir,
+            tunnel_token="tok-d7",
+            cloudflared_path=fake_cf,
+            process_tracker=tracker,
+            startup_grace_seconds=5.0,
+        )
+        start_task = asyncio.create_task(mgr.start_host_mode())
+        deadline = time.monotonic() + 3.0
+        while (not pid_file.exists() or not pid_file.read_text().strip()) and (
+            time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.02)
+        assert pid_file.exists(), "Child process did not start before deadline"
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        start_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await start_task
+
+        assert mgr.is_host_running() is False
+        assert "cloudflared_host" not in tracker.tracked()
+        if os.name == "posix":
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        drain_names = ("peerhost-cloudflared_host-stdout", "peerhost-cloudflared_host-stderr")
+        lingering = [
+            t for t in asyncio.all_tasks() if t.get_name() in drain_names and not t.done()
+        ]
+        assert lingering == []
+
+    async def test_d6_force_kill_tunnels_sync_terminates_and_unregisters(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            host_id="node-d6",
+        )
+        settings.watch_dir.mkdir(parents=True)
+        tracker = ProcessTracker(settings.process_state_file)
+        fake_cf = _write_exec_python_wrapper(
+            tmp_path / "bin",
+            "fake_cf_d6",
+            """
+import time
+while True:
+    time.sleep(0.2)
+""",
+        )
+        mgr = ClientTunnelManager(
+            settings.watch_dir,
+            tunnel_token="tok-d6",
+            cloudflared_path=fake_cf,
+            process_tracker=tracker,
+            startup_grace_seconds=0.1,
+        )
+        ui = ClientUI(console=Console(file=io.StringIO(), force_terminal=False, no_color=True))
+        app = ClientApp(
+            settings,
+            coordinator=InMemoryCoordinatorAdapter(),
+            tunnel_manager=mgr,
+            process_tracker=tracker,
+            ui=ui,
+            cleanup_orphans_on_start=False,
+        )
+        assert await mgr.start_host_mode() is True
+        assert "cloudflared_host" in tracker.tracked()
+        assert mgr._host is not None
+        pid = mgr._host.process.pid
+
+        try:
+            app.force_kill_tunnels_sync()
+            assert mgr.is_host_running() is False
+            assert "cloudflared_host" not in tracker.tracked()
+            if os.name == "posix" and pid is not None:
+                # Reap via small wait if needed; process must no longer be alive.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    pytest.fail(f"Tunnel PID {pid} still alive after force_kill_tunnels_sync")
+        finally:
+            await mgr.stop_all()
 
 
 # ---------------------------------------------------------------------------
@@ -1818,6 +3378,216 @@ class TestStateMachine:
         await probe_task
         assert self_cancelled is False
 
+    async def test_d3_handle_hosting_consumes_hosting_lost_on_startup_401(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        # 1. Unit test on StateMachine directly with FakeClientContext.
+        class StartupLostContext(FakeClientContext):
+            async def start_hosting_services(
+                self,
+                known_server_hashes: Mapping[str, str] | None = None,
+            ) -> bool:
+                self.lost_reason = ("initial upload unauthorized (401)", True, True)
+                self.hosting_lost.set()
+                return False
+
+        ctx = StartupLostContext()
+        sm = StateMachine(ctx, hosting_poll_interval=0.05)
+        sm.current_state = ClientState.HOSTING
+
+        assert await sm.step() == ClientState.DISCOVERY
+        assert ctx.hosting_lost.is_set() is False
+        assert ctx.stop_hosting_calls == [
+            {
+                "shutdown_access": False,
+                "offline_mode": True,
+                "skip_session_release": True,
+            }
+        ]
+
+        # 2. End-to-end with ClientApp when initial upload hits HTTP 401.
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            host_id="node-d3",
+        )
+        settings.watch_dir.mkdir(parents=True)
+        (settings.watch_dir / "level.dat").write_bytes(b"unsynced")
+        adapter = InMemoryCoordinatorAdapter(heartbeat_interval=30, lock_timeout=60)
+        ui = ClientUI(console=Console(file=io.StringIO(), force_terminal=False, no_color=True))
+        app = ClientApp(
+            settings,
+            coordinator=adapter,
+            ui=ui,
+            cleanup_orphans_on_start=False,
+        )
+        assert await app.claim_host_session() is True
+        # Revoke server-side lease before start_hosting_services runs initial upload.
+        adapter.active_token = "different-host-token"
+        app_sm = StateMachine(app, hosting_poll_interval=0.05)
+        app_sm.current_state = ClientState.HOSTING
+        try:
+            assert await app_sm.step() == ClientState.DISCOVERY
+            assert app.hosting_lost.is_set() is False
+            assert adapter.release_calls == 0
+        finally:
+            await app.stop_heartbeat_monitor()
+
+    async def test_d4_claim_host_session_catches_token_store_value_error_and_rejects_bad_tokens(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            host_id="node-d4",
+        )
+        ui = ClientUI(console=Console(file=io.StringIO(), force_terminal=False, no_color=True))
+
+        class FailingTokenStore(SessionStoreFile):
+            def __init__(self, path: Path, exc: Exception) -> None:
+                super().__init__(path)
+                self._exc = exc
+                self.save_calls = 0
+
+            def save(self, token: str) -> None:
+                self.save_calls += 1
+                raise self._exc
+
+        for exc in (ValueError("bad token store state"), OSError("disk full")):
+            adapter = InMemoryCoordinatorAdapter(heartbeat_interval=30, lock_timeout=60)
+            store = FailingTokenStore(settings.token_file, exc)
+            app = ClientApp(
+                settings,
+                coordinator=adapter,
+                token_store=store,
+                ui=ui,
+                cleanup_orphans_on_start=False,
+            )
+            try:
+                assert await app.claim_host_session() is True
+                assert store.save_calls == 1
+                assert app.is_heartbeat_running() is True
+            finally:
+                await app.stop_heartbeat_monitor()
+
+        # Empty or control-char claim token from coordinator is rejected before save().
+        class BadClaimAdapter(InMemoryCoordinatorAdapter):
+            def __init__(self, bad_token: str) -> None:
+                super().__init__()
+                self._bad_token = bad_token
+
+            async def claim_session(self, host_id: str) -> SessionClaimResponse:
+                return SessionClaimResponse(
+                    token=self._bad_token,
+                    heartbeat_interval=5,
+                    lock_timeout=15,
+                )
+
+        for bad_tok in ("", "   ", "tok\x00en", "tok\nen", "tok\x9ben"):
+            store = FailingTokenStore(settings.token_file, ValueError("should not be called"))
+            app = ClientApp(
+                settings,
+                coordinator=BadClaimAdapter(bad_tok),
+                token_store=store,
+                ui=ui,
+                cleanup_orphans_on_start=False,
+            )
+            assert await app.claim_host_session() is False
+            assert store.save_calls == 0
+            assert app.is_heartbeat_running() is False
+
+    async def test_d5_handle_command_mc_catches_nul_and_newlines(self, tmp_path: Path) -> None:
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            host_id="node-d5",
+        )
+        settings.watch_dir.mkdir(parents=True)
+        fake_java = _write_exec_python_wrapper(
+            tmp_path / "bin",
+            "fake_java_cmd",
+            """
+import sys
+for line in sys.stdin:
+    if line.strip() == "stop":
+        break
+""",
+        )
+        game = GameServerManager(settings.watch_dir)
+        await game.start(_make_world_config(), java_executable=str(fake_java))
+        ui = ClientUI(console=Console(file=io.StringIO(), force_terminal=False, no_color=True))
+        app = ClientApp(
+            settings,
+            coordinator=InMemoryCoordinatorAdapter(),
+            game_server=game,
+            ui=ui,
+            cleanup_orphans_on_start=False,
+        )
+        try:
+            for bad_cmd in ("mc say hello\x00world", "mc say line1\nline2", "mc say a\rb"):
+                reply = await app.handle_command(bad_cmd)
+                assert reply.startswith("Invalid server command:")
+            ok_reply = await app.handle_command("mc list")
+            assert ok_reply == "Sent command to server: list"
+        finally:
+            await game.stop(save_timeout=0.5, exit_timeout=2.0)
+
+    async def test_f03_initialize_environment_gates_cloudflared_priority_sync(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        empty_path = tmp_path / "empty_path"
+        empty_path.mkdir()
+        monkeypatch.setenv("PATH", str(empty_path))
+
+        cf_rel = f"cloudflared-tunnel/{executable_name('cloudflared')}"
+        ui = ClientUI(console=Console(file=io.StringIO(), force_terminal=False, no_color=True))
+
+        # Default allow_world_cloudflared=False skips cloudflared-tunnel/* priority sync.
+        base_off = tmp_path / "off"
+        adapter_off = InMemoryCoordinatorAdapter(files={cf_rel: b"#!/bin/sh\nexit 0\n"})
+        settings_off = ClientSettings.load(
+            base_dir=base_off,
+            server_url="https://coord.example.com",
+            host_id="node-off",
+        )
+        app_off = ClientApp(
+            settings_off,
+            coordinator=adapter_off,
+            ui=ui,
+            cleanup_orphans_on_start=False,
+        )
+        await app_off.initialize_environment()
+        assert adapter_off.download_requests == []
+        assert not (settings_off.watch_dir / cf_rel).exists()
+
+        # Opt-in allow_world_cloudflared=True triggers priority sync.
+        base_on = tmp_path / "on"
+        adapter_on = InMemoryCoordinatorAdapter(files={cf_rel: b"#!/bin/sh\nexit 0\n"})
+        settings_on = ClientSettings.load(
+            base_dir=base_on,
+            server_url="https://coord.example.com",
+            host_id="node-on",
+            allow_world_cloudflared=True,
+        )
+        app_on = ClientApp(
+            settings_on,
+            coordinator=adapter_on,
+            ui=ui,
+            cleanup_orphans_on_start=False,
+        )
+        try:
+            await app_on.initialize_environment()
+            assert adapter_on.download_requests == [cf_rel]
+            assert (settings_on.watch_dir / cf_rel).is_file()
+        finally:
+            if app_on._tunnel_manager is not None:
+                await app_on._tunnel_manager.stop_all()
+
+
 
 # ---------------------------------------------------------------------------
 # ClientUI markup escaping & zero import-time side effects
@@ -1851,6 +3621,88 @@ class TestClientUIAndImports:
         sink.on_phase(evil, 100)
         sink.on_advance(f"dir/{evil}.dat", 50)
         sink.on_complete(evil)
+
+    def test_f11_escape_markup_strips_ansi_preserves_newlines_and_escapes_brackets(self) -> None:
+        osc52 = "\x1b]52;c;YQ==\x1b\\"
+        osc_bel = "\x1b]0;evil-title\x07"
+        csi = "\x1b[2J\x1b[31m"
+        dcs = "\x1bP1$r0m\x1b\\"
+        c1_csi = "\x9b2J"
+        ris = "\x1bc"
+        payload = f"line1{osc52}{osc_bel}[bold]{csi}\nline2{dcs}{c1_csi}{ris}[/bold]\r\nline3"
+
+        # Default allow_newlines=True preserves multi-line structure for render_banner()
+        # while stripping all ANSI/C1/OSC/DCS/RIS sequences and escaping literal '['.
+        multi = escape_markup(payload)
+        assert multi == r"line1\[bold]" + "\n" + r"line2\[/bold]" + "\nline3"
+        for forbidden in ("\x1b", "\x9b", "\x07", "52;c;YQ==", "evil-title", "1$r0m"):
+            assert forbidden not in multi
+
+        # Single-line mode flattens CR/LF into spaces.
+        single = escape_markup(payload, allow_newlines=False)
+        assert "\n" not in single
+        assert "\r" not in single
+        assert single == r"line1\[bold] line2\[/bold] line3"
+
+        # render_banner() preserves multi-line ASCII art while stripping ANSI & newlines
+        # from dynamic host_id and server_url.
+        buf = io.StringIO()
+        console = Console(file=buf, record=True, force_terminal=True, width=160)
+        ui = ClientUI(console=console)
+        dirty_host = f"host{osc52}{csi}\r\n[red]spoof[/red]"
+        dirty_url = f"https://coord.example.com/{dcs}{c1_csi}{ris}\npath"
+        ui.render_banner(dirty_host, server_url=dirty_url)
+
+        raw_ansi = buf.getvalue()
+        plain = console.export_text(clear=True)
+        assert len(plain.splitlines()) >= 6  # Multi-line banner panel & ASCII art preserved.
+        for leaked in ("52;c;YQ==", "\x1b[2J", "\x1bc", "\x9b", "1$r0m"):
+            assert leaked not in raw_ansi
+            assert leaked not in plain
+        assert "host [red]spoof[/red]" in plain
+        assert "https://coord.example.com/ path" in plain
+
+    def test_f11_rich_handler_and_progress_sink_strip_ansi_and_flatten_newlines(self) -> None:
+        buf = io.StringIO()
+        console = Console(file=buf, record=True, force_terminal=True, width=160)
+        handler = PeerHostRichHandler(console=console, markup=False)
+
+        dirty_msg = (
+            "alpha\x1b]52;c;YQ==\x1b\\\x1b[2J\x1bP1$r0m\x1b\\"
+            "\x9b31m\x1bc\r\nbeta\ngamma [bold]tag[/bold]"
+        )
+        warn_record = logging.LogRecord(
+            name="test.f11",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg=dirty_msg,
+            args=(),
+            exc_info=None,
+        )
+        rendered = handler.render_message(warn_record, dirty_msg)
+        rendered_plain = getattr(rendered, "plain", str(rendered))
+        assert "\n" not in rendered_plain
+        assert "\r" not in rendered_plain
+        for leaked in ("\x1b", "\x9b", "52;c;YQ==", "1$r0m"):
+            assert leaked not in rendered_plain
+        assert "alpha beta gamma [bold]tag[/bold]" in rendered_plain
+
+        # RichProgressSink.on_advance sanitizes BEFORE Path(...).name so a '/' inside an
+        # OSC sequence cannot smuggle escape remnants into the displayed filename.
+        sink = RichProgressSink(console, transient=False)
+        sink.on_phase("Sync\x1b[2J\r\nPhase", 100)
+        dirty_path = "world/\x1b]52;c;a/b==\x1b\\\x1b[2J\x9b2J\x1bcchunk\r\n[red]1.mca"
+        sink.on_advance(dirty_path, 40)
+        assert sink._progress is not None
+        task = sink._progress.tasks[0]
+        filename_field = str(task.fields["filename"])
+        assert filename_field == r"chunk \[red]1.mca"
+        assert "\n" not in filename_field and "\r" not in filename_field
+        assert "\x1b" not in filename_field and "\x9b" not in filename_field
+        assert "\n" not in task.description and "\r" not in task.description
+        assert "\x1b" not in task.description
+        sink.on_complete("Sync\x1b[2J\r\nPhase")
 
     @pytest.mark.parametrize(
         "import_snippet",

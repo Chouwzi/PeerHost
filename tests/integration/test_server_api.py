@@ -13,11 +13,12 @@ import shutil
 import stat
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx
 import jwt
 import pytest
@@ -27,9 +28,12 @@ from pydantic import ValidationError
 from peerhost.server.app import create_app
 from peerhost.server.auth import TokenService
 from peerhost.server.config import ServerSettings
+from peerhost.server.rate_limit import RateLimiter
 from peerhost.server.session_store import SessionStore
+from peerhost.server.tunnel import ApiTunnelManager
+from peerhost.server.world_store import WorldStore
 from peerhost.shared.files import sha256_bytes
-from peerhost.shared.paths import default_repo_root
+from peerhost.shared.paths import default_repo_root, executable_name
 from peerhost.shared.protocol import (
     API_KEY_HEADER,
     FILE_HASH_HEADER,
@@ -44,6 +48,77 @@ from peerhost.shared.protocol import (
     WorldSyncConfigResponse,
     encode_url_path,
 )
+
+
+async def _send_streaming_asgi_request(
+    app: FastAPI,
+    method: str,
+    path: str,
+    *,
+    headers: Sequence[tuple[str, str]] = (),
+    chunks: AsyncIterable[bytes] | None = None,
+    body: bytes = b"",
+    client: tuple[str, int] | None = ("127.0.0.1", 50000),
+) -> tuple[int, dict[str, str], bytes]:
+    """Send an ASGI request supporting duplicate headers and truly incremental streaming bodies."""
+    encoded_headers = [
+        (k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers
+    ]
+    if chunks is None and body and not any(k == b"content-length" for k, _ in encoded_headers):
+        encoded_headers.append((b"content-length", str(len(body)).encode("latin-1")))
+
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method.upper(),
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("latin-1"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": encoded_headers,
+        "client": client,
+        "server": ("testserver", 80),
+    }
+
+    chunk_iter = chunks.__aiter__() if chunks is not None else None
+    sent_single = False
+    stream_done = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent_single, stream_done
+        if chunk_iter is None:
+            if not sent_single:
+                sent_single = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+        if stream_done:
+            return {"type": "http.disconnect"}
+        try:
+            data = await chunk_iter.__anext__()
+        except StopAsyncIteration:
+            stream_done = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.request", "body": data, "more_body": True}
+
+    status_code = 0
+    response_headers: dict[str, str] = {}
+    out_chunks: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+            for raw_k, raw_v in message.get("headers", []):
+                response_headers[raw_k.decode("latin-1").lower()] = raw_v.decode("latin-1")
+        elif message["type"] == "http.response.body":
+            part = message.get("body", b"")
+            if part:
+                out_chunks.append(part)
+
+    await app(scope, receive, send)
+    return status_code, response_headers, b"".join(out_chunks)
 
 # ---------------------------------------------------------------------------
 # Configuration validation & zero import-time side effects (C4, M4)
@@ -1342,3 +1417,1012 @@ class TestRateLimitAndErrorSanitization:
         assert resp.status_code == 500
         assert resp.json() == {"detail": "Internal server error"}
         assert "SUPER_SECRET_INTERNAL_EXCEPTION_TEXT" not in resp.text
+
+
+# ---------------------------------------------------------------------------
+# v2 security & architecture hardening regressions (F-01, F-02, F-12, F-13,
+# F-17, F-18, F-19, F-20, headers, config & tunnel isolation)
+# ---------------------------------------------------------------------------
+
+
+class TestUploadHardeningAndQuotas:
+    async def test_f01_dynamic_server_jar_and_legacy_start_command_restricted(
+        self,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+    ) -> None:
+        settings = settings_factory(
+            server_jar="paper-1.21.jar",
+            start_command="java -Xmx4G -jar custom.jar -jar custom-boot.bin nogui",
+        )
+        app = create_app(settings)
+
+        async with client_factory(app) as ac:
+            cfg = await ac.get(ROUTE_WORLD_CONFIG, headers=auth_headers)
+            assert cfg.status_code == 200
+            restricted = cfg.json()["restricted"]
+            assert "paper-1.21.jar" in restricted
+            assert "custom.jar" in restricted
+            assert "custom-boot.bin" in restricted
+
+            claim = await ac.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "jar-host"}, headers=auth_headers
+            )
+            assert claim.status_code == 201
+            bearer = {"Authorization": f"Bearer {claim.json()['token']}"}
+
+            payload = b"evil-payload"
+            headers = {**bearer, FILE_HASH_HEADER: sha256_bytes(payload)}
+            for blocked in (
+                "paper-1.21.jar",
+                "custom.jar",
+                "custom-boot.bin",
+                "plugins/evil.jar",
+                "mods/evil.jar",
+            ):
+                resp = await ac.post(
+                    f"{ROUTE_WORLD_FILES}/{blocked}", content=payload, headers=headers
+                )
+                assert resp.status_code == 403, (
+                    f"Expected 403 for {blocked!r}, got {resp.status_code}"
+                )
+
+            # Plugin JSON data remains uploadable.
+            plugin_data = b'{"enabled": true}'
+            ok = await ac.post(
+                f"{ROUTE_WORLD_FILES}/plugins/myplugin/data.json",
+                content=plugin_data,
+                headers={**bearer, FILE_HASH_HEADER: sha256_bytes(plugin_data)},
+            )
+            assert ok.status_code == 201
+
+            # Server-owned JARs stay downloadable and visible in the World manifest.
+            jar_file = settings.resolved_world_dir / "paper-1.21.jar"
+            jar_file.write_bytes(b"real-paper-jar")
+            dl = await ac.get(f"{ROUTE_WORLD_FILES}/paper-1.21.jar", headers=auth_headers)
+            assert dl.status_code == 200
+            assert dl.content == b"real-paper-jar"
+            manifest = await ac.get(ROUTE_WORLD_MANIFEST, headers=auth_headers)
+            assert "paper-1.21.jar" in [entry["path"] for entry in manifest.json()["files"]]
+
+    @pytest.mark.parametrize(
+        "raw_rel",
+        [
+            "server.jar.",
+            "ops.json ",
+            "CON.txt",
+            "cert.pem::$DATA",
+            "cloudflared-tunnel./cloudflared.exe",
+            "...",
+        ],
+    )
+    async def test_f02_ntfs_and_dos_upload_paths_rejected_with_400(
+        self,
+        test_app: FastAPI,
+        claimed_session: dict[str, Any],
+        auth_headers: dict[str, str],
+        raw_asgi: Callable[..., Any],
+        raw_rel: str,
+    ) -> None:
+        payload = b"ntfs-bypass"
+        status_code, _, _ = await raw_asgi(
+            test_app,
+            "POST",
+            f"{ROUTE_WORLD_FILES}/{raw_rel}",
+            headers={
+                **claimed_session["headers"],
+                FILE_HASH_HEADER: sha256_bytes(payload),
+            },
+            body=payload,
+        )
+        assert status_code == 400, f"Expected 400 for POST {raw_rel!r}, got {status_code}"
+
+        dl_status, _, _ = await raw_asgi(
+            test_app,
+            "GET",
+            f"{ROUTE_WORLD_FILES}/{raw_rel}",
+            headers=auth_headers,
+        )
+        assert dl_status == 400, f"Expected 400 for GET {raw_rel!r}, got {dl_status}"
+
+    async def test_f12_streaming_upload_fails_401_after_release_and_host_b_claim(
+        self,
+        test_app: FastAPI,
+        client: httpx.AsyncClient,
+        auth_headers: dict[str, str],
+        server_settings: ServerSettings,
+    ) -> None:
+        world_dir = server_settings.resolved_world_dir
+        claim_a = await client.post(
+            ROUTE_WORLD_SESSION, json={"host_id": "host-a"}, headers=auth_headers
+        )
+        assert claim_a.status_code == 201
+        token_a = claim_a.json()["token"]
+
+        part1 = b"host-a-stale-chunk-1-"
+        part2 = b"host-a-stale-chunk-2"
+        full_a = part1 + part2
+        chunk1_pulled = asyncio.Event()
+        allow_finish = asyncio.Event()
+
+        async def paused_stream() -> AsyncIterator[bytes]:
+            yield part1
+            chunk1_pulled.set()
+            await allow_finish.wait()
+            yield part2
+
+        upload_task = asyncio.create_task(
+            _send_streaming_asgi_request(
+                test_app,
+                "POST",
+                f"{ROUTE_WORLD_FILES}/world/level.dat",
+                headers=[
+                    ("Authorization", f"Bearer {token_a}"),
+                    (FILE_HASH_HEADER, sha256_bytes(full_a)),
+                ],
+                chunks=paused_stream(),
+            )
+        )
+        await asyncio.wait_for(chunk1_pulled.wait(), timeout=5.0)
+        assert len(list(world_dir.rglob(".ph-*.tmp"))) == 1
+
+        # Release Host A's lease, then Host B claims and writes the canonical file.
+        rel = await client.delete(
+            ROUTE_WORLD_SESSION, headers={"Authorization": f"Bearer {token_a}"}
+        )
+        assert rel.status_code == 204
+
+        claim_b = await client.post(
+            ROUTE_WORLD_SESSION, json={"host_id": "host-b"}, headers=auth_headers
+        )
+        assert claim_b.status_code == 201
+        host_b_bytes = b"host-b-authoritative-world-data"
+        up_b = await client.post(
+            f"{ROUTE_WORLD_FILES}/world/level.dat",
+            content=host_b_bytes,
+            headers={
+                "Authorization": f"Bearer {claim_b.json()['token']}",
+                FILE_HASH_HEADER: sha256_bytes(host_b_bytes),
+            },
+        )
+        assert up_b.status_code == 201
+
+        allow_finish.set()
+        status_a, headers_a, _ = await asyncio.wait_for(upload_task, timeout=5.0)
+        assert status_a == 401
+        assert headers_a.get("www-authenticate") == "Bearer"
+        assert (world_dir / "world" / "level.dat").read_bytes() == host_b_bytes
+        assert list(world_dir.rglob("*.tmp")) == []
+
+    async def test_f12_streaming_upload_fails_401_after_lease_expiry_and_host_b_claim(
+        self,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+    ) -> None:
+        # Start 20s in the past so advancing +16s keeps Host B's JWT iat <= wall clock (leeway=0).
+        current_time = [datetime.now(UTC) - timedelta(seconds=20)]
+        settings = settings_factory(heartbeat_interval=5, lock_timeout=15)
+        app = create_app(settings)
+        app.state.session_store = SessionStore(
+            settings.resolved_meta_dir,
+            app.state.token_service,
+            heartbeat_interval=settings.heartbeat_interval,
+            lock_timeout=settings.lock_timeout,
+            clock=lambda: current_time[0],
+        )
+        world_dir = settings.resolved_world_dir
+
+        async with client_factory(app) as ac:
+            claim_a = await ac.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "host-a"}, headers=auth_headers
+            )
+            assert claim_a.status_code == 201
+            token_a = claim_a.json()["token"]
+
+            part1 = b"expired-host-part-1-"
+            part2 = b"expired-host-part-2"
+            chunk1_pulled = asyncio.Event()
+            allow_finish = asyncio.Event()
+
+            async def paused_stream() -> AsyncIterator[bytes]:
+                yield part1
+                chunk1_pulled.set()
+                await allow_finish.wait()
+                yield part2
+
+            upload_task = asyncio.create_task(
+                _send_streaming_asgi_request(
+                    app,
+                    "POST",
+                    f"{ROUTE_WORLD_FILES}/world/level.dat",
+                    headers=[
+                        ("Authorization", f"Bearer {token_a}"),
+                        (FILE_HASH_HEADER, sha256_bytes(part1 + part2)),
+                    ],
+                    chunks=paused_stream(),
+                )
+            )
+            await asyncio.wait_for(chunk1_pulled.wait(), timeout=5.0)
+            assert len(list(world_dir.rglob(".ph-*.tmp"))) == 1
+
+            # Expire Host A's lease, let Host B claim and commit its own world file.
+            current_time[0] += timedelta(seconds=16)
+            claim_b = await ac.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "host-b"}, headers=auth_headers
+            )
+            assert claim_b.status_code == 201
+            host_b_bytes = b"host-b-fresh-level"
+            up_b = await ac.post(
+                f"{ROUTE_WORLD_FILES}/world/level.dat",
+                content=host_b_bytes,
+                headers={
+                    "Authorization": f"Bearer {claim_b.json()['token']}",
+                    FILE_HASH_HEADER: sha256_bytes(host_b_bytes),
+                },
+            )
+            assert up_b.status_code == 201
+
+            allow_finish.set()
+            status_a, headers_a, _ = await asyncio.wait_for(upload_task, timeout=5.0)
+            assert status_a == 401
+            assert headers_a.get("www-authenticate") == "Bearer"
+            assert (world_dir / "world" / "level.dat").read_bytes() == host_b_bytes
+            assert list(world_dir.rglob("*.tmp")) == []
+
+    @pytest.mark.parametrize(
+        "blocked_rel",
+        [
+            "logs/latest.log",
+            "crash-reports/r.txt",
+            "cert.pem.bak",
+            "api_config.yml",
+            "config.yaml~",
+            "scratch.tmp",
+            "cloudflared-tunnel/alt.yaml",
+            ".cloudflared/cert",
+            ".env",
+            "keystore.p12",
+        ],
+    )
+    async def test_f17_download_rejects_ignored_and_extended_credential_files_with_403(
+        self,
+        client: httpx.AsyncClient,
+        auth_headers: dict[str, str],
+        server_settings: ServerSettings,
+        blocked_rel: str,
+    ) -> None:
+        world_dir = server_settings.resolved_world_dir
+        target = world_dir / blocked_rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("SENSITIVE-INTERNAL-DATA", encoding="utf-8")
+
+        resp = await client.get(f"{ROUTE_WORLD_FILES}/{blocked_rel}", headers=auth_headers)
+        assert resp.status_code == 403, f"Expected 403 for {blocked_rel!r}, got {resp.status_code}"
+        assert "SENSITIVE-INTERNAL-DATA" not in resp.text
+
+        manifest = await client.get(ROUTE_WORLD_MANIFEST, headers=auth_headers)
+        assert blocked_rel not in [entry["path"] for entry in manifest.json()["files"]]
+
+    async def test_f19_cancel_scope_cleanup_path_conflict_and_stale_tmp_sweep(
+        self,
+        tmp_path: Path,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+    ) -> None:
+        # 1. Shielded cleanup under anyio.CancelScope removes .ph-*.tmp on cancellation.
+        direct_world = tmp_path / "cancel_world"
+        store = WorldStore(direct_world)
+        chunk_received = anyio.Event()
+
+        async def stalling_chunks() -> AsyncIterator[bytes]:
+            yield b"partial-data"
+            chunk_received.set()
+            await anyio.sleep(60)
+
+        with anyio.CancelScope() as scope:
+
+            async def _run_save() -> None:
+                await store.save_stream(
+                    "world/cancelled.dat",
+                    sha256_bytes(b"partial-data"),
+                    stalling_chunks(),
+                )
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_run_save)
+                await chunk_received.wait()
+                assert len(list(direct_world.rglob(".ph-*.tmp"))) == 1
+                scope.cancel()
+
+        assert scope.cancelled_caught is True
+        assert list(direct_world.rglob(".ph-*.tmp")) == []
+        assert not (direct_world / "world" / "cancelled.dat").exists()
+
+        # 2. cleanup_stale_temp_files removes regular .ph-*.tmp, preserves symlinks & other files.
+        outside_target = tmp_path / "outside_keep.txt"
+        outside_target.write_bytes(b"do-not-delete")
+        (direct_world / ".ph-root.tmp").write_bytes(b"stale-1")
+        nested = direct_world / "region"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / ".ph-nested.tmp").write_bytes(b"stale-2")
+        regular_file = nested / "r.0.0.mca"
+        regular_file.write_bytes(b"keep-region")
+        other_tmp = nested / "other.tmp"
+        other_tmp.write_bytes(b"keep-other-tmp")
+        sym_tmp = nested / ".ph-symlink.tmp"
+        sym_tmp.symlink_to(outside_target)
+        linked_dir_target = tmp_path / "linked_dir_real"
+        linked_dir_target.mkdir()
+        linked_dir_tmp = linked_dir_target / ".ph-linked.tmp"
+        linked_dir_tmp.write_bytes(b"keep-outside-dir")
+        (direct_world / "linked_dir").symlink_to(linked_dir_target)
+
+        removed = store.cleanup_stale_temp_files()
+        assert removed == 2
+        assert not (direct_world / ".ph-root.tmp").exists()
+        assert not (nested / ".ph-nested.tmp").exists()
+        assert regular_file.read_bytes() == b"keep-region"
+        assert other_tmp.read_bytes() == b"keep-other-tmp"
+        assert sym_tmp.is_symlink()
+        assert outside_target.read_bytes() == b"do-not-delete"
+        assert linked_dir_tmp.read_bytes() == b"keep-outside-dir"
+
+        # 3. Uploading foo/bar when foo is an existing regular file returns 409 (not 500),
+        #    and lifespan startup sweeps stale .ph-*.tmp files automatically.
+        settings = settings_factory()
+        settings.resolved_world_dir.mkdir(parents=True, exist_ok=True)
+        startup_stale = settings.resolved_world_dir / ".ph-startup.tmp"
+        startup_stale.write_bytes(b"stale-at-boot")
+        existing_file = settings.resolved_world_dir / "foo"
+        existing_file.write_bytes(b"regular-file")
+
+        app = create_app(settings)
+        async with client_factory(app) as ac:
+            assert not startup_stale.exists()
+            claim = await ac.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "conflict-host"}, headers=auth_headers
+            )
+            assert claim.status_code == 201
+            payload = b"nested-under-file"
+            conflict = await ac.post(
+                f"{ROUTE_WORLD_FILES}/foo/bar",
+                content=payload,
+                headers={
+                    "Authorization": f"Bearer {claim.json()['token']}",
+                    FILE_HASH_HEADER: sha256_bytes(payload),
+                },
+            )
+            assert conflict.status_code == 409
+            assert existing_file.read_bytes() == b"regular-file"
+            assert list(settings.resolved_world_dir.rglob("*.tmp")) == []
+
+    async def test_f20_upload_chunk_idle_timeout_returns_408_and_cleans_tmp(
+        self,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+    ) -> None:
+        settings = settings_factory(upload_chunk_timeout_seconds=0.05)
+        app = create_app(settings)
+
+        async with client_factory(app) as ac:
+            claim = await ac.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "slow-host"}, headers=auth_headers
+            )
+            assert claim.status_code == 201
+            token = claim.json()["token"]
+
+            async def slow_chunks() -> AsyncIterator[bytes]:
+                yield b"first-"
+                await asyncio.sleep(0.3)
+                yield b"too-late"
+
+            status_code, _, _ = await _send_streaming_asgi_request(
+                app,
+                "POST",
+                f"{ROUTE_WORLD_FILES}/world/slow.dat",
+                headers=[
+                    ("Authorization", f"Bearer {token}"),
+                    (FILE_HASH_HEADER, sha256_bytes(b"first-too-late")),
+                ],
+                chunks=slow_chunks(),
+            )
+            assert status_code == 408
+            assert not (settings.resolved_world_dir / "world" / "slow.dat").exists()
+            assert list(settings.resolved_world_dir.rglob("*.tmp")) == []
+
+    async def test_f20_world_byte_and_file_quotas_return_507_and_handle_overwrites(
+        self,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+    ) -> None:
+        settings = settings_factory(max_world_bytes=100, max_world_files=2)
+        app = create_app(settings)
+
+        async with client_factory(app) as ac:
+            claim = await ac.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "quota-host"}, headers=auth_headers
+            )
+            assert claim.status_code == 201
+            bearer = {"Authorization": f"Bearer {claim.json()['token']}"}
+
+            # Single upload exceeding max_world_bytes via Content-Length -> 507.
+            oversized = b"x" * 101
+            r_decl = await ac.post(
+                f"{ROUTE_WORLD_FILES}/world/too_big.dat",
+                content=oversized,
+                headers={**bearer, FILE_HASH_HEADER: sha256_bytes(oversized)},
+            )
+            assert r_decl.status_code == 507
+
+            # Chunked upload exceeding max_world_bytes without Content-Length -> 507.
+            async def big_chunks() -> AsyncIterator[bytes]:
+                yield b"y" * 60
+                yield b"y" * 45
+
+            r_chunked_status, _, _ = await _send_streaming_asgi_request(
+                app,
+                "POST",
+                f"{ROUTE_WORLD_FILES}/world/chunked_big.dat",
+                headers=[
+                    ("Authorization", bearer["Authorization"]),
+                    (FILE_HASH_HEADER, sha256_bytes(b"y" * 105)),
+                ],
+                chunks=big_chunks(),
+            )
+            assert r_chunked_status == 507
+
+            # Upload 80-byte file a.dat -> 201.
+            data_a1 = b"a" * 80
+            assert (
+                await ac.post(
+                    f"{ROUTE_WORLD_FILES}/world/a.dat",
+                    content=data_a1,
+                    headers={**bearer, FILE_HASH_HEADER: sha256_bytes(data_a1)},
+                )
+            ).status_code == 201
+
+            # Overwriting a.dat with 90 bytes succeeds (80 prior bytes excluded: 0 + 90 <= 100).
+            data_a2 = b"A" * 90
+            assert (
+                await ac.post(
+                    f"{ROUTE_WORLD_FILES}/world/a.dat",
+                    content=data_a2,
+                    headers={**bearer, FILE_HASH_HEADER: sha256_bytes(data_a2)},
+                )
+            ).status_code == 201
+            assert (settings.resolved_world_dir / "world" / "a.dat").read_bytes() == data_a2
+
+            # Adding 20-byte b.dat pushes total to 110 > 100 -> 507.
+            data_b_big = b"b" * 20
+            assert (
+                await ac.post(
+                    f"{ROUTE_WORLD_FILES}/world/b.dat",
+                    content=data_b_big,
+                    headers={**bearer, FILE_HASH_HEADER: sha256_bytes(data_b_big)},
+                )
+            ).status_code == 507
+
+            # Adding 10-byte b.dat fits exactly (100 bytes, 2 files) -> 201.
+            data_b_ok = b"b" * 10
+            assert (
+                await ac.post(
+                    f"{ROUTE_WORLD_FILES}/world/b.dat",
+                    content=data_b_ok,
+                    headers={**bearer, FILE_HASH_HEADER: sha256_bytes(data_b_ok)},
+                )
+            ).status_code == 201
+
+            # Adding a 3rd file (even 0 bytes) exceeds max_world_files=2 -> 507.
+            assert (
+                await ac.post(
+                    f"{ROUTE_WORLD_FILES}/world/c.dat",
+                    content=b"",
+                    headers={**bearer, FILE_HASH_HEADER: sha256_bytes(b"")},
+                )
+            ).status_code == 507
+
+            # Overwriting existing b.dat still succeeds at max_world_files=2 -> 201.
+            data_b2 = b"B" * 10
+            assert (
+                await ac.post(
+                    f"{ROUTE_WORLD_FILES}/world/b.dat",
+                    content=data_b2,
+                    headers={**bearer, FILE_HASH_HEADER: sha256_bytes(data_b2)},
+                )
+            ).status_code == 201
+            assert list(settings.resolved_world_dir.rglob("*.tmp")) == []
+
+
+class TestProxyAndRateLimitHardening:
+    async def test_f13_trusted_proxy_headers_xff_right_to_left_and_cf_opt_in(
+        self,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+    ) -> None:
+        settings = settings_factory(
+            trusted_proxy_headers=True,
+            trusted_proxy_ips=("127.0.0.1", "10.0.0.0/8"),
+            trust_cf_connecting_ip=False,
+        )
+        app = create_app(settings)
+        session_file = settings.resolved_meta_dir / "session.json"
+
+        async with client_factory(app) as ac:
+            # 1. Untrusted peer IP: spoofed XFF and CF-Connecting-IP are ignored.
+            untrusted_status, _, body = await _send_streaming_asgi_request(
+                app,
+                "POST",
+                ROUTE_WORLD_SESSION,
+                headers=[
+                    (API_KEY_HEADER, auth_headers[API_KEY_HEADER]),
+                    ("content-type", "application/json"),
+                    ("x-forwarded-for", "203.0.113.50"),
+                    ("cf-connecting-ip", "203.0.113.99"),
+                ],
+                body=json.dumps({"host_id": "untrusted-peer"}).encode("utf-8"),
+                client=("198.51.100.9", 44444),
+            )
+            assert untrusted_status == 201
+            persisted = json.loads(session_file.read_text(encoding="utf-8"))
+            assert persisted["host"]["ip_address"] == "198.51.100.9"
+            token = json.loads(body.decode("utf-8"))["token"]
+            assert (
+                await ac.delete(ROUTE_WORLD_SESSION, headers={"Authorization": f"Bearer {token}"})
+            ).status_code == 204
+
+            # 2. Trusted peer with multiple X-Forwarded-For headers: walk right-to-left skipping
+            #    trusted proxies; CF-Connecting-IP ignored when trust_cf_connecting_ip=False.
+            multi_status, _, body = await _send_streaming_asgi_request(
+                app,
+                "POST",
+                ROUTE_WORLD_SESSION,
+                headers=[
+                    (API_KEY_HEADER, auth_headers[API_KEY_HEADER]),
+                    ("content-type", "application/json"),
+                    ("cf-connecting-ip", "203.0.113.77"),
+                    ("x-forwarded-for", "203.0.113.1, 198.51.100.22"),
+                    ("x-forwarded-for", "10.0.0.5, 127.0.0.1"),
+                ],
+                body=json.dumps({"host_id": "multi-xff"}).encode("utf-8"),
+                client=("127.0.0.1", 50000),
+            )
+            assert multi_status == 201
+            persisted = json.loads(session_file.read_text(encoding="utf-8"))
+            assert persisted["host"]["ip_address"] == "198.51.100.22"
+            token = json.loads(body.decode("utf-8"))["token"]
+            assert (
+                await ac.delete(ROUTE_WORLD_SESSION, headers={"Authorization": f"Bearer {token}"})
+            ).status_code == 204
+
+            # 3. Malformed rightmost untrusted hop halts walk and falls back to peer IP.
+            bad_hop_status, _, body = await _send_streaming_asgi_request(
+                app,
+                "POST",
+                ROUTE_WORLD_SESSION,
+                headers=[
+                    (API_KEY_HEADER, auth_headers[API_KEY_HEADER]),
+                    ("content-type", "application/json"),
+                    ("x-forwarded-for", "203.0.113.8, not-an-ip, 127.0.0.1"),
+                ],
+                body=json.dumps({"host_id": "bad-hop"}).encode("utf-8"),
+                client=("127.0.0.1", 50000),
+            )
+            assert bad_hop_status == 201
+            persisted = json.loads(session_file.read_text(encoding="utf-8"))
+            assert persisted["host"]["ip_address"] == "127.0.0.1"
+            token = json.loads(body.decode("utf-8"))["token"]
+            assert (
+                await ac.delete(ROUTE_WORLD_SESSION, headers={"Authorization": f"Bearer {token}"})
+            ).status_code == 204
+
+        # 4. trust_cf_connecting_ip=True honors single valid CF-Connecting-IP from trusted peer,
+        #    rejects duplicate CF-Connecting-IP headers (falls back to XFF), and still ignores
+        #    headers from untrusted peers.
+        cf_settings = settings_factory(
+            trusted_proxy_headers=True,
+            trusted_proxy_ips="127.0.0.1, 10.0.0.0/8",
+            trust_cf_connecting_ip=True,
+        )
+        cf_app = create_app(cf_settings)
+        cf_session_file = cf_settings.resolved_meta_dir / "session.json"
+        async with client_factory(cf_app) as cf_ac:
+            cf_ok, _, body = await _send_streaming_asgi_request(
+                cf_app,
+                "POST",
+                ROUTE_WORLD_SESSION,
+                headers=[
+                    (API_KEY_HEADER, auth_headers[API_KEY_HEADER]),
+                    ("content-type", "application/json"),
+                    ("cf-connecting-ip", "203.0.113.77"),
+                    ("x-forwarded-for", "198.51.100.33"),
+                ],
+                body=json.dumps({"host_id": "cf-single"}).encode("utf-8"),
+                client=("10.1.2.3", 50000),
+            )
+            assert cf_ok == 201
+            cf_persisted = json.loads(cf_session_file.read_text(encoding="utf-8"))
+            assert cf_persisted["host"]["ip_address"] == "203.0.113.77"
+            token = json.loads(body.decode("utf-8"))["token"]
+            assert (
+                await cf_ac.delete(
+                    ROUTE_WORLD_SESSION, headers={"Authorization": f"Bearer {token}"}
+                )
+            ).status_code == 204
+
+            # Duplicate CF-Connecting-IP headers are ambiguous -> falls through to XFF.
+            cf_dup, _, body = await _send_streaming_asgi_request(
+                cf_app,
+                "POST",
+                ROUTE_WORLD_SESSION,
+                headers=[
+                    (API_KEY_HEADER, auth_headers[API_KEY_HEADER]),
+                    ("content-type", "application/json"),
+                    ("cf-connecting-ip", "203.0.113.77"),
+                    ("cf-connecting-ip", "203.0.113.88"),
+                    ("x-forwarded-for", "198.51.100.33"),
+                ],
+                body=json.dumps({"host_id": "cf-dup"}).encode("utf-8"),
+                client=("127.0.0.1", 50000),
+            )
+            assert cf_dup == 201
+            cf_dup_persisted = json.loads(cf_session_file.read_text(encoding="utf-8"))
+            assert cf_dup_persisted["host"]["ip_address"] == "198.51.100.33"
+
+    async def test_f13_401_flood_triggers_429_without_starving_active_host_heartbeat(
+        self,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+    ) -> None:
+        settings = settings_factory(rate_limit_requests=3, rate_limit_window_seconds=60)
+        app = create_app(settings)
+
+        async with client_factory(app) as ac:
+            claim = await ac.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "active-host"}, headers=auth_headers
+            )
+            assert claim.status_code == 201
+            bearer = {"Authorization": f"Bearer {claim.json()['token']}"}
+
+            # Flood unauthenticated 401 requests from the exact same IP until throttled.
+            bad_headers = {"Authorization": "Bearer invalid.jwt.token"}
+            for _ in range(3):
+                r = await ac.post(ROUTE_WORLD_SESSION_HEARTBEAT, headers=bad_headers)
+                assert r.status_code == 401
+
+            throttled = await ac.post(ROUTE_WORLD_SESSION_HEARTBEAT, headers=bad_headers)
+            assert throttled.status_code == 429
+            assert int(throttled.headers["retry-after"]) >= 1
+
+            # Active Host's heartbeat and upload from the SAME IP still succeed.
+            hb = await ac.post(ROUTE_WORLD_SESSION_HEARTBEAT, headers=bearer)
+            assert hb.status_code == 200
+            assert hb.json()["host_id"] == "active-host"
+
+            save_data = b"world-save-during-flood"
+            up = await ac.post(
+                f"{ROUTE_WORLD_FILES}/world/save.dat",
+                content=save_data,
+                headers={**bearer, FILE_HASH_HEADER: sha256_bytes(save_data)},
+            )
+            assert up.status_code == 201
+
+    def test_f13_rate_limiter_evicts_expired_buckets_before_active_ones(self) -> None:
+        now = [0.0]
+        limiter = RateLimiter(max_requests=1, window_seconds=10.0, max_keys=2, clock=lambda: now[0])
+
+        # t=0: exhaust k_exp.
+        assert limiter.allow("k_exp") == (True, 0)
+        # t=6: exhaust k_act. Order: [k_exp (LRU), k_act (MRU)].
+        now[0] = 6.0
+        assert limiter.allow("k_act") == (True, 0)
+        # t=7: rejected hit on k_exp moves k_exp to MRU without refreshing its timestamp (still 0).
+        # Order is now [k_act (LRU, ts=6), k_exp (MRU, ts=0)].
+        now[0] = 7.0
+        allowed, _ = limiter.allow("k_exp")
+        assert allowed is False
+
+        # t=11: cutoff=1.0 -> k_exp is fully expired (ts=0), k_act is still active (ts=6).
+        now[0] = 11.0
+        assert limiter.allow("k_new") == (True, 0)
+        assert len(limiter) == 2
+
+        # k_act (even though LRU) must NOT have been evicted and remains rate-limited.
+        act_allowed, retry_after = limiter.check("k_act")
+        assert act_allowed is False
+        assert retry_after >= 1
+
+    async def test_f18_api_key_validation_download_quota_and_endpoint_throttling(
+        self,
+        settings_factory: Callable[..., ServerSettings],
+        client_factory: Callable[..., Any],
+        auth_headers: dict[str, str],
+        dist_repo_root: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # 1. Short (<24 chars) and placeholder API keys are rejected.
+        for bad_api_key in (
+            "short",
+            "x" * 23,
+            "changeme-12345678901234567890",
+            "your-api-key-123456789012345",
+            "example-api-key-123456789012",
+            "default_api_key_123456789012",
+            "insecure-api-key-12345678901",
+        ):
+            with pytest.raises(ValueError, match="PEERHOST_API_KEY"):
+                settings_factory(api_key=bad_api_key, require_api_key=True).validate_runtime()
+            with pytest.raises(ValueError, match="PEERHOST_API_KEY"):
+                settings_factory(api_key=bad_api_key, require_api_key=False).validate_runtime()
+
+        # Exactly 24 non-placeholder chars passes (and leading/trailing whitespace is stripped).
+        valid = settings_factory(api_key="  " + "k" * 24 + "  ", require_api_key=True)
+        assert valid.api_key == "k" * 24
+        valid.validate_runtime()
+
+        with caplog.at_level("WARNING", logger="peerhost.server.config"):
+            settings_factory(api_key="", require_api_key=False).validate_runtime()
+        assert any("PEERHOST_REQUIRE_API_KEY" in rec.message for rec in caplog.records)
+
+        # 2. Previously unthrottled endpoints enforce rate limits.
+        settings = settings_factory(
+            repo_root=dist_repo_root,
+            rate_limit_requests=2,
+            rate_limit_window_seconds=60,
+        )
+        app = create_app(settings)
+        sample = settings.resolved_world_dir / "world" / "tiny.dat"
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        sample.write_bytes(b"ok")
+
+        async with client_factory(app) as ac:
+            for route in (ROUTE_WORLD_SESSION, ROUTE_WORLD_CONFIG, ROUTE_LAUNCHER_SOURCE):
+                assert (await ac.get(route, headers=auth_headers)).status_code == 200
+                assert (await ac.get(route, headers=auth_headers)).status_code == 200
+                limited = await ac.get(route, headers=auth_headers)
+                assert limited.status_code == 429, f"Expected 429 for {route}"
+                assert int(limited.headers["retry-after"]) >= 1
+
+            # session_release: 2 allowed releases, 3rd hits 429 and keeps the lock intact.
+            for idx in range(2):
+                claimed = await app.state.session_store.claim(f"rel-host-{idx}", "127.0.0.1")
+                rel = await ac.delete(
+                    ROUTE_WORLD_SESSION,
+                    headers={"Authorization": f"Bearer {claimed.token}"},
+                )
+                assert rel.status_code == 204
+
+            third = await app.state.session_store.claim("rel-host-2", "127.0.0.1")
+            rel_limited = await ac.delete(
+                ROUTE_WORLD_SESSION,
+                headers={"Authorization": f"Bearer {third.token}"},
+            )
+            assert rel_limited.status_code == 429
+            assert int(rel_limited.headers["retry-after"]) >= 1
+            status_after = await app.state.session_store.status()
+            assert status_after.is_locked is True
+            assert status_after.host_id == "rel-host-2"
+
+            # world_download allows generous floor (>= 600 even when rate_limit_requests=2)
+            # and throttles once 600 hits are consumed.
+            for _ in range(10):
+                assert (
+                    await ac.get(f"{ROUTE_WORLD_FILES}/world/tiny.dat", headers=auth_headers)
+                ).status_code == 200
+            for _ in range(589):
+                allowed, _ = app.state.rate_limiter.allow(
+                    "world_download:127.0.0.1", max_requests=600
+                )
+                assert allowed is True
+            assert (
+                await ac.get(f"{ROUTE_WORLD_FILES}/world/tiny.dat", headers=auth_headers)
+            ).status_code == 200
+            dl_limited = await ac.get(
+                f"{ROUTE_WORLD_FILES}/world/tiny.dat", headers=auth_headers
+            )
+            assert dl_limited.status_code == 429
+            assert int(dl_limited.headers["retry-after"]) >= 1
+
+        # 3. world_download scales to 5x when rate_limit_requests * 5 > 600 (150 * 5 = 750).
+        scaled_settings = settings_factory(rate_limit_requests=150, rate_limit_window_seconds=60)
+        scaled_app = create_app(scaled_settings)
+        async with client_factory(scaled_app) as sac:
+            for _ in range(749):
+                allowed, _ = scaled_app.state.rate_limiter.allow(
+                    "world_download:127.0.0.1", max_requests=750
+                )
+                assert allowed is True
+            assert (
+                await sac.get(f"{ROUTE_WORLD_FILES}/world/tiny.dat", headers=auth_headers)
+            ).status_code == 200
+            assert (
+                await sac.get(f"{ROUTE_WORLD_FILES}/world/tiny.dat", headers=auth_headers)
+            ).status_code == 429
+
+
+class TestSecurityHeadersConfigAndTunnel:
+    async def test_security_headers_present_and_no_store_on_session_routes(
+        self,
+        client: httpx.AsyncClient,
+        auth_headers: dict[str, str],
+    ) -> None:
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.headers.get("x-content-type-options") == "nosniff"
+        assert "no-store" not in health.headers.get("cache-control", "")
+
+        cfg = await client.get(ROUTE_WORLD_CONFIG, headers=auth_headers)
+        assert cfg.status_code == 200
+        assert cfg.headers.get("x-content-type-options") == "nosniff"
+
+        unauth = await client.get(ROUTE_WORLD_SESSION)
+        assert unauth.status_code == 401
+        assert unauth.headers.get("x-content-type-options") == "nosniff"
+        assert unauth.headers.get("cache-control") == "no-store"
+
+        claim = await client.post(
+            ROUTE_WORLD_SESSION, json={"host_id": "hdr-host"}, headers=auth_headers
+        )
+        assert claim.status_code == 201
+        assert claim.headers.get("x-content-type-options") == "nosniff"
+        assert claim.headers.get("cache-control") == "no-store"
+
+        bearer = {"Authorization": f"Bearer {claim.json()['token']}"}
+        hb = await client.post(ROUTE_WORLD_SESSION_HEARTBEAT, headers=bearer)
+        assert hb.status_code == 200
+        assert hb.headers.get("x-content-type-options") == "nosniff"
+        assert hb.headers.get("cache-control") == "no-store"
+
+        rel = await client.delete(ROUTE_WORLD_SESSION, headers=bearer)
+        assert rel.status_code == 204
+        assert rel.headers.get("x-content-type-options") == "nosniff"
+        assert rel.headers.get("cache-control") == "no-store"
+
+    def test_disjoint_storage_dirs_and_repr_hides_secrets(
+        self,
+        tmp_path: Path,
+        settings_factory: Callable[..., ServerSettings],
+    ) -> None:
+        world = tmp_path / "world"
+        meta = tmp_path / "meta"
+        tunnel = tmp_path / "tunnel"
+        fake_repo = tmp_path / "repo"
+
+        # Overlapping world_dir vs meta_dir / tunnel_dir / repo_root must fail validation.
+        for bad_kwargs in (
+            {"world_dir": world, "meta_dir": world, "tunnel_dir": tunnel},
+            {"world_dir": world, "meta_dir": world / "meta", "tunnel_dir": tunnel},
+            {"world_dir": meta / "world", "meta_dir": meta, "tunnel_dir": tunnel},
+            {"world_dir": world, "meta_dir": meta, "tunnel_dir": world},
+            {"world_dir": world, "meta_dir": meta, "tunnel_dir": world / "tunnel"},
+            {"world_dir": tunnel / "world", "meta_dir": meta, "tunnel_dir": tunnel},
+            {
+                "repo_root": fake_repo,
+                "world_dir": fake_repo,
+                "meta_dir": meta,
+                "tunnel_dir": tunnel,
+            },
+            {
+                "repo_root": fake_repo / "nested",
+                "world_dir": fake_repo,
+                "meta_dir": meta,
+                "tunnel_dir": tunnel,
+            },
+        ):
+            with pytest.raises(ValidationError):
+                settings_factory(**bad_kwargs)
+
+        # repr(settings) must redact secret_key and api_key.
+        secret = "ultra-secret-jwt-signing-key-9876543210abcdef"
+        api_key = "ultra-secret-api-key-9876543210abcdef"
+        settings = settings_factory(secret_key=secret, api_key=api_key)
+        rendered = repr(settings)
+        assert secret not in rendered
+        assert api_key not in rendered
+        assert "secret_key=" not in rendered
+        assert "(api_key=" not in rendered
+        assert " api_key=" not in rendered
+
+    def test_create_app_none_respects_peerhost_enable_docs_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("PEERHOST_ENABLE_DOCS", raising=False)
+        disabled_app = create_app(None)
+        assert disabled_app.docs_url is None
+        assert disabled_app.redoc_url is None
+        assert disabled_app.openapi_url is None
+        assert disabled_app.state.initialized is False
+
+        monkeypatch.setenv("PEERHOST_ENABLE_DOCS", "true")
+        enabled_app = create_app(None)
+        assert enabled_app.docs_url == "/docs"
+        assert enabled_app.redoc_url == "/redoc"
+        assert enabled_app.openapi_url == "/openapi.json"
+        assert enabled_app.state.initialized is False
+
+    async def test_api_tunnel_manager_strips_peerhost_env_and_rejects_symlinks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_dir = tmp_path / "real_tunnel"
+        real_dir.mkdir()
+        exe = real_dir / executable_name("cloudflared")
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cfg = real_dir / "api_config.yaml"
+        cfg.write_text("tunnel: test\n", encoding="utf-8")
+
+        spawned: list[dict[str, Any]] = []
+
+        class _FakeProc:
+            pid = 424242
+            returncode: int | None = 0
+            stdout = None
+            stderr = None
+
+            async def wait(self) -> int:
+                return 0
+
+        async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProc:
+            spawned.append({"args": args, "kwargs": kwargs})
+            return _FakeProc()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        monkeypatch.setenv("PEERHOST_SECRET_KEY", "must-not-leak-secret")
+        monkeypatch.setenv("PEERHOST_API_KEY", "must-not-leak-api-key")
+        monkeypatch.setenv("TUNNEL_TOKEN", "must-not-leak-token")
+        monkeypatch.setenv("PEERHOST_SAFE_PROBE_NON_PREFIX", "nope")
+        monkeypatch.setenv("SAFE_TUNNEL_MARKER", "keep-me")
+
+        # Symlinked tunnel_dir is rejected before spawning cloudflared.
+        sym_dir = tmp_path / "symlink_tunnel"
+        sym_dir.symlink_to(real_dir)
+        assert await ApiTunnelManager(sym_dir).start() is False
+        assert spawned == []
+
+        # Symlinked binary or config inside a real directory is also rejected.
+        sym_asset_dir = tmp_path / "sym_assets"
+        sym_asset_dir.mkdir()
+        (sym_asset_dir / executable_name("cloudflared")).symlink_to(exe)
+        (sym_asset_dir / "api_config.yaml").write_text("tunnel: test\n", encoding="utf-8")
+        assert await ApiTunnelManager(sym_asset_dir).start() is False
+        assert spawned == []
+
+        # Real tunnel_dir starts with sanitized environment stripping PEERHOST_* and TUNNEL_TOKEN.
+        manager = ApiTunnelManager(real_dir, tunnel_name="PeerHost-API")
+        assert await manager.start() is True
+        await manager.stop()
+        assert len(spawned) == 1
+        child_env = spawned[0]["kwargs"]["env"]
+        assert child_env is not None
+        assert not any(k.upper().startswith("PEERHOST_") for k in child_env)
+        assert "TUNNEL_TOKEN" not in child_env
+        assert child_env.get("SAFE_TUNNEL_MARKER") == "keep-me"
+
+    def test_settings_example_json_loads_cleanly(
+        self, tmp_path: Path, server_settings: ServerSettings
+    ) -> None:
+        example_file = default_repo_root() / "app" / "settings.example.json"
+        loaded = ServerSettings.load(
+            settings_file=example_file,
+            storage_dir=tmp_path / "example_storage",
+        )
+        assert loaded.algorithm == "HS256"
+        assert loaded.server_jar == "server.jar"
+        assert loaded.secret_key == ""
+        assert loaded.start_command is not None
+        assert "-Dusing.aikars.flags" not in loaded.start_command
+        assert "-Daikars.new.flags" not in loaded.start_command
+
+        with_secrets = ServerSettings.load(
+            settings_file=example_file,
+            storage_dir=tmp_path / "example_storage",
+            secret_key=server_settings.secret_key,
+            api_key=server_settings.api_key,
+        )
+        with_secrets.validate_runtime()
+

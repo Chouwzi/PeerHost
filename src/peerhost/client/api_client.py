@@ -10,6 +10,9 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import os
+import re
+import stat
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from types import TracebackType
@@ -19,8 +22,14 @@ import anyio
 import httpx
 from pydantic import ValidationError
 
-from peerhost.client.config import ClientSettings, validate_server_url
-from peerhost.shared.files import HASH_CHUNK_SIZE, atomic_write_bytes
+from peerhost.client.config import (
+    DEFAULT_MAX_DOWNLOAD_BYTES,
+    DEFAULT_MAX_MANIFEST_BYTES,
+    ClientSettings,
+    validate_server_url,
+)
+from peerhost.shared.files import HASH_CHUNK_SIZE, atomic_write_bytes, unlink_quietly
+from peerhost.shared.paths import sanitize_terminal_text
 from peerhost.shared.protocol import (
     API_KEY_HEADER,
     FILE_HASH_HEADER,
@@ -43,6 +52,9 @@ logger = logging.getLogger(__name__)
 
 _MAX_ERROR_DETAIL_CHARS = 300
 _MAX_ERROR_BODY_BYTES = 8192
+_DEFAULT_MAX_CONTROL_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB
+_MAX_SESSION_TOKEN_BYTES = 16384  # 16 KiB
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 DownloadSink = BinaryIO | Callable[[bytes], Any]
 
@@ -76,7 +88,7 @@ class ConflictError(CoordinatorError):
 
 
 class PayloadTooLargeError(CoordinatorError):
-    """Raised on HTTP 413 when an uploaded file exceeds the server byte limit."""
+    """Raised on HTTP 413 or when a streamed response exceeds configured byte limits."""
 
 
 class ServerError(CoordinatorError):
@@ -132,7 +144,14 @@ class CoordinatorPort(Protocol):
         """Fetch the current World file manifest (paths, SHA-256 hashes, sizes)."""
         ...
 
-    async def download_world_file(self, relative_path: str, dest: DownloadSink) -> int:
+    async def download_world_file(
+        self,
+        relative_path: str,
+        dest: DownloadSink,
+        *,
+        token: str | None = None,
+        max_bytes: int | None = None,
+    ) -> int:
         """Stream a World file in 64 KiB chunks into ``dest``; return total bytes written."""
         ...
 
@@ -163,28 +182,72 @@ class SessionStoreFile:
         return self._path
 
     def load(self) -> str | None:
-        """Return the saved session token, or ``None`` if absent or empty."""
+        """Return the saved session token, or ``None`` if absent, symlinked, or invalid."""
         try:
-            raw = self._path.read_text(encoding="utf-8").strip()
+            if self._path.parent.is_symlink() or self._path.is_symlink():
+                self._log.warning("[Session] Refusing to read symlinked session token path.")
+                return None
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self._path, flags)
+            try:
+                file_stat = os.fstat(fd)
+                if not stat.S_ISREG(file_stat.st_mode):
+                    self._log.warning("[Session] Refusing non-regular session token file.")
+                    return None
+                if file_stat.st_size > _MAX_SESSION_TOKEN_BYTES:
+                    self._log.warning("[Session] Session token file exceeds maximum size.")
+                    return None
+                handle = os.fdopen(fd, "rb")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+            with handle:
+                raw_bytes = handle.read(_MAX_SESSION_TOKEN_BYTES + 1)
         except FileNotFoundError:
             return None
         except OSError as exc:
             self._log.warning("[Session] Unable to read session token file: %s", exc)
             return None
-        return raw or None
+
+        if len(raw_bytes) > _MAX_SESSION_TOKEN_BYTES:
+            self._log.warning("[Session] Session token file exceeds maximum size.")
+            return None
+        try:
+            raw = raw_bytes.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            self._log.warning("[Session] Session token file is not valid UTF-8.")
+            return None
+        if not raw:
+            return None
+        if _CONTROL_CHAR_RE.search(raw):
+            self._log.warning("[Session] Ignoring session token containing control characters.")
+            return None
+        return raw
 
     def save(self, token: str) -> None:
-        """Atomically persist ``token`` with POSIX ``0o600`` permissions."""
-        cleaned = token.strip()
-        if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        """Atomically persist ``token`` with POSIX ``0o600`` permissions (dir ``0o700``)."""
+        if not isinstance(token, str):
             raise ValueError("Session token must be a non-empty single-line string.")
+        cleaned = token.strip()
+        if not cleaned or _CONTROL_CHAR_RE.search(cleaned):
+            raise ValueError("Session token must be a non-empty single-line string.")
+        parent = self._path.parent
+        if parent.is_symlink():
+            raise OSError("Refusing to write session token into a symlink directory.")
+        if self._path.is_symlink():
+            raise OSError("Refusing to overwrite symlinked session token path.")
+        parent_existed = parent.exists()
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if os.name == "posix" and (not parent_existed or parent.name == "cache"):
+            with contextlib.suppress(PermissionError):
+                os.chmod(parent, 0o700)
         atomic_write_bytes(self._path, cleaned.encode("utf-8"), mode=0o600)
         self._log.debug("[Session] Persisted session token file (permissions 0600).")
 
     def clear(self) -> None:
         """Remove the saved token file if present."""
-        with contextlib.suppress(OSError):
-            self._path.unlink(missing_ok=True)
+        unlink_quietly(self._path)
         self._log.debug("[Session] Cleared local session token file.")
 
 
@@ -211,20 +274,92 @@ async def _stream_file_chunks(
                 break
             yield chunk
     finally:
-        await anyio.to_thread.run_sync(handle.close)
+        try:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(handle.close)
+        finally:
+            if not handle.closed:
+                with contextlib.suppress(OSError):
+                    handle.close()
+
+
+def _copy_decoded_headers(headers: httpx.Headers) -> list[tuple[str, str]]:
+    """Copy headers for a reconstructed decoded body without stale encoding/length headers."""
+    return [
+        (key, value)
+        for key, value in headers.multi_items()
+        if key.lower() not in ("content-encoding", "content-length", "transfer-encoding")
+    ]
+
+
+def _check_declared_content_length(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    action: str,
+) -> None:
+    if "content-encoding" in response.headers:
+        return
+    raw_length = response.headers.get("content-length")
+    if raw_length is None:
+        return
+    try:
+        declared = int(raw_length.strip())
+    except ValueError:
+        return
+    if declared > max_bytes:
+        raise PayloadTooLargeError(
+            f"{action} declared Content-Length {declared} exceeding limit ({max_bytes} bytes).",
+            status_code=response.status_code,
+        )
+
+
+async def _read_bounded_bytes(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    action: str,
+    truncate: bool,
+) -> bytes:
+    """Stream up to ``max_bytes`` decoded bytes from ``response``."""
+    if not truncate:
+        _check_declared_content_length(response, max_bytes=max_bytes, action=action)
+    chunks: list[bytes] = []
+    collected = 0
+    chunk_size = min(HASH_CHUNK_SIZE, max(1, max_bytes))
+    async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+        if not chunk:
+            continue
+        if collected + len(chunk) > max_bytes:
+            if truncate:
+                remaining = max_bytes - collected
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                break
+            raise PayloadTooLargeError(
+                f"{action} response body exceeded maximum allowed size ({max_bytes} bytes).",
+                status_code=response.status_code,
+            )
+        chunks.append(chunk)
+        collected += len(chunk)
+    return b"".join(chunks)
 
 
 def _extract_error_detail(response: httpx.Response) -> str:
-    """Safely extract a bounded, human-readable error message from a response body."""
+    """Safely extract a bounded, terminal-safe error message from a response body."""
+    raw_detail: str
     try:
         payload = response.json()
     except ValueError:
-        text = response.text.strip().replace("\r", " ").replace("\n", " ")
-        return text[:_MAX_ERROR_DETAIL_CHARS] if text else f"HTTP {response.status_code}"
+        raw_detail = response.text
+    else:
+        if isinstance(payload, dict) and "detail" in payload:
+            raw_detail = str(payload["detail"])
+        else:
+            raw_detail = str(payload)
 
-    if isinstance(payload, dict) and "detail" in payload:
-        return str(payload["detail"])[:_MAX_ERROR_DETAIL_CHARS]
-    return str(payload)[:_MAX_ERROR_DETAIL_CHARS]
+    cleaned = sanitize_terminal_text(raw_detail, allow_newlines=False).strip()
+    return cleaned[:_MAX_ERROR_DETAIL_CHARS] if cleaned else f"HTTP {response.status_code}"
 
 
 def _raise_for_status(response: httpx.Response, *, action: str) -> None:
@@ -280,6 +415,12 @@ def _parse_json_model(
     return validated
 
 
+def _validate_positive_limit(value: int, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
 class HttpxCoordinatorAdapter:
     """Production :class:`CoordinatorPort` backed by a single pooled ``httpx.AsyncClient``."""
 
@@ -291,12 +432,22 @@ class HttpxCoordinatorAdapter:
         request_timeout: float = 30.0,
         transfer_timeout: float = 300.0,
         allow_insecure_http: bool = False,
+        max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+        max_manifest_bytes: int = DEFAULT_MAX_MANIFEST_BYTES,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = validate_server_url(server_url, allow_insecure_http=allow_insecure_http)
         self._api_key = api_key.strip()
+        if _CONTROL_CHAR_RE.search(self._api_key):
+            raise ValueError("api_key must not contain control characters.")
         if request_timeout <= 0 or transfer_timeout <= 0:
             raise ValueError("Timeouts must be positive numbers.")
+        self._max_download_bytes = _validate_positive_limit(
+            max_download_bytes, name="max_download_bytes"
+        )
+        self._max_manifest_bytes = _validate_positive_limit(
+            max_manifest_bytes, name="max_manifest_bytes"
+        )
         connect_timeout = min(10.0, request_timeout)
         self._request_timeout = httpx.Timeout(
             connect=connect_timeout,
@@ -327,6 +478,8 @@ class HttpxCoordinatorAdapter:
             request_timeout=settings.request_timeout,
             transfer_timeout=settings.transfer_timeout,
             allow_insecure_http=settings.allow_insecure_http,
+            max_download_bytes=settings.max_download_bytes,
+            max_manifest_bytes=settings.max_manifest_bytes,
             transport=transport,
         )
 
@@ -343,7 +496,7 @@ class HttpxCoordinatorAdapter:
 
     def _auth_headers(self, token: str) -> dict[str, str]:
         cleaned = token.strip()
-        if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        if not cleaned or _CONTROL_CHAR_RE.search(cleaned):
             raise UnauthorizedError("Missing or malformed session token.")
         return {"Authorization": f"Bearer {cleaned}"}
 
@@ -395,23 +548,48 @@ class HttpxCoordinatorAdapter:
         headers: dict[str, str] | None = None,
         content: AsyncIterator[bytes] | None = None,
         timeout: httpx.Timeout | None = None,
+        max_response_bytes: int = _DEFAULT_MAX_CONTROL_RESPONSE_BYTES,
     ) -> httpx.Response:
         client = await self._ensure_client()
         try:
-            response = await client.request(
+            async with client.stream(
                 method,
                 path,
                 json=json_body,
                 headers=headers,
                 content=content,
                 timeout=timeout or self._request_timeout,
-            )
+            ) as response:
+                safe_headers = _copy_decoded_headers(response.headers)
+                if response.status_code not in expected_statuses:
+                    err_body = await _read_bounded_bytes(
+                        response,
+                        max_bytes=_MAX_ERROR_BODY_BYTES,
+                        action=action,
+                        truncate=True,
+                    )
+                    err_resp = httpx.Response(
+                        status_code=response.status_code,
+                        headers=safe_headers,
+                        content=err_body,
+                    )
+                    _raise_for_status(err_resp, action=action)
+
+                body = await _read_bounded_bytes(
+                    response,
+                    max_bytes=max_response_bytes,
+                    action=action,
+                    truncate=False,
+                )
+                return httpx.Response(
+                    status_code=response.status_code,
+                    headers=safe_headers,
+                    content=body,
+                )
+        except CoordinatorError:
+            raise
         except httpx.HTTPError as exc:
             raise NetworkError(f"{action} network error: {type(exc).__name__}") from exc
-
-        if response.status_code not in expected_statuses:
-            _raise_for_status(response, action=action)
-        return response
 
     async def claim_session(self, host_id: str) -> SessionClaimResponse:
         payload = SessionCreate(host_id=host_id).model_dump()
@@ -467,6 +645,7 @@ class HttpxCoordinatorAdapter:
             ROUTE_WORLD_MANIFEST,
             action="Get world manifest",
             expected_statuses=(200,),
+            max_response_bytes=self._max_manifest_bytes,
         )
         return _parse_json_model(response, WorldManifestResponse, action="Get world manifest")
 
@@ -476,10 +655,18 @@ class HttpxCoordinatorAdapter:
         dest: DownloadSink,
         *,
         token: str | None = None,
+        max_bytes: int | None = None,
     ) -> int:
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0
+        ):
+            raise ValueError("max_bytes must be a non-negative integer.")
+        effective_max = self._max_download_bytes if max_bytes is None else max_bytes
+
         encoded = encode_url_path(relative_path)
         url_path = f"{ROUTE_WORLD_FILES}/{encoded}"
         headers = self._auth_headers(token) if token else None
+        action = f"Download '{relative_path}'"
         client = await self._ensure_client()
         total_bytes = 0
         try:
@@ -490,33 +677,40 @@ class HttpxCoordinatorAdapter:
                 timeout=self._transfer_timeout,
             ) as response:
                 if response.status_code != 200:
-                    chunks: list[bytes] = []
-                    collected = 0
-                    async for chunk in response.aiter_bytes(chunk_size=1024):
-                        remaining = _MAX_ERROR_BODY_BYTES - collected
-                        if remaining <= 0:
-                            break
-                        chunks.append(chunk[:remaining])
-                        collected += len(chunks[-1])
-                    # Build a small response copy containing the bounded error body.
+                    err_body = await _read_bounded_bytes(
+                        response,
+                        max_bytes=_MAX_ERROR_BODY_BYTES,
+                        action=action,
+                        truncate=True,
+                    )
                     err_resp = httpx.Response(
                         status_code=response.status_code,
-                        headers=response.headers,
-                        content=b"".join(chunks),
+                        headers=_copy_decoded_headers(response.headers),
+                        content=err_body,
                     )
-                    _raise_for_status(err_resp, action=f"Download '{relative_path}'")
+                    _raise_for_status(err_resp, action=action)
 
-                async for chunk in response.aiter_bytes(chunk_size=HASH_CHUNK_SIZE):
+                _check_declared_content_length(
+                    response,
+                    max_bytes=effective_max,
+                    action=action,
+                )
+                chunk_size = min(HASH_CHUNK_SIZE, max(1, effective_max))
+                async for chunk in response.aiter_bytes(chunk_size=chunk_size):
                     if not chunk:
                         continue
+                    next_total = total_bytes + len(chunk)
+                    if next_total > effective_max:
+                        raise PayloadTooLargeError(
+                            f"{action} exceeded maximum allowed size ({effective_max} bytes).",
+                            status_code=response.status_code,
+                        )
                     await _write_chunk_to_sink(dest, chunk)
-                    total_bytes += len(chunk)
+                    total_bytes = next_total
         except CoordinatorError:
             raise
         except httpx.HTTPError as exc:
-            raise NetworkError(
-                f"Download '{relative_path}' network error: {type(exc).__name__}"
-            ) from exc
+            raise NetworkError(f"{action} network error: {type(exc).__name__}") from exc
         return total_bytes
 
     async def upload_world_file(

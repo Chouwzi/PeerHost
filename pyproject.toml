@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "peerhost"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Distributed peer-hosted Minecraft server coordinator, client, and launcher."
 readme = "README.md"
 license = "MIT"
@@ -76,6 +76,9 @@ peerhost-launcher = "peerhost.launcher.main:main"
 [project.urls]
 Repository = "https://github.com/Chouwzi/PeerHost"
 Issues = "https://github.com/Chouwzi/PeerHost/issues"
+
+[tool.hatch.version]
+path = "src/peerhost/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/peerhost"]

@@ -22,7 +22,11 @@ from peerhost.shared.paths import (
     resolve_within,
     validate_safe_identifier,
 )
-from peerhost.shared.process import drain_stream, terminate_process_tree
+from peerhost.shared.process import (
+    drain_stream,
+    sanitized_subprocess_env,
+    terminate_process_tree,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,16 +62,23 @@ class ApiTunnelManager:
         return self._process.pid
 
     def _resolve_assets(self) -> tuple[Path, Path] | None:
-        if not self._tunnel_dir.is_dir():
+        if self._tunnel_dir.is_symlink() or not self._tunnel_dir.is_dir():
             return None
         exe_name = executable_name("cloudflared")
         try:
-            exe_path = resolve_within(self._tunnel_dir, exe_name)
-            config_path = resolve_within(self._tunnel_dir, self._config_filename)
+            exe_path = resolve_within(self._tunnel_dir, exe_name, reject_symlinks=True)
+            config_path = resolve_within(
+                self._tunnel_dir, self._config_filename, reject_symlinks=True
+            )
         except PathTraversalError:
             logger.error("Invalid API tunnel asset path inside %s.", self._tunnel_dir)
             return None
-        if not exe_path.is_file() or not config_path.is_file():
+        if (
+            exe_path.is_symlink()
+            or config_path.is_symlink()
+            or not exe_path.is_file()
+            or not config_path.is_file()
+        ):
             return None
         return exe_path, config_path
 
@@ -101,6 +112,7 @@ class ApiTunnelManager:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(self._tunnel_dir.resolve()),
+                env=sanitized_subprocess_env(),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )

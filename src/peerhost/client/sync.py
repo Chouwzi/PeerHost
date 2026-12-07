@@ -25,12 +25,13 @@ import hashlib
 import logging
 import os
 import stat
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import BinaryIO, Protocol, runtime_checkable
 
 import anyio
 from watchfiles import Change, awatch
@@ -45,10 +46,18 @@ from peerhost.client.api_client import (
     ServerError,
     UnauthorizedError,
 )
-from peerhost.shared.files import StatCache, async_sha256_file, verify_sha256
+from peerhost.client.config import DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_MANIFEST_ENTRIES
+from peerhost.shared.files import (
+    StatCache,
+    async_sha256_file,
+    is_valid_sha256,
+    unlink_quietly,
+    verify_sha256,
+)
 from peerhost.shared.paths import (
     PathTraversalError,
     executable_name,
+    has_symlink_component,
     normalize_rel_path,
     resolve_within,
 )
@@ -104,11 +113,6 @@ class SyncReport:
     total_candidates: int = 0
 
 
-def _unlink_quietly(path: Path) -> None:
-    with contextlib.suppress(OSError):
-        path.unlink(missing_ok=True)
-
-
 def _matches_any_glob(rel_path: str, patterns: Sequence[str]) -> bool:
     folded = rel_path.casefold()
     basename = folded.rsplit("/", 1)[-1]
@@ -124,8 +128,29 @@ def _matches_any_glob(rel_path: str, patterns: Sequence[str]) -> bool:
     return False
 
 
+def _ensure_safe_parent_dirs(resolved_root: Path, normalized_rel: str) -> None:
+    """Create missing parent directories under ``resolved_root`` without following symlinks."""
+    parts = normalized_rel.split("/")
+    current = resolved_root
+    for segment in parts[:-1]:
+        current = current / segment
+        if current.is_symlink():
+            raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+        if current.exists():
+            if not current.is_dir():
+                raise PathTraversalError(
+                    f"Parent path is not a directory for {normalized_rel!r}: {current}"
+                )
+        else:
+            current.mkdir(exist_ok=True)
+            if current.is_symlink():
+                raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+    if has_symlink_component(resolved_root, normalized_rel):
+        raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+
+
 def _scan_safe_local_files(watch_dir: Path) -> list[tuple[str, Path, int]]:
-    """Walk ``watch_dir`` returning ``(rel_path, resolved_path, size)`` strictly inside root."""
+    """Walk ``watch_dir`` returning ``(rel_path, candidate_path, size)`` strictly inside root."""
     if not watch_dir.exists():
         return []
     resolved_root = watch_dir.resolve()
@@ -142,13 +167,17 @@ def _scan_safe_local_files(watch_dir: Path) -> list[tuple[str, Path, int]]:
             try:
                 raw_rel = candidate.relative_to(resolved_root).as_posix()
                 normalized = normalize_rel_path(raw_rel)
-                resolved_file = resolve_within(resolved_root, normalized)
-                file_stat = resolved_file.stat()
+                safe_candidate = resolve_within(
+                    resolved_root,
+                    normalized,
+                    reject_symlinks=True,
+                )
+                file_stat = os.lstat(safe_candidate)
             except (ValueError, PathTraversalError, OSError):
                 continue
             if not stat.S_ISREG(file_stat.st_mode):
                 continue
-            results.append((normalized, resolved_file, file_stat.st_size))
+            results.append((normalized, safe_candidate, file_stat.st_size))
     return results
 
 
@@ -161,8 +190,14 @@ def _prune_stale_local_files(
 ) -> list[str]:
     """Delete local files absent from ``valid_server_paths``, honoring policy protections."""
     removed: list[str] = []
-    for rel_path, target, _ in _scan_safe_local_files(watch_dir):
-        if rel_path in valid_server_paths:
+    resolved_root = watch_dir.resolve()
+    case_insensitive = sys.platform in {"win32", "darwin"}
+    valid_lookup = (
+        {path.casefold() for path in valid_server_paths} if case_insensitive else valid_server_paths
+    )
+    for rel_path, target, _ in _scan_safe_local_files(resolved_root):
+        lookup_key = rel_path.casefold() if case_insensitive else rel_path
+        if lookup_key in valid_lookup:
             continue
         if policy.is_ignored(rel_path) or policy.is_meta(rel_path):
             continue
@@ -171,9 +206,12 @@ def _prune_stale_local_files(
         if not delete_user_safe and policy.is_user_safe(rel_path):
             continue
         try:
-            # Re-verify containment directly before unlinking.
-            safe_target = resolve_within(watch_dir, rel_path)
-            if safe_target != target:
+            # Re-verify containment and absence of symlinks directly before unlinking.
+            safe_target = resolve_within(resolved_root, rel_path, reject_symlinks=True)
+            if safe_target != target or has_symlink_component(resolved_root, rel_path):
+                continue
+            st = os.lstat(safe_target)
+            if not stat.S_ISREG(st.st_mode):
                 continue
             safe_target.unlink()
             removed.append(rel_path)
@@ -182,9 +220,14 @@ def _prune_stale_local_files(
     return removed
 
 
-def _maybe_mark_executable(tmp_path: Path, normalized_rel: str) -> None:
-    """Restore owner-execute bit on POSIX when syncing the ``cloudflared`` binary."""
-    if os.name != "posix":
+def _maybe_mark_executable(
+    tmp_path: Path,
+    normalized_rel: str,
+    *,
+    allow_world_cloudflared: bool = False,
+) -> None:
+    """Restore owner-execute bit on POSIX for ``cloudflared`` only when explicitly opted in."""
+    if not allow_world_cloudflared or os.name != "posix":
         return
     cloudflared_rel = f"cloudflared-tunnel/{executable_name('cloudflared')}".casefold()
     if normalized_rel.casefold() == cloudflared_rel:
@@ -207,6 +250,9 @@ class SyncEngine:
         upload_max_retries: int = 3,
         retry_base_delay_seconds: float = 0.5,
         max_upload_bytes: int | None = None,
+        max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+        max_manifest_entries: int = DEFAULT_MAX_MANIFEST_ENTRIES,
+        allow_world_cloudflared: bool = False,
         logger: logging.Logger | None = None,
     ) -> None:
         if sync_concurrency < 1:
@@ -217,6 +263,18 @@ class SyncEngine:
             raise ValueError("upload_debounce_seconds must be >= 0.")
         if retry_base_delay_seconds < 0:
             raise ValueError("retry_base_delay_seconds must be >= 0.")
+        if (
+            isinstance(max_download_bytes, bool)
+            or not isinstance(max_download_bytes, int)
+            or max_download_bytes < 1
+        ):
+            raise ValueError("max_download_bytes must be >= 1.")
+        if (
+            isinstance(max_manifest_entries, bool)
+            or not isinstance(max_manifest_entries, int)
+            or max_manifest_entries < 1
+        ):
+            raise ValueError("max_manifest_entries must be >= 1.")
 
         self._coordinator = coordinator
         self._watch_dir = watch_dir.resolve()
@@ -228,6 +286,9 @@ class SyncEngine:
         self._upload_max_retries = upload_max_retries
         self._retry_base_delay = retry_base_delay_seconds
         self._max_upload_bytes = max_upload_bytes
+        self._max_download_bytes = max_download_bytes
+        self._max_manifest_entries = max_manifest_entries
+        self._allow_world_cloudflared = bool(allow_world_cloudflared)
         self._log = logger or _default_logger
 
         self._upload_semaphore = asyncio.Semaphore(sync_concurrency)
@@ -236,6 +297,7 @@ class SyncEngine:
         self._pending_tasks: dict[str, asyncio.Task[None]] = {}
         self._revert_tasks: dict[str, asyncio.Task[None]] = {}
         self._known_server_hashes: dict[str, str] = {}
+        self._known_server_sizes: dict[str, int] = {}
 
     @property
     def watch_dir(self) -> Path:
@@ -258,6 +320,13 @@ class SyncEngine:
         self._max_upload_bytes = config.max_upload_bytes
         return self._policy
 
+    def _is_excluded_path(self, normalized_rel: str) -> bool:
+        return (
+            self._policy.is_host_credential_path(normalized_rel)
+            or self._policy.is_meta(normalized_rel)
+            or self._policy.is_ignored(normalized_rel)
+        )
+
     def _is_suppressed(self, normalized_rel: str) -> bool:
         deadline = self._suppress_until.get(normalized_rel)
         if deadline is None:
@@ -271,43 +340,103 @@ class SyncEngine:
         window = max(0.5, self._upload_debounce_seconds)
         self._suppress_until[normalized_rel] = time.monotonic() + window
 
+    def _check_manifest_entry_count(self, entries: Sequence[ManifestFileEntry]) -> None:
+        if len(entries) > self._max_manifest_entries:
+            raise PayloadTooLargeError(
+                f"World manifest contains {len(entries)} entries, exceeding "
+                f"max_manifest_entries={self._max_manifest_entries}."
+            )
+
     async def _download_to_target(
         self,
         normalized_rel: str,
         target: Path,
         expected_hash: str,
         *,
+        expected_size: int | None = None,
         report_progress: bool,
     ) -> int:
         """Stream a file to a unique sibling temp file and verify SHA-256 before ``os.replace``."""
-        await anyio.to_thread.run_sync(
-            lambda: target.parent.mkdir(parents=True, exist_ok=True),
-        )
+        if not is_valid_sha256(expected_hash):
+            raise IntegrityError(
+                f"Refusing to download '{normalized_rel}': invalid SHA-256 hash in manifest."
+            )
+
+        if expected_size is not None and expected_size >= 0:
+            if expected_size > self._max_download_bytes:
+                raise PayloadTooLargeError(
+                    f"File '{normalized_rel}' declared size {expected_size} exceeds "
+                    f"max_download_bytes={self._max_download_bytes}."
+                )
+            limit = min(expected_size, self._max_download_bytes)
+        else:
+            limit = self._max_download_bytes
+
+        def _prepare_and_mkstemp() -> tuple[int, str]:
+            _ensure_safe_parent_dirs(self._watch_dir, normalized_rel)
+            safe_target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+            if safe_target != target or has_symlink_component(self._watch_dir, normalized_rel):
+                raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+            return tempfile.mkstemp(
+                dir=target.parent,
+                prefix=".ph-",
+                suffix=".tmp",
+            )
+
+        def _commit_temp(src_tmp: Path) -> os.stat_result:
+            safe_target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+            if safe_target != target or has_symlink_component(self._watch_dir, normalized_rel):
+                raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+            _maybe_mark_executable(
+                src_tmp,
+                normalized_rel,
+                allow_world_cloudflared=self._allow_world_cloudflared,
+            )
+            os.replace(src_tmp, target)
+            return os.lstat(target)
+
         hasher = hashlib.sha256()
         tmp_path: Path | None = None
+        handle: BinaryIO | None = None
         written_bytes = 0
         try:
-            fd, raw_tmp = await anyio.to_thread.run_sync(
-                lambda: tempfile.mkstemp(
-                    dir=target.parent,
-                    prefix=f".{target.name}.",
-                    suffix=".tmp",
-                )
-            )
+            fd, raw_tmp = await anyio.to_thread.run_sync(_prepare_and_mkstemp)
             tmp_path = Path(raw_tmp)
-            with os.fdopen(fd, "wb") as handle:
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
 
-                async def _on_chunk(chunk: bytes) -> None:
-                    nonlocal written_bytes
-                    await anyio.to_thread.run_sync(handle.write, chunk)
-                    hasher.update(chunk)
-                    written_bytes += len(chunk)
-                    if report_progress:
-                        self._progress.on_advance(normalized_rel, len(chunk))
+            active_handle = handle
 
-                await self._coordinator.download_world_file(normalized_rel, _on_chunk)
-                await anyio.to_thread.run_sync(handle.flush)
-                await anyio.to_thread.run_sync(os.fsync, handle.fileno())
+            async def _on_chunk(chunk: bytes) -> None:
+                nonlocal written_bytes
+                if not chunk:
+                    return
+                next_total = written_bytes + len(chunk)
+                if next_total > limit:
+                    raise PayloadTooLargeError(
+                        f"Downloaded file '{normalized_rel}' exceeded size limit ({limit} bytes)."
+                    )
+                await anyio.to_thread.run_sync(active_handle.write, chunk)
+                hasher.update(chunk)
+                written_bytes = next_total
+                if report_progress:
+                    self._progress.on_advance(normalized_rel, len(chunk))
+
+            await self._coordinator.download_world_file(normalized_rel, _on_chunk)
+            await anyio.to_thread.run_sync(active_handle.flush)
+            await anyio.to_thread.run_sync(os.fsync, active_handle.fileno())
+            await anyio.to_thread.run_sync(active_handle.close)
+            handle = None
+
+            if expected_size is not None and expected_size >= 0 and written_bytes != expected_size:
+                raise IntegrityError(
+                    f"Downloaded file '{normalized_rel}' size mismatch "
+                    f"(expected {expected_size}, got {written_bytes})."
+                )
 
             actual_hash = hasher.hexdigest()
             if not verify_sha256(actual_hash, expected_hash):
@@ -315,11 +444,9 @@ class SyncEngine:
                     f"Downloaded file '{normalized_rel}' failed SHA-256 verification."
                 )
 
-            await anyio.to_thread.run_sync(_maybe_mark_executable, tmp_path, normalized_rel)
-            await anyio.to_thread.run_sync(os.replace, tmp_path, target)
+            file_stat = await anyio.to_thread.run_sync(_commit_temp, tmp_path)
             tmp_path = None
 
-            file_stat = await anyio.to_thread.run_sync(target.stat)
             self._stat_cache.set(
                 normalized_rel,
                 file_stat.st_mtime_ns,
@@ -327,10 +454,24 @@ class SyncEngine:
                 actual_hash,
             )
             self._known_server_hashes[normalized_rel] = actual_hash
+            self._known_server_sizes[normalized_rel] = file_stat.st_size
             return written_bytes
         except BaseException:
-            if tmp_path is not None:
-                await anyio.to_thread.run_sync(_unlink_quietly, tmp_path)
+            try:
+                with anyio.CancelScope(shield=True):
+                    if handle is not None:
+                        with contextlib.suppress(OSError):
+                            await anyio.to_thread.run_sync(handle.close)
+                        handle = None
+                    if tmp_path is not None:
+                        await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
+                        tmp_path = None
+            finally:
+                if handle is not None:
+                    with contextlib.suppress(OSError):
+                        handle.close()
+                if tmp_path is not None:
+                    unlink_quietly(tmp_path)
             raise
 
     async def sync_from_server(
@@ -344,20 +485,38 @@ class SyncEngine:
     ) -> SyncReport:
         """Compare local World files against the Coordinator manifest and download diffs.
 
-        Validates every manifest entry with :func:`resolve_within` before touching disk,
-        skips ignored/meta/host-credential entries, verifies SHA-256 on every downloaded
-        file before ``os.replace``, and bounds concurrency via ``asyncio.Semaphore``.
+        Validates every manifest entry with :func:`resolve_within` (rejecting symlinks)
+        before touching disk, deduplicates normalized entries (rejecting conflicting
+        hashes), pre-validates SHA-256 digests and size bounds, skips ignored/meta/
+        host-credential entries, verifies SHA-256 before ``os.replace``, and bounds
+        concurrency via ``asyncio.Semaphore``.
         """
         policy = self.update_policy(config) if config is not None else self._policy
         manifest = await self._coordinator.get_world_manifest()
+        self._check_manifest_entry_count(manifest.files)
+
         report = SyncReport(success=True)
         valid_manifest_paths: set[str] = set()
+        seen_entries: dict[str, tuple[str, int]] = {}
+        seen_folded: dict[str, tuple[str, str, int]] = {}
+        conflicting_paths: set[str] = set()
+        manifest_sizes: dict[str, int] = {}
         to_download: list[tuple[str, Path, ManifestFileEntry]] = []
+        case_insensitive = sys.platform in {"win32", "darwin"}
+
+        def _mark_conflict(conflict_rel: str) -> None:
+            nonlocal to_download
+            if conflict_rel not in conflicting_paths:
+                conflicting_paths.add(conflict_rel)
+                report.failed.append(conflict_rel)
+            report.manifest_hashes.pop(conflict_rel, None)
+            manifest_sizes.pop(conflict_rel, None)
+            to_download = [item for item in to_download if item[0] != conflict_rel]
 
         for entry in manifest.files:
             try:
                 normalized_rel = normalize_rel_path(entry.path)
-                target = resolve_within(self._watch_dir, normalized_rel)
+                target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
             except PathTraversalError as exc:
                 self._log.error(
                     "[Sync] Rejected unsafe manifest path %r: %s",
@@ -378,8 +537,67 @@ class SyncEngine:
                 report.skipped += 1
                 continue
 
+            if not is_valid_sha256(entry.hash):
+                self._log.error(
+                    "[Sync] Rejected manifest entry %r with invalid SHA-256 hash.",
+                    normalized_rel,
+                )
+                valid_manifest_paths.add(normalized_rel)
+                _mark_conflict(normalized_rel)
+                continue
+
+            if normalized_rel in conflicting_paths:
+                continue
+
+            digest_lower = entry.hash.lower()
+            previous = seen_entries.get(normalized_rel)
+            if previous is not None:
+                if previous == (digest_lower, entry.size):
+                    self._log.debug("[Sync] Skipping duplicate manifest entry: %s", normalized_rel)
+                    continue
+                self._log.error(
+                    "[Sync] Conflicting duplicate manifest entries for path: %s",
+                    normalized_rel,
+                )
+                _mark_conflict(normalized_rel)
+                continue
+
+            if case_insensitive:
+                folded = normalized_rel.casefold()
+                prev_folded = seen_folded.get(folded)
+                if prev_folded is not None:
+                    prev_rel, prev_hash, prev_size = prev_folded
+                    if prev_hash == digest_lower and prev_size == entry.size:
+                        self._log.debug(
+                            "[Sync] Skipping case-colliding identical manifest entry: %s",
+                            normalized_rel,
+                        )
+                        continue
+                    self._log.error(
+                        "[Sync] Conflicting case-colliding manifest entries: %s vs %s",
+                        prev_rel,
+                        normalized_rel,
+                    )
+                    _mark_conflict(prev_rel)
+                    _mark_conflict(normalized_rel)
+                    continue
+                seen_folded[folded] = (normalized_rel, digest_lower, entry.size)
+
+            seen_entries[normalized_rel] = (digest_lower, entry.size)
             valid_manifest_paths.add(normalized_rel)
-            report.manifest_hashes[normalized_rel] = entry.hash.lower()
+
+            if entry.size > self._max_download_bytes:
+                self._log.error(
+                    "[Sync] Rejected manifest entry %s (%d B exceeds max_download_bytes=%d).",
+                    normalized_rel,
+                    entry.size,
+                    self._max_download_bytes,
+                )
+                report.failed.append(normalized_rel)
+                continue
+
+            report.manifest_hashes[normalized_rel] = digest_lower
+            manifest_sizes[normalized_rel] = entry.size
 
             if include_patterns is not None and not _matches_any_glob(
                 normalized_rel,
@@ -387,9 +605,22 @@ class SyncEngine:
             ):
                 continue
 
-            is_existing_file = await anyio.to_thread.run_sync(
-                lambda p=target: p.is_file() and not p.is_symlink()  # type: ignore[misc]
-            )
+            def _check_regular_file(p: Path = target, rel: str = normalized_rel) -> bool:
+                if has_symlink_component(self._watch_dir, rel):
+                    raise PathTraversalError(f"Path contains a symlink component: {rel!r}")
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    return False
+                return stat.S_ISREG(st.st_mode)
+
+            try:
+                is_existing_file = await anyio.to_thread.run_sync(_check_regular_file)
+            except PathTraversalError as exc:
+                self._log.error("[Sync] Rejected symlinked path %r: %s", normalized_rel, exc)
+                report.failed.append(normalized_rel)
+                continue
+
             if not is_existing_file:
                 to_download.append((normalized_rel, target, entry))
                 continue
@@ -400,13 +631,14 @@ class SyncEngine:
                 to_download.append((normalized_rel, target, entry))
                 continue
 
-            if verify_sha256(local_hash, entry.hash):
+            if verify_sha256(local_hash, digest_lower):
                 report.skipped += 1
             else:
                 to_download.append((normalized_rel, target, entry))
 
         if include_patterns is None:
             self._known_server_hashes = dict(report.manifest_hashes)
+            self._known_server_sizes = dict(manifest_sizes)
             if mirror:
                 removed = await anyio.to_thread.run_sync(
                     lambda: _prune_stale_local_files(
@@ -436,6 +668,7 @@ class SyncEngine:
                             normalized_rel,
                             target,
                             entry.hash,
+                            expected_size=entry.size,
                             report_progress=True,
                         )
                     finally:
@@ -478,19 +711,43 @@ class SyncEngine:
         )
 
     async def _resolve_expected_hash(self, normalized_rel: str) -> str | None:
+        if not self._policy.should_include_in_manifest(normalized_rel):
+            return None
         cached = self._known_server_hashes.get(normalized_rel)
         if cached is not None:
-            return cached
+            return cached if is_valid_sha256(cached) else None
         manifest = await self._coordinator.get_world_manifest()
-        refreshed: dict[str, str] = {}
+        self._check_manifest_entry_count(manifest.files)
+        refreshed_hashes: dict[str, str] = {}
+        refreshed_sizes: dict[str, int] = {}
+        conflicts: set[str] = set()
         for entry in manifest.files:
             try:
                 key = normalize_rel_path(entry.path)
             except PathTraversalError:
                 continue
-            refreshed[key] = entry.hash.lower()
-        self._known_server_hashes = refreshed
-        return refreshed.get(normalized_rel)
+            if not self._policy.should_include_in_manifest(key):
+                continue
+            if not is_valid_sha256(entry.hash):
+                conflicts.add(key)
+                refreshed_hashes.pop(key, None)
+                refreshed_sizes.pop(key, None)
+                continue
+            digest_lower = entry.hash.lower()
+            prev = refreshed_hashes.get(key)
+            if key in conflicts or (
+                prev is not None
+                and (prev != digest_lower or refreshed_sizes.get(key) != entry.size)
+            ):
+                conflicts.add(key)
+                refreshed_hashes.pop(key, None)
+                refreshed_sizes.pop(key, None)
+                continue
+            refreshed_hashes[key] = digest_lower
+            refreshed_sizes[key] = entry.size
+        self._known_server_hashes = refreshed_hashes
+        self._known_server_sizes = refreshed_sizes
+        return refreshed_hashes.get(normalized_rel)
 
     async def revert_file(
         self,
@@ -500,14 +757,22 @@ class SyncEngine:
     ) -> bool:
         """Stream the authoritative copy of a restricted/read-only file back to disk.
 
-        Never buffers the full file in RAM, uses a unique sibling temporary file, and
-        verifies SHA-256 before replacing the local file.
+        Never buffers the full file in RAM, refuses excluded/host-credential paths and
+        symlinks, uses a unique sibling temporary file, enforces byte caps mid-stream,
+        and verifies SHA-256 before replacing the local file.
         """
         try:
             normalized_rel = normalize_rel_path(relative_path)
-            target = resolve_within(self._watch_dir, normalized_rel)
+            target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
         except PathTraversalError as exc:
             self._log.warning("[Sync] Refusing to revert unsafe path %r: %s", relative_path, exc)
+            return False
+
+        if self._is_excluded_path(normalized_rel):
+            self._log.warning(
+                "[Sync] Refusing to revert excluded/credential path: %s",
+                normalized_rel,
+            )
             return False
 
         added = normalized_rel not in self._in_flight
@@ -520,11 +785,26 @@ class SyncEngine:
                     normalized_rel,
                 )
                 return False
+            if not is_valid_sha256(digest):
+                self._log.warning(
+                    "[Sync] Cannot verify revert for %s: invalid expected SHA-256 hash.",
+                    normalized_rel,
+                )
+                return False
+
+            cached_hash = self._known_server_hashes.get(normalized_rel)
+            matches_cached = cached_hash is not None and verify_sha256(digest, cached_hash)
+            expected_size = (
+                self._known_server_sizes.get(normalized_rel)
+                if expected_hash is None or matches_cached
+                else None
+            )
 
             await self._download_to_target(
                 normalized_rel,
                 target,
                 digest,
+                expected_size=expected_size,
                 report_progress=False,
             )
             self._suppress_watcher_briefly(normalized_rel)
@@ -532,7 +812,7 @@ class SyncEngine:
             return True
         except UnauthorizedError:
             raise
-        except (CoordinatorError, OSError) as exc:
+        except (CoordinatorError, PathTraversalError, OSError) as exc:
             self._log.warning("[Sync] Failed to revert %s: %s", normalized_rel, exc)
             return False
         finally:
@@ -551,13 +831,18 @@ class SyncEngine:
 
         Re-computes SHA-256 **inside** the retry loop so HTTP 400 integrity mismatches
         caused by concurrent Minecraft saves retry with an up-to-date digest.
-        Raises :class:`UnauthorizedError` immediately on HTTP 401.
+        Rejects excluded/host-credential paths and symlinks. Raises
+        :class:`UnauthorizedError` immediately on HTTP 401.
         """
         try:
             normalized_rel = normalize_rel_path(relative_path)
-            target = resolve_within(self._watch_dir, normalized_rel)
+            target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
         except PathTraversalError as exc:
             self._log.warning("[Upload] Rejected unsafe path %r: %s", relative_path, exc)
+            return False
+
+        if self._is_excluded_path(normalized_rel):
+            self._log.debug("[Upload] Blocked excluded/credential path: %s", normalized_rel)
             return False
 
         allowed, reason = self._policy.can_upload(normalized_rel)
@@ -570,10 +855,23 @@ class SyncEngine:
                 await self.revert_file(normalized_rel)
             return False
 
-        is_regular = await anyio.to_thread.run_sync(
-            lambda: target.is_file() and not target.is_symlink()
-        )
-        if not is_regular:
+        def _stat_regular_no_symlink() -> os.stat_result | None:
+            if has_symlink_component(self._watch_dir, normalized_rel):
+                return None
+            safe_target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+            if safe_target != target:
+                return None
+            try:
+                st = os.lstat(target)
+            except OSError:
+                return None
+            return st if stat.S_ISREG(st.st_mode) else None
+
+        try:
+            initial_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
+        except PathTraversalError:
+            return False
+        if initial_stat is None:
             return False
 
         if normalized_rel in self._in_flight:
@@ -585,7 +883,9 @@ class SyncEngine:
             async with self._upload_semaphore:
                 for attempt in range(self._upload_max_retries):
                     try:
-                        before_stat = await anyio.to_thread.run_sync(target.stat)
+                        before_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
+                        if before_stat is None:
+                            return False
                         if (
                             self._max_upload_bytes is not None
                             and before_stat.st_size > self._max_upload_bytes
@@ -600,7 +900,15 @@ class SyncEngine:
 
                         # Always hash freshly inside the retry loop to avoid stale digests.
                         file_hash = await async_sha256_file(target)
-                    except (FileNotFoundError, PermissionError, OSError) as exc:
+                        if await anyio.to_thread.run_sync(
+                            has_symlink_component, self._watch_dir, normalized_rel
+                        ):
+                            self._log.warning(
+                                "[Upload] Aborting upload for symlinked path: %s",
+                                normalized_rel,
+                            )
+                            return False
+                    except (FileNotFoundError, PermissionError, PathTraversalError, OSError) as exc:
                         self._log.debug(
                             "[Upload] File unavailable (%s): %s",
                             normalized_rel,
@@ -624,9 +932,10 @@ class SyncEngine:
                             file_hash,
                             token,
                         )
-                        after_stat = await anyio.to_thread.run_sync(target.stat)
+                        after_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
                         if (
-                            after_stat.st_mtime_ns == before_stat.st_mtime_ns
+                            after_stat is not None
+                            and after_stat.st_mtime_ns == before_stat.st_mtime_ns
                             and after_stat.st_size == before_stat.st_size
                         ):
                             self._stat_cache.set(
@@ -638,6 +947,7 @@ class SyncEngine:
                         else:
                             self._stat_cache.invalidate(normalized_rel)
                         self._known_server_hashes[normalized_rel] = file_hash
+                        self._known_server_sizes[normalized_rel] = before_stat.st_size
                         self._log.debug("[Upload] Uploaded %s", normalized_rel)
                         return True
                     except UnauthorizedError:
@@ -707,11 +1017,19 @@ class SyncEngine:
         if known_hashes is not None:
             server_hashes = {}
             for raw_path, digest in known_hashes.items():
-                with contextlib.suppress(PathTraversalError):
-                    server_hashes[normalize_rel_path(raw_path)] = digest.lower()
+                try:
+                    key = normalize_rel_path(raw_path)
+                except PathTraversalError:
+                    continue
+                if not self._policy.should_include_in_manifest(key):
+                    continue
+                if not is_valid_sha256(digest):
+                    continue
+                server_hashes[key] = digest.lower()
         else:
             try:
                 manifest = await self._coordinator.get_world_manifest()
+                self._check_manifest_entry_count(manifest.files)
             except UnauthorizedError:
                 raise
             except CoordinatorError as exc:
@@ -720,10 +1038,34 @@ class SyncEngine:
                 report.failed.append("<manifest>")
                 return report
             server_hashes = {}
+            server_sizes: dict[str, int] = {}
+            conflicts: set[str] = set()
             for entry in manifest.files:
-                with contextlib.suppress(PathTraversalError):
-                    server_hashes[normalize_rel_path(entry.path)] = entry.hash.lower()
+                try:
+                    key = normalize_rel_path(entry.path)
+                except PathTraversalError:
+                    continue
+                if not self._policy.should_include_in_manifest(key):
+                    continue
+                if not is_valid_sha256(entry.hash):
+                    conflicts.add(key)
+                    server_hashes.pop(key, None)
+                    server_sizes.pop(key, None)
+                    continue
+                digest_lower = entry.hash.lower()
+                prev = server_hashes.get(key)
+                if key in conflicts or (
+                    prev is not None
+                    and (prev != digest_lower or server_sizes.get(key) != entry.size)
+                ):
+                    conflicts.add(key)
+                    server_hashes.pop(key, None)
+                    server_sizes.pop(key, None)
+                    continue
+                server_hashes[key] = digest_lower
+                server_sizes[key] = entry.size
             self._known_server_hashes = dict(server_hashes)
+            self._known_server_sizes = dict(server_sizes)
 
         report.manifest_hashes = dict(server_hashes)
         local_files = await anyio.to_thread.run_sync(_scan_safe_local_files, self._watch_dir)
@@ -859,23 +1201,19 @@ class SyncEngine:
         for change, raw_path in changes:
             if change not in (Change.added, Change.modified):
                 continue
-            candidate = Path(raw_path)
+            candidate = Path(os.path.abspath(raw_path))
             if candidate.is_symlink():
                 continue
             try:
-                raw_rel = candidate.resolve().relative_to(self._watch_dir).as_posix()
+                raw_rel = candidate.relative_to(self._watch_dir).as_posix()
                 normalized_rel = normalize_rel_path(raw_rel)
-                resolve_within(self._watch_dir, normalized_rel)
+                resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
             except (ValueError, PathTraversalError, OSError):
                 continue
 
             if normalized_rel in self._in_flight or self._is_suppressed(normalized_rel):
                 continue
-            if (
-                self._policy.is_ignored(normalized_rel)
-                or self._policy.is_meta(normalized_rel)
-                or self._policy.is_host_credential_path(normalized_rel)
-            ):
+            if self._is_excluded_path(normalized_rel):
                 continue
 
             if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(

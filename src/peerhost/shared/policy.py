@@ -24,6 +24,22 @@ DEFAULT_RESTRICTED_PATTERNS: tuple[str, ...] = (
     "banned-*.json",
     "eula.txt",
     "server.jar",
+    "*.jar",
+    "*.war",
+    "*.class",
+    "*.exe",
+    "*.dll",
+    "*.so",
+    "*.dylib",
+    "*.sh",
+    "*.bat",
+    "*.cmd",
+    "*.ps1",
+    "fabric-server-launcher.properties",
+    "user_jvm_args.txt",
+    "cache/*",
+    ".env",
+    ".env.*",
     "cert.pem",
     "*.pem",
     "*.key",
@@ -86,11 +102,20 @@ DEFAULT_HOST_CREDENTIAL_PATTERNS: tuple[str, ...] = (
     "cert.pem",
     "*.pem",
     "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
     "cloudflared-tunnel/config.yaml",
     "cloudflared-tunnel/config.yml",
+    "cloudflared-tunnel/*.yaml",
+    "cloudflared-tunnel/*.yml",
     "cloudflared-tunnel/*.json",
+    ".cloudflared/*",
     "api_config.yaml",
+    "api_config.yml",
     "server_tunnel/*",
+    ".env",
+    ".env.*",
 )
 
 # Root-only credential filenames (avoids hiding unrelated nested mod configs
@@ -139,11 +164,24 @@ DEFAULT_DIST_EXCLUDED_GLOBS: tuple[str, ...] = (
 )
 
 
-def _dedupe_patterns(patterns: Iterable[str]) -> tuple[str, ...]:
-    """Deduplicate pattern strings case-insensitively while preserving order."""
+def _dedupe_patterns(patterns: Iterable[str], *, field_name: str = "patterns") -> tuple[str, ...]:
+    """Deduplicate pattern strings case-insensitively while preserving order.
+
+    Rejects bare ``str`` / ``bytes`` inputs so callers cannot accidentally split a
+    single pattern into individual characters.
+    """
+    if isinstance(patterns, (str, bytes, bytearray)):
+        raise TypeError(
+            f"Policy field {field_name!r} must be an iterable of strings, "
+            f"not {type(patterns).__name__}."
+        )
     seen: set[str] = set()
     result: list[str] = []
     for raw in patterns:
+        if not isinstance(raw, str):
+            raise TypeError(
+                f"Policy field {field_name!r} entries must be strings, got {type(raw).__name__}."
+            )
         cleaned = raw.replace("\\", "/").strip()
         if not cleaned:
             continue
@@ -155,20 +193,15 @@ def _dedupe_patterns(patterns: Iterable[str]) -> tuple[str, ...]:
 
 
 def _matches_any(folded_path: str, parts: list[str], patterns: tuple[str, ...]) -> bool:
-    """Case-folded match against full relative path, basename, and nested path suffixes."""
+    """Case-folded linear-time match against full relative path, basename, and nested suffixes."""
     basename = parts[-1]
     for raw_pattern in patterns:
         pat = raw_pattern.casefold()
         if "/" not in pat:
             if fnmatch.fnmatchcase(folded_path, pat) or fnmatch.fnmatchcase(basename, pat):
                 return True
-        else:
-            if fnmatch.fnmatchcase(folded_path, pat):
-                return True
-            for idx in range(1, len(parts)):
-                suffix = "/".join(parts[idx:])
-                if fnmatch.fnmatchcase(suffix, pat):
-                    return True
+        elif fnmatch.fnmatchcase(folded_path, pat) or fnmatch.fnmatchcase(folded_path, f"*/{pat}"):
+            return True
     return False
 
 
@@ -189,11 +222,38 @@ class SyncPolicy:
     host_credentials: tuple[str, ...] = DEFAULT_HOST_CREDENTIAL_PATTERNS
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "restricted", _dedupe_patterns(self.restricted))
-        object.__setattr__(self, "readonly", _dedupe_patterns(self.readonly))
-        object.__setattr__(self, "ignored", _dedupe_patterns(self.ignored))
-        object.__setattr__(self, "user_safe", _dedupe_patterns(self.user_safe))
-        object.__setattr__(self, "host_credentials", _dedupe_patterns(self.host_credentials))
+        object.__setattr__(
+            self, "restricted", _dedupe_patterns(self.restricted, field_name="restricted")
+        )
+        object.__setattr__(self, "readonly", _dedupe_patterns(self.readonly, field_name="readonly"))
+        object.__setattr__(self, "ignored", _dedupe_patterns(self.ignored, field_name="ignored"))
+        object.__setattr__(
+            self, "user_safe", _dedupe_patterns(self.user_safe, field_name="user_safe")
+        )
+        object.__setattr__(
+            self,
+            "host_credentials",
+            _dedupe_patterns(self.host_credentials, field_name="host_credentials"),
+        )
+
+    def with_extra_restricted(self, patterns: Iterable[str]) -> SyncPolicy:
+        """Return a new :class:`SyncPolicy` appending ``patterns`` to ``restricted``."""
+        extra = _dedupe_patterns(patterns, field_name="patterns")
+        if not extra:
+            return self
+        normalized_extra: list[str] = []
+        for item in extra:
+            try:
+                normalized_extra.append(normalize_rel_path(item))
+            except PathTraversalError:
+                normalized_extra.append(item)
+        return SyncPolicy(
+            restricted=(*self.restricted, *normalized_extra),
+            readonly=self.readonly,
+            ignored=self.ignored,
+            user_safe=self.user_safe,
+            host_credentials=self.host_credentials,
+        )
 
     def is_meta(self, rel_path: str) -> bool:
         """Return ``True`` if ``rel_path`` sits inside or equals a ``meta`` segment."""
@@ -270,7 +330,8 @@ class SyncPolicy:
 
         Accepts a dict or ``WorldSyncConfigResponse``-like object and falls back to
         module defaults for any omitted or ``None`` pattern list while always
-        preserving host credential exclusions.
+        preserving host credential exclusions. When ``server_jar`` is explicitly
+        present and non-empty, appends it to ``restricted``.
         """
 
         def _extract(field_name: str, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -281,10 +342,30 @@ class SyncPolicy:
             )
             if raw is None:
                 return default
-            return _dedupe_patterns(raw)
+            return _dedupe_patterns(raw, field_name=field_name)
+
+        restricted = _extract("restricted", DEFAULT_RESTRICTED_PATTERNS)
+        raw_server_jar = (
+            config.get("server_jar")
+            if isinstance(config, Mapping)
+            else getattr(config, "server_jar", None)
+        )
+        if raw_server_jar is not None:
+            if not isinstance(raw_server_jar, str):
+                raise TypeError(
+                    "Policy field 'server_jar' must be a string, "
+                    f"got {type(raw_server_jar).__name__}."
+                )
+            stripped_jar = raw_server_jar.strip()
+            if stripped_jar:
+                try:
+                    jar_pattern = normalize_rel_path(stripped_jar)
+                except PathTraversalError:
+                    jar_pattern = stripped_jar.replace("\\", "/")
+                restricted = (*restricted, jar_pattern)
 
         return cls(
-            restricted=_extract("restricted", DEFAULT_RESTRICTED_PATTERNS),
+            restricted=restricted,
             readonly=_extract("readonly", DEFAULT_READONLY_PATTERNS),
             ignored=_extract("ignored", DEFAULT_IGNORED_PATTERNS),
             user_safe=_extract("user_safe", DEFAULT_USER_SAFE_PATTERNS),

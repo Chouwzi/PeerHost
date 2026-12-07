@@ -7,16 +7,15 @@ overrides, and environment mapping.
 
 from __future__ import annotations
 
+import math
 import os
-import re
-import urllib.parse
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from peerhost.shared.files import read_json
-from peerhost.shared.paths import validate_java_version
+from peerhost.shared.files import is_valid_sha256, read_json
+from peerhost.shared.paths import validate_java_version, validate_server_url
 from peerhost.shared.protocol import API_KEY_HEADER
 
 DEFAULT_REQUEST_TIMEOUT: float = 30.0
@@ -37,51 +36,17 @@ ENV_GET_PIP_SHA256: str = "PEERHOST_GET_PIP_SHA256"
 ENV_REQUIRE_PINNED_RUNTIME_HASHES: str = "PEERHOST_REQUIRE_PINNED_RUNTIME_HASHES"
 ENV_JAVA_VERSION: str = "PEERHOST_JAVA_VERSION"
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
+_FORBIDDEN_SECRET_CHARS = ("\x00", "\r", "\n")
 
 
-def validate_server_url(url: str, *, allow_insecure_http: bool = False) -> str:
-    """Validate and normalize a Coordinator Server base URL.
-
-    Requires ``https://`` unless the hostname is a loopback address
-    (``localhost``, ``127.0.0.1``, ``::1``) or ``allow_insecure_http=True``.
-    Strips trailing slashes and rejects embedded credentials, control
-    characters, query strings, and URL fragments.
-    """
-    if not isinstance(url, str):
-        raise ValueError("server_url must be a string.")
-    cleaned = url.strip().rstrip("/")
-    if not cleaned:
-        raise ValueError(
-            "server_url is required. Set PEERHOST_SERVER_URL, configure launcher.json, "
-            "or pass --server-url."
-        )
-    if any(ch in cleaned for ch in ("\x00", "\r", "\n", " ", "\t")):
-        raise ValueError("server_url must not contain whitespace or control characters.")
-
-    parsed = urllib.parse.urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("https", "http"):
-        raise ValueError(f"server_url must use https:// (got scheme {parsed.scheme!r}).")
-    if not parsed.hostname:
-        raise ValueError(f"server_url is missing a valid hostname: {url!r}.")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("server_url must not include embedded credentials.")
-    if parsed.query or parsed.fragment:
-        raise ValueError("server_url must not include a query string or fragment.")
-
-    hostname = parsed.hostname.lower()
-    if scheme == "http" and not allow_insecure_http and hostname not in LOCALHOST_HOSTS:
-        raise ValueError(
-            f"Refusing insecure http:// server_url {cleaned!r}. Use https://, "
-            "connect to localhost, or explicitly enable allow_insecure_http."
-        )
-
-    # Validate port explicitly (urlsplit raises ValueError on out-of-range ports).
-    _ = parsed.port
-    return cleaned
+def _validate_api_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("api_key must be a string.")
+    if any(ch in value for ch in _FORBIDDEN_SECRET_CHARS):
+        raise ValueError("api_key must not contain null bytes or newline characters.")
+    return value.strip()
 
 
 def validate_optional_sha256(value: str | None, *, name: str = "sha256") -> str | None:
@@ -93,7 +58,7 @@ def validate_optional_sha256(value: str | None, *, name: str = "sha256") -> str 
     normalized = value.strip().lower()
     if not normalized:
         return None
-    if _SHA256_HEX_RE.fullmatch(normalized) is None:
+    if not is_valid_sha256(normalized):
         raise ValueError(f"Invalid {name}: expected 64 hexadecimal SHA-256 characters.")
     return normalized
 
@@ -121,15 +86,39 @@ def _pick_str(
     if explicit is not None:
         return explicit
     env_val = env.get(env_key)
-    if env_val is not None and env_val.strip() != "":
+    if env_val is not None and (
+        env_val.strip() != "" or any(ch in env_val for ch in _FORBIDDEN_SECRET_CHARS)
+    ):
         return env_val
     file_val = file_data.get(file_key)
     if file_val is not None:
         if not isinstance(file_val, str):
             raise ValueError(f"Config field {file_key!r} must be a string.")
-        if file_val.strip() != "":
+        if file_val.strip() != "" or any(ch in file_val for ch in _FORBIDDEN_SECRET_CHARS):
             return file_val
     return default
+
+
+def _pick_java_version(
+    explicit: str | None,
+    env: Mapping[str, str],
+    env_key: str,
+    file_data: Mapping[str, Any],
+    file_key: str,
+) -> str | None:
+    if explicit is not None:
+        return validate_java_version(explicit)
+    env_val = env.get(env_key)
+    if env_val is not None and env_val.strip() != "":
+        return validate_java_version(env_val)
+    file_val = file_data.get(file_key)
+    if file_val is None:
+        return None
+    if isinstance(file_val, bool) or not isinstance(file_val, (str, int)):
+        raise ValueError(f"Unsupported Java version: {file_val!r}.")
+    if isinstance(file_val, str) and not file_val.strip():
+        return None
+    return validate_java_version(file_val)
 
 
 def _pick_bool(
@@ -161,7 +150,10 @@ def _pick_float(
         return default
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"Config field {file_key!r} must be a positive number.")
-    return float(raw)
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"Config field {file_key!r} must be a positive finite number.")
+    return value
 
 
 def _pick_int(
@@ -183,7 +175,7 @@ class LauncherConfig:
 
     server_url: str
     base_dir: Path
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     allow_insecure_http: bool = False
     launcher_sha256: str | None = None
     require_pinned_launcher_hash: bool = False
@@ -203,7 +195,7 @@ class LauncherConfig:
         )
         object.__setattr__(self, "server_url", normalized_url)
         object.__setattr__(self, "base_dir", Path(self.base_dir).resolve())
-        object.__setattr__(self, "api_key", self.api_key.strip())
+        object.__setattr__(self, "api_key", _validate_api_key(self.api_key))
         object.__setattr__(
             self,
             "launcher_sha256",
@@ -221,13 +213,20 @@ class LauncherConfig:
         )
         if self.java_version is not None:
             object.__setattr__(self, "java_version", validate_java_version(self.java_version))
-        if self.request_timeout <= 0:
-            raise ValueError("request_timeout must be positive.")
-        if self.connect_timeout <= 0:
-            raise ValueError("connect_timeout must be positive.")
-        if self.transfer_timeout <= 0:
-            raise ValueError("transfer_timeout must be positive.")
-        if self.max_retries < 1:
+        for field_name in ("request_timeout", "connect_timeout", "transfer_timeout"):
+            timeout_val = getattr(self, field_name)
+            if (
+                isinstance(timeout_val, bool)
+                or not isinstance(timeout_val, (int, float))
+                or not math.isfinite(float(timeout_val))
+                or float(timeout_val) <= 0
+            ):
+                raise ValueError(f"{field_name} must be positive.")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 1
+        ):
             raise ValueError("max_retries must be at least 1.")
 
     @property
@@ -372,13 +371,12 @@ class LauncherConfig:
             "require_pinned_runtime_hashes",
             default=False,
         )
-        resolved_java_version = _pick_str(
+        resolved_java_version = _pick_java_version(
             java_version,
             env,
             ENV_JAVA_VERSION,
             raw_file,
             "java_version",
-            default=None,
         )
 
         return cls(

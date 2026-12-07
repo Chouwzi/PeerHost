@@ -1,5 +1,5 @@
 @echo off
-setlocal enabledelayedexpansion
+setlocal
 
 cd /d "%~dp0"
 
@@ -17,7 +17,7 @@ if %errorlevel% equ 0 (
 )
 
 echo [Build] Installing build and runtime dependencies...
-%PYTHON_CMD% -m pip install --upgrade "pyinstaller>=6.0,<7" "requests>=2.32,<3"
+%PYTHON_CMD% -m pip install --disable-pip-version-check --upgrade "pyinstaller>=6.0,<7" "requests>=2.32,<3"
 if errorlevel 1 (
     echo [Build] ERROR: Failed to install PyInstaller or requests.
     exit /b 1
@@ -38,11 +38,12 @@ if errorlevel 1 (
 )
 
 echo.
-echo [Build] Build complete: %~dp0dist\PeerHost.exe
+echo [Build] Build complete: "%~dp0dist\PeerHost.exe"
 echo [Build] Configure PEERHOST_SERVER_URL (and optional PEERHOST_API_KEY / PEERHOST_LAUNCHER_SHA256)
 echo [Build] or place launcher.json beside PeerHost.exe before running.
 
-if not defined CI (
-    if /i not "%~1"=="--no-pause" pause
-)
+set "SHOULD_PAUSE=1"
+if defined CI set "SHOULD_PAUSE=0"
+if /I "%~1"=="--no-pause" set "SHOULD_PAUSE=0"
+if "%SHOULD_PAUSE%"=="1" pause
 endlocal

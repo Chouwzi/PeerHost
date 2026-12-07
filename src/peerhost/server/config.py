@@ -7,21 +7,24 @@ loaded from an optional JSON settings file via :meth:`ServerSettings.load`.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import logging
 import os
-import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from peerhost.shared.files import read_json
 from peerhost.shared.paths import (
     default_repo_root,
-    normalize_rel_path,
+    validate_hostname,
     validate_java_version,
+    validate_jvm_memory,
     validate_safe_identifier,
+    validate_server_jar,
 )
 from peerhost.shared.policy import DEFAULT_SYNC_POLICY, SyncPolicy
 from peerhost.shared.protocol import WorldSyncConfigResponse
@@ -29,12 +32,18 @@ from peerhost.shared.protocol import WorldSyncConfigResponse
 logger = logging.getLogger(__name__)
 
 MIN_SECRET_KEY_LENGTH: int = 32
+MIN_API_KEY_LENGTH: int = 24
 DEFAULT_MAX_UPLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_TOKEN_TTL_SECONDS: int = 86_400  # 24 hours
+DEFAULT_MAX_CONCURRENT_UPLOADS: int = 16
+DEFAULT_UPLOAD_CHUNK_TIMEOUT_SECONDS: float = 60.0
+DEFAULT_MAX_CONCURRENT_CONNECTIONS: int = 256
+DEFAULT_TRUSTED_PROXY_IPS: tuple[str, ...] = ("127.0.0.1", "::1")
 # Configurable server bind address default (overridable via PEERHOST_HOST / PEERHOST_SERVER_HOST).
 DEFAULT_BIND_HOST: str = "0.0.0.0"  # noqa: S104  # nosec B104
 
-_JVM_MEMORY_RE = re.compile(r"^[1-9][0-9]*[MGmg]$")
+ProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
 _PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
     "change_this_to_a_secure_key",
     "change-this-to-a-secure-key",
@@ -42,14 +51,20 @@ _PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
     "change-me",
     "your-secret-key",
     "your_secret_key",
+    "your-api-key",
+    "your_api_key",
     "replace-with-secure-key",
     "replace_with_secure_key",
     "replace-me",
     "replace_me",
     "default-secret",
     "default_secret",
+    "default-api-key",
+    "default_api_key",
     "insecure-secret",
+    "insecure-api-key",
     "example-secret",
+    "example-api-key",
 )
 
 # Maps `.env.example` aliases to canonical ServerSettings field names.
@@ -79,9 +94,11 @@ class ServerSettings(BaseSettings):
         populate_by_name=True,
     )
 
+    _trusted_proxy_networks: tuple[ProxyNetwork, ...] = PrivateAttr(default=())
+
     # --- Security & Authentication ---
-    secret_key: str = Field(default="")
-    api_key: str = Field(default="")
+    secret_key: str = Field(default="", repr=False)
+    api_key: str = Field(default="", repr=False)
     require_api_key: bool = Field(default=True)
     allow_anonymous_read: bool = Field(default=False)
     algorithm: Literal["HS256"] = Field(default="HS256")
@@ -91,6 +108,14 @@ class ServerSettings(BaseSettings):
     heartbeat_interval: int = Field(default=10, ge=1)
     lock_timeout: int = Field(default=60, ge=5)
     max_upload_bytes: int = Field(default=DEFAULT_MAX_UPLOAD_BYTES, ge=1)
+    max_concurrent_uploads: int = Field(default=DEFAULT_MAX_CONCURRENT_UPLOADS, ge=1)
+    upload_chunk_timeout_seconds: float = Field(
+        default=DEFAULT_UPLOAD_CHUNK_TIMEOUT_SECONDS,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    max_world_bytes: int | None = Field(default=None, ge=1)
+    max_world_files: int | None = Field(default=None, ge=1)
     rate_limit_requests: int = Field(default=120, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1)
 
@@ -120,7 +145,20 @@ class ServerSettings(BaseSettings):
     enable_docs: bool = Field(default=False)
     host: str = Field(default=DEFAULT_BIND_HOST)
     port: int = Field(default=8000, ge=1, le=65535)
+    max_concurrent_connections: int | None = Field(
+        default=DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+        ge=1,
+    )
     trusted_proxy_headers: bool = Field(default=False)
+    trusted_proxy_ips: Annotated[tuple[str, ...], NoDecode] = Field(
+        default=DEFAULT_TRUSTED_PROXY_IPS
+    )
+    trust_cf_connecting_ip: bool = Field(default=False)
+
+    @field_validator("secret_key", "api_key")
+    @classmethod
+    def _strip_secrets(cls, value: str) -> str:
+        return value.strip()
 
     @field_validator("tunnel_name")
     @classmethod
@@ -138,7 +176,7 @@ class ServerSettings(BaseSettings):
         cleaned = value.strip()
         if not cleaned:
             return ""
-        return validate_safe_identifier(cleaned, name="game_hostname")
+        return validate_hostname(cleaned, name="game_hostname")
 
     @field_validator("java_version", mode="before")
     @classmethod
@@ -148,28 +186,60 @@ class ServerSettings(BaseSettings):
     @field_validator("jvm_min_memory", "jvm_max_memory")
     @classmethod
     def _validate_jvm_memory(cls, value: str) -> str:
-        cleaned = value.strip()
-        if _JVM_MEMORY_RE.fullmatch(cleaned) is None:
-            raise ValueError(
-                f"Invalid JVM memory specifier {value!r}; expected format like '4G' or '2048M'."
-            )
-        return cleaned.upper()
+        return validate_jvm_memory(value, field_name="JVM memory")
 
     @field_validator("server_jar")
     @classmethod
     def _validate_server_jar(cls, value: str) -> str:
-        if any(ch in value for ch in ("\x00", "\r", "\n")):
-            raise ValueError("Invalid server_jar: contains forbidden control characters.")
-        cleaned = value.strip()
-        if cleaned.startswith(("@", "-")):
-            raise ValueError("Invalid server_jar: must not start with '@' or '-'.")
-        normalized = normalize_rel_path(cleaned)
-        if normalized.startswith(("@", "-")):
-            raise ValueError("Invalid server_jar: must not start with '@' or '-'.")
-        filename = normalized.rsplit("/", 1)[-1]
-        if not filename.casefold().endswith(".jar") or len(filename) <= 4:
-            raise ValueError("Invalid server_jar: must reference a '.jar' file.")
-        return normalized
+        return validate_server_jar(value)
+
+    @field_validator("trusted_proxy_ips", mode="before")
+    @classmethod
+    def _validate_trusted_proxy_ips(cls, value: Any) -> tuple[str, ...]:
+        raw_items: list[Any]
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ()
+            if stripped.startswith("["):
+                try:
+                    decoded = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        "Invalid trusted_proxy_ips: malformed JSON array."
+                    ) from exc
+                if not isinstance(decoded, list):
+                    raise ValueError(
+                        "Invalid trusted_proxy_ips: JSON value must be an array of IP/CIDR strings."
+                    )
+                raw_items = decoded
+            else:
+                raw_items = [part.strip() for part in stripped.split(",")]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            raw_items = list(value)
+        else:
+            raise ValueError(
+                "Invalid trusted_proxy_ips: expected a sequence or comma-separated "
+                "string of IPs/CIDRs."
+            )
+
+        validated: list[str] = []
+        for item in raw_items:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"Invalid trusted_proxy_ips entry {item!r}: expected an IP or CIDR string."
+                )
+            cleaned = item.strip()
+            if not cleaned or "%" in cleaned:
+                raise ValueError(f"Invalid trusted_proxy_ips entry {item!r}.")
+            try:
+                ipaddress.ip_network(cleaned, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid trusted_proxy_ips entry {item!r}: must be a valid IP or CIDR."
+                ) from exc
+            validated.append(cleaned)
+        return tuple(validated)
 
     @model_validator(mode="after")
     def _validate_and_resolve(self) -> ServerSettings:
@@ -178,6 +248,10 @@ class ServerSettings(BaseSettings):
                 f"lock_timeout ({self.lock_timeout}) must be greater than "
                 f"heartbeat_interval ({self.heartbeat_interval})."
             )
+
+        self._trusted_proxy_networks = tuple(
+            ipaddress.ip_network(entry, strict=False) for entry in self.trusted_proxy_ips
+        )
 
         resolved_root = self.repo_root.expanduser().resolve()
         self.repo_root = resolved_root
@@ -203,7 +277,23 @@ class ServerSettings(BaseSettings):
                 )
                 setattr(self, attr, resolved)
 
+        world = self.resolved_world_dir.resolve()
+        meta = self.resolved_meta_dir.resolve()
+        tunnel = self.resolved_tunnel_dir.resolve()
+
+        if meta == world or meta.is_relative_to(world) or world.is_relative_to(meta):
+            raise ValueError("meta_dir and world_dir must be disjoint directories.")
+        if tunnel == world or tunnel.is_relative_to(world) or world.is_relative_to(tunnel):
+            raise ValueError("tunnel_dir and world_dir must be disjoint directories.")
+        if resolved_root == world or resolved_root.is_relative_to(world):
+            raise ValueError("world_dir must not equal or contain repo_root.")
+
         return self
+
+    @property
+    def trusted_proxy_networks(self) -> tuple[ProxyNetwork, ...]:
+        """Pre-parsed IP/CIDR networks allowed to supply forwarding headers."""
+        return self._trusted_proxy_networks
 
     @property
     def resolved_world_dir(self) -> Path:
@@ -241,11 +331,32 @@ class ServerSettings(BaseSettings):
                 f"(got {len(secret)})."
             )
 
-        if self.require_api_key and not self.api_key.strip():
+        api_key = self.api_key.strip()
+        if self.require_api_key and not api_key:
             raise ValueError(
                 "PEERHOST_API_KEY is required when require_api_key=True. "
                 "Set PEERHOST_API_KEY to a strong random token or explicitly set "
                 "PEERHOST_REQUIRE_API_KEY=false for local development."
+            )
+        if api_key:
+            if _is_placeholder_secret(api_key):
+                raise ValueError(
+                    "PEERHOST_API_KEY matches a known insecure placeholder value. "
+                    "Set a unique, randomly generated API key of at least "
+                    f"{MIN_API_KEY_LENGTH} characters."
+                )
+            if len(api_key) < MIN_API_KEY_LENGTH:
+                raise ValueError(
+                    f"PEERHOST_API_KEY must be at least {MIN_API_KEY_LENGTH} characters long "
+                    f"(got {len(api_key)})."
+                )
+        if not self.require_api_key:
+            logger.warning(
+                "SECURITY WARNING: PEERHOST_REQUIRE_API_KEY is disabled (require_api_key=False). "
+                "%sDo not expose this server to untrusted networks.",
+                "No PEERHOST_API_KEY is configured; any caller can claim a Host session. "
+                if not api_key
+                else "Configured PEERHOST_API_KEY is still enforced. ",
             )
 
     def to_sync_config(self, policy: SyncPolicy = DEFAULT_SYNC_POLICY) -> WorldSyncConfigResponse:
@@ -337,8 +448,14 @@ class ServerSettings(BaseSettings):
 
 __all__ = [
     "DEFAULT_BIND_HOST",
+    "DEFAULT_MAX_CONCURRENT_CONNECTIONS",
+    "DEFAULT_MAX_CONCURRENT_UPLOADS",
     "DEFAULT_MAX_UPLOAD_BYTES",
     "DEFAULT_TOKEN_TTL_SECONDS",
+    "DEFAULT_TRUSTED_PROXY_IPS",
+    "DEFAULT_UPLOAD_CHUNK_TIMEOUT_SECONDS",
+    "MIN_API_KEY_LENGTH",
     "MIN_SECRET_KEY_LENGTH",
+    "ProxyNetwork",
     "ServerSettings",
 ]

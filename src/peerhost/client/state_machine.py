@@ -324,8 +324,16 @@ class StateMachine:
 
         started = await self._context.start_hosting_services(known_server_hashes=known_hashes)
         if not started:
-            self._log.error("[Hosting] Hosting services failed to start; stepping down.")
-            self._pending_exit_flags = (False, False)
+            if self._context.hosting_lost.is_set():
+                reason, offline_mode, skip_release = self._context.consume_hosting_lost_reason()
+                self._log.warning(
+                    "[Hosting] Hosting lease lost during startup (%s); stepping down.",
+                    reason or "session signal",
+                )
+                self._pending_exit_flags = (offline_mode, skip_release)
+            else:
+                self._log.error("[Hosting] Hosting services failed to start; stepping down.")
+                self._pending_exit_flags = (False, False)
             return ClientState.DISCOVERY
 
         await self._wait_hosting_tick(self._hosting_poll_interval)

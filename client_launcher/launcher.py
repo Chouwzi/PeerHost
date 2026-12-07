@@ -16,6 +16,7 @@ import hmac
 import importlib.util
 import json
 import logging
+import math
 import os
 import platform
 import re
@@ -32,7 +33,7 @@ import time
 import urllib.parse
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,9 +42,20 @@ logger = logging.getLogger(__name__)
 ALLOWED_JAVA_VERSIONS: frozenset[str] = frozenset({"17", "21"})
 LOCALHOST_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 HASH_CHUNK_SIZE: int = 65536  # 64 KiB
+MAX_REL_PATH_LENGTH: int = 4096
+MAX_REL_PATH_DEPTH: int = 64
+MAX_PATH_SEGMENT_BYTES: int = 255
+_MAX_RAW_REL_PATH_LENGTH: int = MAX_REL_PATH_LENGTH * 4
 DEFAULT_MAX_JDK_BYTES: int = 1024 * 1024 * 1024  # 1 GiB
 DEFAULT_MAX_ARCHIVE_FILES: int = 10_000
 DEFAULT_MAX_DOWNLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_MAX_CLIENT_FILE_BYTES: int = 32 * 1024 * 1024  # 32 MiB
+DEFAULT_MAX_MANIFEST_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_MAX_MANIFEST_ENTRIES: int = 10_000
+DEFAULT_MAX_CONFIG_JSON_BYTES: int = 1 * 1024 * 1024  # 1 MiB
+DEFAULT_MAX_METADATA_JSON_BYTES: int = 1 * 1024 * 1024  # 1 MiB
+DEFAULT_MAX_REQUIREMENTS_BYTES: int = 1 * 1024 * 1024  # 1 MiB
+DEFAULT_MAX_REDIRECTS: int = 5
 DEFAULT_REQUEST_TIMEOUT: float = 30.0
 DEFAULT_CONNECT_TIMEOUT: float = 10.0
 DEFAULT_TRANSFER_TIMEOUT: float = 300.0
@@ -53,15 +65,110 @@ API_KEY_HEADER: str = "X-API-Key"
 MANIFEST_SIGNATURE_HEADER: str = "X-Manifest-Signature"
 ADOPTIUM_ASSETS_URL_TEMPLATE: str = "https://api.adoptium.net/v3/assets/latest/{version}/hotspot"
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_ASCII_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+_NTFS_ILLEGAL_CHARS_RE = re.compile(r'[<>:"|?*]')
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{idx}" for idx in range(1, 10)),
+        *(f"lpt{idx}" for idx in range(1, 10)),
+    }
+)
+_ANSI_ESCAPE_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]+[@-~]"
+    r"|\x1b(?:[@-Z\\-_]|c)"
+)
+_NON_NEWLINE_CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+_SINGLE_LINE_WHITESPACE_RE = re.compile(r"\r\n|[\r\n\t]")
 _JAVA_VERSION_DIGITS_RE = re.compile(r"^\d{1,3}$")
 _JAVA_VERSION_OUTPUT_RE = re.compile(r'version "(\d+)')
+_JAVA_ENV_VARS: frozenset[str] = frozenset(
+    {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"}
+)
+_FORBIDDEN_SECRET_CHARS = ("\x00", "\r", "\n")
+_STRIPPED_REDIRECT_HEADERS: frozenset[str] = frozenset({"x-api-key", "authorization"})
+_REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _POSIX_TYPE_MASK = 0o170000
 _POSIX_SYMLINK_TYPE = 0o120000
 _ALLOWED_POSIX_TYPES = frozenset({0, stat.S_IFREG, stat.S_IFDIR})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
+
+_REQ_MAX_SPEC_LENGTH: int = 2048
+_REQ_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]")
+_REQ_PEP263_CODING_RE = re.compile(r"coding[:=]\s*[-\w.]+", re.IGNORECASE)
+_REQ_PEP263_CODING_BYTES_RE = re.compile(rb"coding[:=]\s*[-\w.]+", re.IGNORECASE)
+_REQ_INLINE_COMMENT_RE = re.compile(r"(?:^|\s+)#.*$")
+_REQ_SINGLE_HASH_RE = re.compile(r"^--hash=sha256:[0-9a-fA-F]{64}$")
+_REQ_VCS_PREFIX_RE = re.compile(r"(?:^|[\s=;,(])(?:git|hg|svn|bzr)\+", re.IGNORECASE)
+_REQ_INLINE_OPTION_RE = re.compile(r"(?:^|\s)-")
+_REQ_DISALLOWED_NAME_SUFFIXES: tuple[str, ...] = (
+    ".whl",
+    ".tar",
+    ".tar.gz",
+    ".tgz",
+    ".tar.bz2",
+    ".tbz",
+    ".tbz2",
+    ".tar.xz",
+    ".txz",
+    ".tlz",
+    ".tar.lz",
+    ".tar.lzma",
+    ".zip",
+    ".egg",
+    ".py",
+)
+_PEP508_IDENT = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+_PEP440_VERSION = (
+    r"(?:\d+!)?"
+    r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*"
+    r"(?:\.\*)?"
+    r"(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*)?"
+)
+_PEP508_VERSION_CLAUSE = rf"(?:==|!=|<=|>=|~=|<(?!>)|>)\s*{_PEP440_VERSION}"
+_PEP508_VERSION_LIST = rf"{_PEP508_VERSION_CLAUSE}(?:\s*,\s*{_PEP508_VERSION_CLAUSE})*"
+_PEP508_SPEC_RE = re.compile(
+    rf"^(?P<name>{_PEP508_IDENT})"
+    rf"(?:\s*\[\s*{_PEP508_IDENT}(?:\s*,\s*{_PEP508_IDENT})*\s*\])?"
+    rf"(?:\s*(?:\(\s*{_PEP508_VERSION_LIST}\s*\)|{_PEP508_VERSION_LIST}))?$"
+)
+_PEP508_MARKER_VARS: frozenset[str] = frozenset(
+    {
+        "os_name",
+        "sys_platform",
+        "platform_machine",
+        "platform_python_implementation",
+        "platform_release",
+        "platform_system",
+        "platform_version",
+        "python_version",
+        "python_full_version",
+        "implementation_name",
+        "implementation_version",
+        "extra",
+    }
+)
+_PEP508_MARKER_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<lparen>\()"
+    r"|(?P<rparen>\))"
+    r"|(?P<cmp>===|==|!=|<=|>=|~=|<(?!>)|>|\bnot\s+in\b|\bin\b)"
+    r"|(?P<bool>\band\b|\bor\b)"
+    r"|(?P<str>'[A-Za-z0-9._*+, -]*'|\"[A-Za-z0-9._*+, -]*\")"
+    r"|(?P<var>[a-z_]+)"
+    r")"
+)
+_MAX_MARKER_PAREN_DEPTH: int = 16
 
 _OS_MAP: dict[str, str] = {
     "win32": "windows",
@@ -94,19 +201,93 @@ class LauncherError(RuntimeError):
     """Raised on unrecoverable standalone launcher failures."""
 
 
+def sanitize_terminal_text(text: str, *, allow_newlines: bool = False) -> str:
+    """Strip ANSI/VT/C1 escape sequences and C0/C1 control characters from untrusted text."""
+    if not text:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    if allow_newlines:
+        cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
+        return _NON_NEWLINE_CONTROL_RE.sub("", cleaned)
+    cleaned = _SINGLE_LINE_WHITESPACE_RE.sub(" ", cleaned)
+    return _CONTROL_CHAR_RE.sub("", cleaned)
+
+
+class SanitizingFormatter(logging.Formatter):
+    """Log formatter stripping ANSI/C0/C1 control sequences and flattening newlines."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return sanitize_terminal_text(super().format(record), allow_newlines=False)
+
+
+def _sanitized_subprocess_env(
+    *,
+    strip_java_opts: bool = False,
+    extra: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a child-process environment stripped of PeerHost secrets and tokens."""
+    source = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        upper_key = key.upper()
+        if upper_key.startswith("PEERHOST_") or upper_key == "TUNNEL_TOKEN":
+            continue
+        if strip_java_opts and upper_key in _JAVA_ENV_VARS:
+            continue
+        cleaned[key] = value
+    if extra is not None:
+        cleaned.update(extra)
+    return cleaned
+
+
+def _validate_api_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("api_key must be a string.")
+    if any(ch in value for ch in _FORBIDDEN_SECRET_CHARS):
+        raise ValueError("api_key must not contain null bytes or newline characters.")
+    return value.strip()
+
+
 @dataclass(frozen=True, slots=True)
 class StandaloneConfig:
     """Validated runtime settings for standalone launcher execution."""
 
     server_url: str
     base_dir: Path
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     allow_insecure_http: bool = False
     java_version: str | None = None
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     transfer_timeout: float = DEFAULT_TRANSFER_TIMEOUT
     max_retries: int = DEFAULT_MAX_RETRIES
+
+    def __post_init__(self) -> None:
+        normalized_url = validate_server_url(
+            self.server_url,
+            allow_insecure_http=self.allow_insecure_http,
+        )
+        object.__setattr__(self, "server_url", normalized_url)
+        object.__setattr__(self, "base_dir", Path(self.base_dir).resolve())
+        object.__setattr__(self, "api_key", _validate_api_key(self.api_key))
+        if self.java_version is not None:
+            object.__setattr__(self, "java_version", validate_java_version(self.java_version))
+        for field_name in ("request_timeout", "connect_timeout", "transfer_timeout"):
+            timeout_val = getattr(self, field_name)
+            if (
+                isinstance(timeout_val, bool)
+                or not isinstance(timeout_val, (int, float))
+                or not math.isfinite(float(timeout_val))
+                or float(timeout_val) <= 0
+            ):
+                raise ValueError(f"{field_name} must be positive.")
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or self.max_retries < 1
+        ):
+            raise ValueError("max_retries must be at least 1.")
 
     @property
     def runtime_dir(self) -> Path:
@@ -139,8 +320,19 @@ def _unlink_quietly(path: Path) -> None:
 
 def _rmtree_quietly(path: Path) -> None:
     with contextlib.suppress(OSError):
-        if path.exists():
+        if path.is_symlink():
+            path.unlink(missing_ok=True)
+        elif path.exists():
             shutil.rmtree(path)
+
+
+def _ensure_private_dir(path: Path) -> None:
+    """Create ``path`` if absent, applying ``0o700`` on newly created POSIX directories."""
+    existed = path.exists()
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not existed and os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o700)
 
 
 def _parse_bool(value: Any, *, name: str) -> bool:
@@ -159,35 +351,38 @@ def validate_server_url(url: str, *, allow_insecure_http: bool = False) -> str:
     """Validate and normalize ``server_url`` (HTTPS required except localhost)."""
     if not isinstance(url, str):
         raise ValueError("server_url must be a string.")
+    if _CONTROL_CHAR_RE.search(url):
+        raise ValueError("server_url must not contain whitespace or control characters.")
     cleaned = url.strip().rstrip("/")
     if not cleaned:
         raise ValueError(
             "server_url is required. Set PEERHOST_SERVER_URL, configure launcher.json, "
             "or pass --server-url."
         )
-    if any(ch in cleaned for ch in ("\x00", "\r", "\n", " ", "\t")):
+    if _CONTROL_OR_SPACE_RE.search(cleaned):
         raise ValueError("server_url must not contain whitespace or control characters.")
+    if "\\" in cleaned:
+        raise ValueError("server_url must not contain backslashes.")
+    if "?" in cleaned or "#" in cleaned:
+        raise ValueError("server_url must not contain query parameters or fragments.")
 
     parsed = urllib.parse.urlsplit(cleaned)
     scheme = parsed.scheme.lower()
     if scheme not in ("https", "http"):
         raise ValueError(f"server_url must use https:// (got {parsed.scheme!r}).")
-    if not parsed.hostname:
-        raise ValueError(f"server_url is missing a hostname: {url!r}.")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("server_url must not include embedded credentials.")
     if parsed.query or parsed.fragment:
         raise ValueError("server_url must not include a query string or fragment.")
-    if (
-        scheme == "http"
-        and not allow_insecure_http
-        and parsed.hostname.lower() not in LOCALHOST_HOSTS
-    ):
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError(f"server_url is missing a hostname: {url!r}.")
+    _ = parsed.port
+    if scheme == "http" and not allow_insecure_http and hostname.lower() not in LOCALHOST_HOSTS:
         raise ValueError(
             f"Refusing insecure http:// server_url {cleaned!r}. Use https://, localhost, "
             "or explicitly enable allow_insecure_http."
         )
-    _ = parsed.port
     return cleaned
 
 
@@ -208,17 +403,25 @@ def validate_java_version(
 
 
 def normalize_rel_path(relative_path: str) -> str:
-    """Normalize a relative POSIX path while rejecting traversal primitives."""
+    """Normalize a relative POSIX path while rejecting traversal and NTFS/DOS hazards."""
     if not isinstance(relative_path, str):
         raise PathTraversalError("Relative path must be a string.")
     if not relative_path or not relative_path.strip():
         raise PathTraversalError("Relative path must not be empty.")
+    if len(relative_path) > _MAX_RAW_REL_PATH_LENGTH:
+        raise PathTraversalError(
+            f"Relative path exceeds maximum raw length of {_MAX_RAW_REL_PATH_LENGTH} characters."
+        )
     if "\x00" in relative_path:
         raise PathTraversalError("Relative path must not contain null bytes.")
+    if _CONTROL_CHAR_RE.search(relative_path):
+        raise PathTraversalError("Relative path must not contain control characters.")
     if relative_path.startswith(("/", "\\")):
         raise PathTraversalError("Relative path must not be absolute.")
     if _WINDOWS_DRIVE_RE.match(relative_path):
         raise PathTraversalError("Relative path must not contain a Windows drive prefix.")
+    if _NTFS_ILLEGAL_CHARS_RE.search(relative_path):
+        raise PathTraversalError("Relative path must not contain illegal path characters.")
 
     parts: list[str] = []
     for segment in relative_path.replace("\\", "/").split("/"):
@@ -226,24 +429,75 @@ def normalize_rel_path(relative_path: str) -> str:
             continue
         if segment == "..":
             raise PathTraversalError("Relative path must not contain '..' segments.")
+        if segment.endswith((".", " ")):
+            raise PathTraversalError("Relative path segments must not end with '.' or space.")
+        try:
+            segment_bytes = len(segment.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise PathTraversalError("Relative path must contain valid UTF-8 characters.") from exc
+        if segment_bytes > MAX_PATH_SEGMENT_BYTES:
+            raise PathTraversalError(
+                f"Relative path segment exceeds maximum length of {MAX_PATH_SEGMENT_BYTES} bytes."
+            )
+        stem = segment.split(".", 1)[0].rstrip(" ").casefold()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise PathTraversalError(
+                f"Relative path segment uses reserved Windows device name: {segment!r}."
+            )
         parts.append(segment)
+        if len(parts) > MAX_REL_PATH_DEPTH:
+            raise PathTraversalError(
+                f"Relative path exceeds maximum depth of {MAX_REL_PATH_DEPTH} segments."
+            )
     if not parts:
         raise PathTraversalError("Relative path must not resolve to base directory.")
-    return "/".join(parts)
+    normalized = "/".join(parts)
+    if len(normalized) > MAX_REL_PATH_LENGTH:
+        raise PathTraversalError(
+            f"Relative path exceeds maximum length of {MAX_REL_PATH_LENGTH} characters."
+        )
+    return normalized
 
 
-def resolve_within(base: Path, relative_path: str) -> Path:
+def has_symlink_component(resolved_base: Path, normalized_rel: str) -> bool:
+    """Return ``True`` if any path segment under ``resolved_base`` is a symlink."""
+    if not normalized_rel:
+        return True
+    current = resolved_base
+    for segment in normalized_rel.split("/"):
+        if segment in ("", ".", ".."):
+            return True
+        current = current / segment
+        try:
+            if current.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def resolve_within(
+    base: Path,
+    relative_path: str,
+    *,
+    reject_symlinks: bool = False,
+) -> Path:
     """Resolve ``relative_path`` strictly inside ``base`` using ``Path.is_relative_to``."""
     normalized = normalize_rel_path(relative_path)
     try:
         resolved_base = base.resolve()
-        resolved_target = resolved_base.joinpath(*normalized.split("/")).resolve()
+        candidate = resolved_base.joinpath(*normalized.split("/"))
+        if reject_symlinks and has_symlink_component(resolved_base, normalized):
+            raise PathTraversalError(f"Path contains a symlink component: {relative_path!r}")
+        resolved_target = candidate.resolve()
+    except PathTraversalError:
+        raise
     except (OSError, RuntimeError) as exc:
         raise PathTraversalError(f"Cannot safely resolve path: {relative_path!r}") from exc
 
     if resolved_target == resolved_base or not resolved_target.is_relative_to(resolved_base):
         raise PathTraversalError(f"Path escapes base directory: {relative_path!r}")
-    return resolved_target
+    return candidate if reject_symlinks else resolved_target
 
 
 def sha256_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
@@ -255,18 +509,18 @@ def sha256_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
     return hasher.hexdigest()
 
 
+def is_valid_sha256(value: str) -> bool:
+    """Return ``True`` if ``value`` is a strict 64-character ASCII hexadecimal SHA-256 digest."""
+    if not isinstance(value, str):
+        return False
+    return _SHA256_ASCII_HEX_RE.fullmatch(value) is not None
+
+
 def verify_sha256(actual: str, expected: str) -> bool:
     """Constant-time comparison of two 64-character hexadecimal SHA-256 digests."""
-    if not isinstance(actual, str) or not isinstance(expected, str):
+    if not is_valid_sha256(actual) or not is_valid_sha256(expected):
         return False
-    actual_norm = actual.lower()
-    expected_norm = expected.lower()
-    if (
-        _SHA256_HEX_RE.fullmatch(actual_norm) is None
-        or _SHA256_HEX_RE.fullmatch(expected_norm) is None
-    ):
-        return False
-    return hmac.compare_digest(actual_norm, expected_norm)
+    return hmac.compare_digest(actual.lower(), expected.lower())
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -277,7 +531,7 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=path.parent,
-            prefix=f".{path.name}.",
+            prefix=".ph-",
             suffix=".tmp",
             delete=False,
         ) as handle:
@@ -292,6 +546,39 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             _unlink_quietly(tmp_path)
 
 
+def _ensure_dir_tracked(
+    resolved_dest: Path,
+    rel_parts: Sequence[str],
+    created_dirs: list[Path],
+) -> Path:
+    """Create missing directories under ``resolved_dest`` without following symlinks."""
+    current = resolved_dest
+    for part in rel_parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise PathTraversalError(
+                    f"Destination path contains a symlink component: {current}"
+                )
+        except OSError as exc:
+            raise PathTraversalError(f"Unable to inspect destination path: {current}") from exc
+        if not current.exists():
+            current.mkdir()
+            created_dirs.append(current)
+        elif not current.is_dir():
+            raise PathTraversalError(f"Destination parent path is not a directory: {current}")
+    return current
+
+
+def _rollback_extracted(created_files: Sequence[Path], created_dirs: Sequence[Path]) -> None:
+    """Delete newly extracted files and empty directories without touching pre-existing entries."""
+    for file_path in reversed(created_files):
+        _unlink_quietly(file_path)
+    for dir_path in reversed(created_dirs):
+        with contextlib.suppress(OSError):
+            dir_path.rmdir()
+
+
 def safe_extract_zip(
     zip_path: Path,
     dest_dir: Path,
@@ -299,65 +586,114 @@ def safe_extract_zip(
     max_total_bytes: int = DEFAULT_MAX_JDK_BYTES,
     max_files: int = DEFAULT_MAX_ARCHIVE_FILES,
 ) -> list[Path]:
-    """Safely extract a ZIP archive with zip-slip, symlink, and zip-bomb checks."""
+    """Safely extract a ZIP archive with zip-slip, symlink, duplicate, and zip-bomb checks."""
+    if (
+        isinstance(max_total_bytes, bool)
+        or not isinstance(max_total_bytes, int)
+        or max_total_bytes < 0
+    ):
+        raise ValueError("max_total_bytes must be non-negative.")
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 0:
+        raise ValueError("max_files must be non-negative.")
+
     dest_dir.mkdir(parents=True, exist_ok=True)
+    resolved_dest = dest_dir.resolve()
     extracted: list[Path] = []
-    file_count = 0
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
     total_bytes = 0
 
     with zipfile.ZipFile(zip_path, "r") as archive:
-        for info in archive.infolist():
+        infos = archive.infolist()
+        if len(infos) > max_files:
+            raise ValueError(f"ZIP exceeds maximum file count ({max_files}).")
+
+        plan: list[tuple[zipfile.ZipInfo, str, Path, int]] = []
+        seen_entries: set[str] = set()
+        declared_bytes = 0
+        for info in infos:
             unix_attr = info.external_attr >> 16
             unix_type = unix_attr & _POSIX_TYPE_MASK
             if unix_type == _POSIX_SYMLINK_TYPE:
                 raise PathTraversalError(f"ZIP contains disallowed symlink: {info.filename!r}")
             if unix_type not in _ALLOWED_POSIX_TYPES:
                 raise PathTraversalError(f"ZIP contains disallowed special file: {info.filename!r}")
-
-            if info.is_dir():
-                if info.filename in (".", "./"):
-                    continue
-                resolve_within(dest_dir, info.filename).mkdir(parents=True, exist_ok=True)
+            if info.is_dir() and info.filename in (".", "./"):
                 continue
 
-            file_count += 1
-            if file_count > max_files:
-                raise ValueError(f"ZIP exceeds maximum file count ({max_files}).")
-            if info.file_size < 0 or total_bytes + info.file_size > max_total_bytes:
-                raise ValueError(
-                    f"ZIP exceeds maximum decompressed size ({max_total_bytes} bytes)."
-                )
+            normalized = normalize_rel_path(info.filename)
+            folded = normalized.casefold()
+            if folded in seen_entries:
+                raise ValueError(f"ZIP contains duplicate entry: {info.filename!r}")
+            seen_entries.add(folded)
 
-            target_file = resolve_within(dest_dir, info.filename)
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path: Path | None = None
-            try:
-                with (
-                    archive.open(info, "r") as src,
-                    tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        dir=target_file.parent,
-                        prefix=f".{target_file.name}.",
-                        suffix=".tmp",
-                        delete=False,
-                    ) as dst,
-                ):
-                    tmp_path = Path(dst.name)
-                    while chunk := src.read(HASH_CHUNK_SIZE):
-                        total_bytes += len(chunk)
-                        if total_bytes > max_total_bytes:
-                            raise ValueError(
-                                f"ZIP exceeds maximum decompressed size ({max_total_bytes} bytes)."
-                            )
-                        dst.write(chunk)
-                if os.name == "posix" and (unix_attr & stat.S_IXUSR):
-                    os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-                os.replace(tmp_path, target_file)
-                tmp_path = None
-            finally:
-                if tmp_path is not None:
-                    _unlink_quietly(tmp_path)
-            extracted.append(target_file)
+            if not info.is_dir():
+                if info.file_size < 0 or declared_bytes + info.file_size > max_total_bytes:
+                    raise ValueError(
+                        f"ZIP exceeds maximum decompressed size ({max_total_bytes} bytes)."
+                    )
+                declared_bytes += info.file_size
+
+            candidate = resolve_within(resolved_dest, normalized, reject_symlinks=True)
+            plan.append((info, normalized, candidate, unix_attr))
+
+        try:
+            for info, normalized, target_file, unix_attr in plan:
+                parts = normalized.split("/")
+                if info.is_dir():
+                    _ensure_dir_tracked(resolved_dest, parts, created_dirs)
+                    continue
+
+                parent_dir = _ensure_dir_tracked(resolved_dest, parts[:-1], created_dirs)
+                if has_symlink_component(resolved_dest, normalized):
+                    raise PathTraversalError(
+                        f"Destination path contains a symlink component: {info.filename!r}"
+                    )
+                if target_file.is_dir():
+                    raise PathTraversalError(
+                        f"Destination path is an existing directory: {info.filename!r}"
+                    )
+
+                existed_before = target_file.exists()
+                tmp_path: Path | None = None
+                try:
+                    with (
+                        archive.open(info, "r") as src,
+                        tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            dir=parent_dir,
+                            prefix=".ph-",
+                            suffix=".tmp",
+                            delete=False,
+                        ) as dst,
+                    ):
+                        tmp_path = Path(dst.name)
+                        while chunk := src.read(HASH_CHUNK_SIZE):
+                            total_bytes += len(chunk)
+                            if total_bytes > max_total_bytes:
+                                raise ValueError(
+                                    "ZIP exceeds maximum decompressed size "
+                                    f"({max_total_bytes} bytes)."
+                                )
+                            dst.write(chunk)
+                    if os.name == "posix" and (unix_attr & stat.S_IXUSR):
+                        os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+                    if has_symlink_component(resolved_dest, normalized):
+                        raise PathTraversalError(
+                            f"Destination path contains a symlink component: {info.filename!r}"
+                        )
+                    os.replace(tmp_path, target_file)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        _unlink_quietly(tmp_path)
+
+                if not existed_before:
+                    created_files.append(target_file)
+                extracted.append(target_file)
+        except BaseException:
+            _rollback_extracted(created_files, created_dirs)
+            raise
     return extracted
 
 
@@ -376,8 +712,9 @@ def _resolve_symlink_strictly_within(
     *,
     resolved_dest: Path,
     max_hops: int = 40,
+    override_target: str | None = None,
 ) -> Path:
-    """Resolve ``link_path`` hop-by-hop ensuring every step stays within ``resolved_dest``."""
+    """Resolve ``link_path`` hop-by-hop strictly within ``resolved_dest``."""
     prefix = resolved_dest
     pending = list(link_path.relative_to(resolved_dest).parts)
     hops = 0
@@ -393,7 +730,12 @@ def _resolve_symlink_strictly_within(
             continue
 
         next_path = prefix / part
-        if next_path.is_symlink():
+        if override_target is not None and next_path == link_path:
+            hops += 1
+            if hops > max_hops:
+                raise PathTraversalError(f"TAR contains symlink loop: {link_path}")
+            raw_target = override_target
+        elif next_path.is_symlink():
             hops += 1
             if hops > max_hops:
                 raise PathTraversalError(f"TAR contains symlink loop: {link_path}")
@@ -401,27 +743,41 @@ def _resolve_symlink_strictly_within(
                 raw_target = os.readlink(next_path)
             except OSError as exc:
                 raise PathTraversalError(f"TAR symlink unreadable: {next_path}") from exc
-            if (
-                not raw_target
-                or "\x00" in raw_target
-                or raw_target.startswith(("/", "\\"))
-                or _WINDOWS_DRIVE_RE.match(raw_target)
-            ):
-                raise PathTraversalError(
-                    f"TAR contains unsafe symlink target: {next_path} -> {raw_target!r}"
-                )
-            pending = raw_target.replace("\\", "/").split("/") + pending
+        else:
+            prefix = next_path
             continue
 
-        prefix = next_path
+        if (
+            not raw_target
+            or "\x00" in raw_target
+            or raw_target.startswith(("/", "\\"))
+            or _WINDOWS_DRIVE_RE.match(raw_target)
+        ):
+            raise PathTraversalError(
+                f"TAR contains unsafe symlink target: {next_path} -> {raw_target!r}"
+            )
+        pending = raw_target.replace("\\", "/").split("/") + pending
 
-    if not prefix.is_relative_to(resolved_dest):
+    if prefix == resolved_dest or not prefix.is_relative_to(resolved_dest):
         raise PathTraversalError(f"TAR contains escaping symlink: {link_path}")
     return prefix
 
 
-def _cleanup_partial_tar_extraction(extracted: list[Path], created_dirs: list[Path]) -> None:
-    for path in reversed(extracted):
+def _validate_tree_symlinks_within(root: Path) -> None:
+    """Verify every symlink beneath ``root`` resolves strictly inside ``root``."""
+    if root.is_symlink():
+        raise PathTraversalError(f"Extracted root directory must not be a symlink: {root}")
+    resolved_root = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        current_dir = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            entry = current_dir / name
+            if entry.is_symlink():
+                _resolve_symlink_strictly_within(entry, resolved_dest=resolved_root)
+
+
+def _cleanup_partial_tar_extraction(created_files: list[Path], created_dirs: list[Path]) -> None:
+    for path in reversed(created_files):
         _unlink_quietly(path)
     for directory in reversed(created_dirs):
         with contextlib.suppress(OSError):
@@ -435,172 +791,579 @@ def safe_extract_tar_gz(
     max_total_bytes: int = DEFAULT_MAX_JDK_BYTES,
     max_files: int = DEFAULT_MAX_ARCHIVE_FILES,
 ) -> list[Path]:
-    """Safely extract a ``.tar.gz`` archive without calling ``extractall()``."""
-    if max_total_bytes < 0:
+    """Safely extract a ``.tar.gz`` archive via streaming ``next()`` without ``extractall()``."""
+    if (
+        isinstance(max_total_bytes, bool)
+        or not isinstance(max_total_bytes, int)
+        or max_total_bytes < 0
+    ):
         raise ValueError("max_total_bytes must be non-negative.")
-    if max_files < 0:
+    if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 0:
         raise ValueError("max_files must be non-negative.")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     resolved_dest = dest_dir.resolve()
     extracted: list[Path] = []
+    created_files: list[Path] = []
     created_dirs: list[Path] = []
     created_symlinks: list[Path] = []
     file_count = 0
     total_bytes = 0
 
-    def _ensure_dir_tracked(directory: Path) -> None:
+    def _ensure_tar_dir_tracked(directory: Path) -> None:
         missing: list[Path] = []
         cursor = directory
         while cursor != resolved_dest and not cursor.exists():
+            if cursor.is_symlink():
+                raise PathTraversalError(f"TAR writes through symlink parent: {cursor}")
             missing.append(cursor)
             cursor = cursor.parent
-        directory.mkdir(parents=True, exist_ok=True)
-        created_dirs.extend(reversed(missing))
+        for new_dir in reversed(missing):
+            new_dir.mkdir()
+            created_dirs.append(new_dir)
 
     try:
         with tarfile.open(archive_path, "r:gz") as archive:
-            for member in archive.getmembers():
-                raw_name = member.name
-                if raw_name in ("", ".", "./"):
-                    continue
-                if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
-                    raise PathTraversalError(f"TAR contains disallowed special file: {raw_name!r}")
-
-                normalized = normalize_rel_path(raw_name)
-                candidate = resolved_dest.joinpath(*normalized.split("/"))
-                if _has_symlink_ancestor(candidate.parent, stop_at=resolved_dest):
-                    raise PathTraversalError(f"TAR writes through symlink parent: {raw_name!r}")
-
-                if member.isdir():
-                    if candidate.is_symlink():
-                        raise PathTraversalError(
-                            f"TAR directory collides with symlink: {raw_name!r}"
-                        )
-                    resolve_within(resolved_dest, raw_name)
-                    _ensure_dir_tracked(candidate)
-                    continue
-
-                if member.issym():
-                    link_name = member.linkname
-                    if (
-                        not link_name
-                        or "\x00" in link_name
-                        or link_name.startswith(("/", "\\"))
-                        or _WINDOWS_DRIVE_RE.match(link_name)
-                    ):
-                        raise PathTraversalError(f"TAR contains unsafe link target: {raw_name!r}")
-                    if candidate.is_dir() and not candidate.is_symlink():
-                        raise PathTraversalError(
-                            f"TAR symlink collides with directory: {raw_name!r}"
-                        )
-                    file_count += 1
-                    if file_count > max_files:
-                        raise ValueError(f"TAR exceeds maximum file count ({max_files}).")
-                    _ensure_dir_tracked(candidate.parent)
-                    if candidate.exists() or candidate.is_symlink():
-                        candidate.unlink()
-                    os.symlink(link_name, candidate)
-                    extracted.append(candidate)
-                    created_symlinks.append(candidate)
-                    _resolve_symlink_strictly_within(candidate, resolved_dest=resolved_dest)
-                    continue
-
-                if member.islnk():
-                    link_name = member.linkname
-                    if (
-                        not link_name
-                        or "\x00" in link_name
-                        or link_name.startswith(("/", "\\"))
-                        or _WINDOWS_DRIVE_RE.match(link_name)
-                    ):
-                        raise PathTraversalError(f"TAR contains unsafe link target: {raw_name!r}")
-                    norm_link = normalize_rel_path(link_name)
-                    link_candidate = resolved_dest.joinpath(*norm_link.split("/"))
-                    if _has_symlink_ancestor(link_candidate.parent, stop_at=resolved_dest):
-                        raise PathTraversalError(
-                            f"TAR hardlink traverses symlink parent: {raw_name!r} -> {link_name!r}"
-                        )
-                    if link_candidate.is_symlink():
-                        raise PathTraversalError(
-                            f"TAR hardlink targets a symlink: {raw_name!r} -> {link_name!r}"
-                        )
-                    link_dest = resolve_within(resolved_dest, link_name)
-                    if not link_dest.is_file() or link_dest.is_symlink():
-                        raise PathTraversalError(
-                            f"TAR hardlink targets invalid entry: {raw_name!r} -> {link_name!r}"
-                        )
-                    if candidate.is_dir() and not candidate.is_symlink():
-                        raise PathTraversalError(
-                            f"TAR hardlink collides with directory: {raw_name!r}"
-                        )
-                    file_count += 1
-                    if file_count > max_files:
-                        raise ValueError(f"TAR exceeds maximum file count ({max_files}).")
-                    _ensure_dir_tracked(candidate.parent)
-                    if candidate.exists() or candidate.is_symlink():
-                        candidate.unlink()
-                    os.link(link_dest, candidate)
-                    extracted.append(candidate)
-                    continue
-
-                if not member.isreg():
-                    raise PathTraversalError(f"TAR contains unsupported member: {raw_name!r}")
-                if candidate.is_dir() and not candidate.is_symlink():
-                    raise PathTraversalError(f"TAR file collides with directory: {raw_name!r}")
-                if not candidate.is_symlink():
-                    resolve_within(resolved_dest, raw_name)
-
-                file_count += 1
-                if file_count > max_files:
-                    raise ValueError(f"TAR exceeds maximum file count ({max_files}).")
-                if member.size < 0 or total_bytes + member.size > max_total_bytes:
-                    raise ValueError(
-                        f"TAR exceeds maximum decompressed size ({max_total_bytes} bytes)."
-                    )
-
-                src = archive.extractfile(member)
-                if src is None:
-                    continue
-                _ensure_dir_tracked(candidate.parent)
-                tmp_path: Path | None = None
+            while (member := archive.next()) is not None:
                 try:
-                    with (
-                        src,
-                        tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=candidate.parent,
-                            prefix=f".{candidate.name}.",
-                            suffix=".tmp",
-                            delete=False,
-                        ) as dst,
-                    ):
-                        tmp_path = Path(dst.name)
-                        while chunk := src.read(HASH_CHUNK_SIZE):
-                            total_bytes += len(chunk)
-                            if total_bytes > max_total_bytes:
-                                raise ValueError(
-                                    "TAR exceeds maximum decompressed size "
-                                    f"({max_total_bytes} bytes)."
-                                )
-                            dst.write(chunk)
-                    if os.name == "posix" and (member.mode & stat.S_IXUSR):
-                        os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-                    os.replace(tmp_path, candidate)
-                    tmp_path = None
+                    file_count += 1
+                    if file_count > max_files:
+                        raise ValueError(f"TAR exceeds maximum file count ({max_files}).")
+
+                    raw_name = member.name
+                    if raw_name in ("", ".", "./"):
+                        continue
+                    if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                        raise PathTraversalError(
+                            f"TAR contains disallowed special file: {raw_name!r}"
+                        )
+
+                    normalized = normalize_rel_path(raw_name)
+                    candidate = resolved_dest.joinpath(*normalized.split("/"))
+                    if _has_symlink_ancestor(candidate.parent, stop_at=resolved_dest):
+                        raise PathTraversalError(f"TAR writes through symlink parent: {raw_name!r}")
+
+                    if member.isdir():
+                        if candidate.is_symlink():
+                            raise PathTraversalError(
+                                f"TAR directory collides with symlink: {raw_name!r}"
+                            )
+                        resolve_within(resolved_dest, normalized, reject_symlinks=True)
+                        _ensure_tar_dir_tracked(candidate)
+                        continue
+
+                    if member.issym():
+                        link_name = member.linkname
+                        if (
+                            not link_name
+                            or "\x00" in link_name
+                            or link_name.startswith(("/", "\\"))
+                            or _WINDOWS_DRIVE_RE.match(link_name)
+                        ):
+                            raise PathTraversalError(
+                                f"TAR contains unsafe link target: {raw_name!r}"
+                            )
+                        if candidate.is_dir() and not candidate.is_symlink():
+                            raise PathTraversalError(
+                                f"TAR symlink collides with directory: {raw_name!r}"
+                            )
+                        _resolve_symlink_strictly_within(
+                            candidate,
+                            resolved_dest=resolved_dest,
+                            override_target=link_name,
+                        )
+                        _ensure_tar_dir_tracked(candidate.parent)
+                        existed_before = candidate.exists() or candidate.is_symlink()
+                        if existed_before:
+                            candidate.unlink()
+                        os.symlink(link_name, candidate)
+                        if not existed_before:
+                            created_files.append(candidate)
+                        extracted.append(candidate)
+                        created_symlinks.append(candidate)
+                        continue
+
+                    if member.islnk():
+                        link_name = member.linkname
+                        if (
+                            not link_name
+                            or "\x00" in link_name
+                            or link_name.startswith(("/", "\\"))
+                            or _WINDOWS_DRIVE_RE.match(link_name)
+                        ):
+                            raise PathTraversalError(
+                                f"TAR contains unsafe link target: {raw_name!r}"
+                            )
+                        norm_link = normalize_rel_path(link_name)
+                        if has_symlink_component(resolved_dest, norm_link):
+                            raise PathTraversalError(
+                                f"TAR hardlink targets or traverses symlink: "
+                                f"{raw_name!r} -> {link_name!r}"
+                            )
+                        link_dest = resolve_within(resolved_dest, norm_link, reject_symlinks=True)
+                        if not link_dest.is_file() or link_dest.is_symlink():
+                            raise PathTraversalError(
+                                f"TAR hardlink targets invalid entry: {raw_name!r} -> {link_name!r}"
+                            )
+                        if candidate.is_dir() and not candidate.is_symlink():
+                            raise PathTraversalError(
+                                f"TAR hardlink collides with directory: {raw_name!r}"
+                            )
+                        _ensure_tar_dir_tracked(candidate.parent)
+                        existed_before = candidate.exists() or candidate.is_symlink()
+                        if existed_before:
+                            candidate.unlink()
+                        os.link(link_dest, candidate)
+                        if not existed_before:
+                            created_files.append(candidate)
+                        extracted.append(candidate)
+                        continue
+
+                    if not member.isreg():
+                        raise PathTraversalError(f"TAR contains unsupported member: {raw_name!r}")
+                    if candidate.is_dir() and not candidate.is_symlink():
+                        raise PathTraversalError(f"TAR file collides with directory: {raw_name!r}")
+                    if not candidate.is_symlink():
+                        resolve_within(resolved_dest, normalized, reject_symlinks=True)
+
+                    if member.size < 0 or total_bytes + member.size > max_total_bytes:
+                        raise ValueError(
+                            f"TAR exceeds maximum decompressed size ({max_total_bytes} bytes)."
+                        )
+
+                    src = archive.extractfile(member)
+                    if src is None:
+                        continue
+                    _ensure_tar_dir_tracked(candidate.parent)
+                    if _has_symlink_ancestor(candidate.parent, stop_at=resolved_dest):
+                        raise PathTraversalError(f"TAR writes through symlink parent: {raw_name!r}")
+                    existed_before = candidate.exists() or candidate.is_symlink()
+                    tmp_path: Path | None = None
+                    try:
+                        with (
+                            src,
+                            tempfile.NamedTemporaryFile(
+                                mode="wb",
+                                dir=candidate.parent,
+                                prefix=".ph-",
+                                suffix=".tmp",
+                                delete=False,
+                            ) as dst,
+                        ):
+                            tmp_path = Path(dst.name)
+                            while chunk := src.read(HASH_CHUNK_SIZE):
+                                total_bytes += len(chunk)
+                                if total_bytes > max_total_bytes:
+                                    raise ValueError(
+                                        "TAR exceeds maximum decompressed size "
+                                        f"({max_total_bytes} bytes)."
+                                    )
+                                dst.write(chunk)
+                        if os.name == "posix" and (member.mode & stat.S_IXUSR):
+                            os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+                        if _has_symlink_ancestor(candidate.parent, stop_at=resolved_dest):
+                            raise PathTraversalError(
+                                f"TAR writes through symlink parent: {raw_name!r}"
+                            )
+                        os.replace(tmp_path, candidate)
+                        tmp_path = None
+                    finally:
+                        if tmp_path is not None:
+                            _unlink_quietly(tmp_path)
+                    if not existed_before:
+                        created_files.append(candidate)
+                    extracted.append(candidate)
                 finally:
-                    if tmp_path is not None:
-                        _unlink_quietly(tmp_path)
-                extracted.append(candidate)
+                    cached_members = getattr(archive, "members", None)
+                    if isinstance(cached_members, list):
+                        cached_members.clear()
 
         for link_path in created_symlinks:
             if link_path.is_symlink():
                 _resolve_symlink_strictly_within(link_path, resolved_dest=resolved_dest)
     except BaseException:
-        _cleanup_partial_tar_extraction(extracted, created_dirs)
+        _cleanup_partial_tar_extraction(created_files, created_dirs)
         raise
 
     return extracted
+
+
+def _lookup_header_ci(headers: Mapping[str, str], name: str) -> str | None:
+    target = name.lower()
+    for key, value in headers.items():
+        if key.lower() == target:
+            return value
+    return None
+
+
+def _parse_content_length(headers: Mapping[str, str]) -> int | None:
+    raw = _lookup_header_ci(headers, "content-length")
+    if raw is None:
+        return None
+    try:
+        parsed = int(raw.strip())
+    except (ValueError, AttributeError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _close_quietly(response: Any) -> None:
+    close_fn = getattr(response, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
+def _strip_auth_headers(headers: Mapping[str, str] | None) -> dict[str, str] | None:
+    if headers is None:
+        return None
+    return {
+        key: value
+        for key, value in headers.items()
+        if key.lower() not in _STRIPPED_REDIRECT_HEADERS
+    }
+
+
+def _require_https_url(url: str, *, label: str = "download URL") -> str:
+    if not isinstance(url, str) or not url or _CONTROL_OR_SPACE_RE.search(url) or "\\" in url:
+        raise LauncherError(f"Refusing non-HTTPS {label}: {url!r}.")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise LauncherError(f"Refusing non-HTTPS {label}: {url!r}.")
+    if parsed.username is not None or parsed.password is not None:
+        raise LauncherError(f"Refusing {label} with embedded credentials: {url!r}.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise LauncherError(f"Refusing {label} with invalid port: {url!r}.") from exc
+    return url
+
+
+def _get_no_redirects(
+    session: Any,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    stream: bool = False,
+    timeout: float | tuple[float, float] | None = None,
+) -> Any:
+    """Perform a Coordinator GET with ``allow_redirects=False`` and reject HTTP 3xx explicitly."""
+    response = session.get(
+        url,
+        headers=headers,
+        stream=stream,
+        timeout=timeout,
+        allow_redirects=False,
+    )
+    status = getattr(response, "status_code", None)
+    if isinstance(status, int) and 300 <= status < 400:
+        _close_quietly(response)
+        raise LauncherError(
+            f"Unexpected HTTP {status} redirect from {url}; redirects are disabled."
+        )
+    return response
+
+
+def _get_https_with_redirects(
+    session: Any,
+    url: str,
+    *,
+    params: Mapping[str, str] | None = None,
+    headers: Mapping[str, str] | None = None,
+    stream: bool = False,
+    timeout: float | tuple[float, float] | None = None,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    label: str = "download URL",
+) -> Any:
+    """Perform an HTTPS-only GET with bounded manual redirects and auth-header stripping."""
+    current_url = _require_https_url(url, label=label)
+    current_params = params
+    safe_headers = _strip_auth_headers(headers)
+
+    for hop in range(max_redirects + 1):
+        safe_headers = _strip_auth_headers(safe_headers)
+        response = session.get(
+            current_url,
+            params=current_params,
+            headers=safe_headers,
+            stream=stream,
+            timeout=timeout,
+            allow_redirects=False,
+        )
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int) and 300 <= status < 400:
+            resp_headers = getattr(response, "headers", {}) or {}
+            location = _lookup_header_ci(resp_headers, "location")
+            _close_quietly(response)
+            if hop >= max_redirects:
+                raise LauncherError(
+                    f"Too many redirects (exceeded {max_redirects}) while fetching {url!r}."
+                )
+            if status not in _REDIRECT_STATUS_CODES or not isinstance(location, str):
+                raise LauncherError(
+                    f"Unsupported HTTP {status} redirect without Location for {current_url!r}."
+                )
+            if _CONTROL_CHAR_RE.search(location) or not location.strip():
+                raise LauncherError(f"Invalid redirect Location header for {current_url!r}.")
+            next_url = urllib.parse.urljoin(current_url, location.strip())
+            current_url = _require_https_url(next_url, label="redirect target URL")
+            current_params = None
+            continue
+        return response
+
+    raise LauncherError(f"Too many redirects (exceeded {max_redirects}) while fetching {url!r}.")
+
+
+def _read_response_bytes_bounded(
+    response: Any,
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    """Stream-read an HTTP response body while enforcing a hard byte cap."""
+    resp_headers = getattr(response, "headers", {}) or {}
+    declared_len = _parse_content_length(resp_headers)
+    if declared_len is not None and declared_len > max_bytes:
+        raise LauncherError(f"{label} exceeds maximum allowed size ({max_bytes} bytes).")
+
+    buf = bytearray()
+    for chunk in response.iter_content(chunk_size=HASH_CHUNK_SIZE):
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise LauncherError(f"{label} exceeds maximum allowed size ({max_bytes} bytes).")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ensure_dir_no_symlinks(resolved_base: Path, rel_parts: Sequence[str]) -> Path:
+    """Create missing directories under ``resolved_base`` without traversing symlinks."""
+    current = resolved_base
+    for part in rel_parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise PathTraversalError(f"Client path contains a symlink component: {current}")
+        except OSError as exc:
+            raise PathTraversalError(f"Unable to inspect client path: {current}") from exc
+        if not current.exists():
+            current.mkdir()
+        elif not current.is_dir():
+            raise PathTraversalError(f"Client parent path is not a directory: {current}")
+    return current
+
+
+def _is_valid_pep508_marker(marker: str) -> bool:
+    """Validate a PEP 508 environment marker expression in linear time."""
+    pos = 0
+    length = len(marker)
+    depth = 0
+    state = "expect_expr"
+
+    while pos < length:
+        if marker[pos:].isspace():
+            break
+        match = _PEP508_MARKER_TOKEN_RE.match(marker, pos)
+        if match is None:
+            return False
+        pos = match.end()
+        kind = match.lastgroup
+        if kind == "lparen":
+            if state != "expect_expr" or depth >= _MAX_MARKER_PAREN_DEPTH:
+                return False
+            depth += 1
+        elif kind == "rparen":
+            if state != "expect_bool_or_end" or depth <= 0:
+                return False
+            depth -= 1
+        elif kind in ("str", "var"):
+            if kind == "var" and match.group("var") not in _PEP508_MARKER_VARS:
+                return False
+            if state == "expect_expr":
+                state = "expect_cmp"
+            elif state == "expect_rhs":
+                state = "expect_bool_or_end"
+            else:
+                return False
+        elif kind == "cmp":
+            if state != "expect_cmp":
+                return False
+            state = "expect_rhs"
+        elif kind == "bool":
+            if state != "expect_bool_or_end":
+                return False
+            state = "expect_expr"
+        else:
+            return False
+
+    return state == "expect_bool_or_end" and depth == 0
+
+
+def validate_requirements_file(
+    req_file: Path,
+    *,
+    max_bytes: int | None = None,
+) -> bool:
+    """Validate every logical line of ``req_file`` before invoking ``pip install -r``.
+
+    Returns ``True`` when every requirement entry carries ``--hash=sha256:...``
+    (caller must append ``--require-hashes``), and ``False`` when all entries are
+    unhashed. Rejects mixed hashed/unhashed files, PEP-263 encoding declarations
+    on lines 1-2, pip options, URLs/schemes, direct references (``@``), VCS
+    prefixes, path separators, and archive names.
+    """
+    limit = DEFAULT_MAX_REQUIREMENTS_BYTES if max_bytes is None else max_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("max_bytes must be non-negative.")
+    if req_file.is_symlink():
+        raise LauncherError(f"Refusing symlinked requirements file: {req_file}")
+
+    try:
+        with req_file.open("rb") as handle:
+            raw_bytes = handle.read(limit + 1)
+    except OSError as exc:
+        raise LauncherError(f"Unable to read requirements file {req_file}: {exc}") from exc
+
+    if len(raw_bytes) > limit:
+        raise LauncherError(
+            f"Requirements file {req_file} exceeds maximum allowed size ({limit} bytes)."
+        )
+
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise LauncherError(f"Requirements file {req_file} is not valid UTF-8.") from exc
+
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    normalized_text = text.replace("\r\n", "\n")
+    if _REQ_CONTROL_CHAR_RE.search(normalized_text):
+        raise LauncherError(
+            f"Requirements file {req_file} contains disallowed control characters."
+        )
+
+    for raw_header_line in raw_bytes.split(b"\n")[:2]:
+        if raw_header_line.lstrip().startswith(b"#") and _REQ_PEP263_CODING_BYTES_RE.search(
+            raw_header_line
+        ):
+            raise LauncherError(
+                f"Requirements file {req_file} contains disallowed PEP-263 encoding declaration."
+            )
+
+    logical_lines: list[tuple[int, str]] = []
+    physical_lines = (
+        normalized_text[:-1].split("\n")
+        if normalized_text.endswith("\n")
+        else normalized_text.split("\n")
+    )
+    for raw_line in physical_lines[:2]:
+        if raw_line.lstrip().startswith("#") and _REQ_PEP263_CODING_RE.search(raw_line):
+            raise LauncherError(
+                f"Requirements file {req_file} contains disallowed PEP-263 encoding declaration."
+            )
+    buf = ""
+    continuing = False
+    start_lineno = 1
+    for lineno, raw_line in enumerate(physical_lines, start=1):
+        if not continuing:
+            start_lineno = lineno
+        if raw_line.endswith("\\"):
+            prefix_line = raw_line[:-1]
+            if (not continuing and prefix_line.lstrip().startswith("#")) or (
+                _REQ_INLINE_COMMENT_RE.search(prefix_line) is not None
+            ):
+                raise LauncherError(
+                    f"Disallowed line continuation inside comment at requirements line {lineno}."
+                )
+            buf += prefix_line
+            continuing = True
+            continue
+        buf += raw_line
+        logical_lines.append((start_lineno, buf))
+        buf = ""
+        continuing = False
+
+    if continuing:
+        raise LauncherError(
+            f"Dangling backslash continuation at end of requirements file (line {start_lineno})."
+        )
+
+    hashed_count = 0
+    unhashed_count = 0
+    for lineno, logical in logical_lines:
+        cleaned = _REQ_INLINE_COMMENT_RE.sub("", logical).strip()
+        if not cleaned:
+            continue
+        if cleaned.startswith("-"):
+            raise LauncherError(
+                f"Disallowed pip option on requirements line {lineno}: {cleaned!r}"
+            )
+        if "://" in cleaned:
+            raise LauncherError(
+                f"Disallowed URL reference on requirements line {lineno}: {cleaned!r}"
+            )
+        if "@" in cleaned:
+            raise LauncherError(
+                f"Disallowed direct reference on requirements line {lineno}: {cleaned!r}"
+            )
+        if _REQ_VCS_PREFIX_RE.search(cleaned):
+            raise LauncherError(
+                f"Disallowed VCS prefix on requirements line {lineno}: {cleaned!r}"
+            )
+        if "/" in cleaned or "\\" in cleaned:
+            raise LauncherError(
+                f"Disallowed path separator on requirements line {lineno}: {cleaned!r}"
+            )
+
+        hash_count = 0
+        req_part = cleaned
+        while True:
+            tail_split = req_part.rsplit(None, 1)
+            if len(tail_split) == 2 and _REQ_SINGLE_HASH_RE.fullmatch(tail_split[1]) is not None:
+                hash_count += 1
+                req_part = tail_split[0]
+                continue
+            break
+
+        if len(req_part) > _REQ_MAX_SPEC_LENGTH:
+            raise LauncherError(f"Requirements line {lineno} exceeds maximum specifier length.")
+        if ":" in req_part or _REQ_INLINE_OPTION_RE.search(req_part):
+            raise LauncherError(
+                f"Disallowed inline option or scheme on requirements line {lineno}: {cleaned!r}"
+            )
+
+        spec_part, sep, marker_part = req_part.partition(";")
+        spec_clean = spec_part.strip()
+        spec_match = _PEP508_SPEC_RE.fullmatch(spec_clean)
+        if spec_match is None:
+            raise LauncherError(
+                f"Invalid PEP 508 requirement on requirements line {lineno}: {cleaned!r}"
+            )
+        dist_name = spec_match.group("name")
+        if ".." in dist_name or dist_name.casefold().endswith(_REQ_DISALLOWED_NAME_SUFFIXES):
+            raise LauncherError(
+                f"Disallowed distribution name on requirements line {lineno}: {dist_name!r}"
+            )
+
+        if sep == ";":
+            marker_clean = marker_part.strip()
+            if not marker_clean or ";" in marker_clean or not _is_valid_pep508_marker(marker_clean):
+                raise LauncherError(
+                    f"Invalid environment marker on requirements line {lineno}: {cleaned!r}"
+                )
+
+        if hash_count > 0:
+            hashed_count += 1
+        else:
+            unhashed_count += 1
+
+    if hashed_count > 0 and unhashed_count > 0:
+        raise LauncherError(
+            "Requirements file mixes hashed and unhashed entries; "
+            "either hash every entry with --hash=sha256:... or omit hashes on all entries."
+        )
+
+    return hashed_count > 0
 
 
 def ensure_requests(*, runner: Callable[..., Any] | None = None) -> None:
@@ -612,7 +1375,16 @@ def ensure_requests(*, runner: Callable[..., Any] | None = None) -> None:
     logger.info("Installing required library: requests...")
     run_fn = subprocess.run if runner is None else runner
     run_fn(
-        [sys.executable, "-m", "pip", "install", "requests>=2.32,<3"],
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--only-binary=:all:",
+            "--disable-pip-version-check",
+            "requests>=2.32,<3",
+        ],
+        env=_sanitized_subprocess_env(),
         timeout=300,
         check=True,
     )
@@ -658,6 +1430,7 @@ def check_system_java(
             [java_path, "-version"],
             capture_output=True,
             text=True,
+            env=_sanitized_subprocess_env(strip_java_opts=True),
             timeout=10,
             check=False,
         )
@@ -668,6 +1441,37 @@ def check_system_java(
     return bool(match and match.group(1) == validated)
 
 
+def _locate_extracted_jdk_root(extract_dir: Path, *, java_bin_name: str) -> Path:
+    entries: list[Path] = []
+    for entry in sorted(extract_dir.iterdir()):
+        if entry.is_symlink():
+            raise PathTraversalError(
+                f"Extracted JDK archive contains disallowed top-level symlink: {entry.name!r}."
+            )
+        if entry.is_dir():
+            entries.append(entry)
+    if not entries:
+        raise LauncherError("Extracted JDK archive contains no top-level directory.")
+    root = entries[0]
+    contents_dir = root / "Contents"
+    if contents_dir.is_symlink():
+        raise PathTraversalError("Extracted JDK Contents directory must not be a symlink.")
+    macos_home = contents_dir / "Home"
+    if macos_home.is_symlink():
+        raise PathTraversalError("Extracted JDK Contents/Home directory must not be a symlink.")
+    macos_bin = macos_home / "bin"
+    if macos_bin.is_symlink():
+        raise PathTraversalError("Extracted JDK Contents/Home/bin directory must not be a symlink.")
+    if macos_home.is_dir() and (macos_bin / java_bin_name).is_file():
+        return macos_home
+    root_bin = root / "bin"
+    if root_bin.is_symlink():
+        raise PathTraversalError("Extracted JDK bin directory must not be a symlink.")
+    if (root_bin / java_bin_name).is_file():
+        return root
+    return root
+
+
 def setup_java(
     runtime_dir: Path,
     java_version: str | int = "21",
@@ -676,9 +1480,16 @@ def setup_java(
     os_name: str | None = None,
     arch: str | None = None,
     system_java_checker: Callable[[str], bool] | None = None,
+    max_metadata_bytes: int | None = None,
 ) -> Path:
     """Provision a verified Java runtime matching ``java_version`` (allowlist: 17, 21)."""
     validated = validate_java_version(java_version)
+    meta_limit = (
+        DEFAULT_MAX_METADATA_JSON_BYTES if max_metadata_bytes is None else max_metadata_bytes
+    )
+    if isinstance(meta_limit, bool) or not isinstance(meta_limit, int) or meta_limit < 0:
+        raise ValueError("max_metadata_bytes must be non-negative.")
+
     resolved_runtime = runtime_dir.resolve()
     use_system_marker = resolved_runtime / ".use_system_java"
     java_dir = resolved_runtime / "java"
@@ -686,6 +1497,11 @@ def setup_java(
 
     checker = check_system_java if system_java_checker is None else system_java_checker
     if checker(validated):
+        _ensure_private_dir(resolved_runtime)
+        if use_system_marker.is_symlink():
+            raise PathTraversalError(
+                f"Refusing to write symlinked Java marker: {use_system_marker}"
+            )
         atomic_write_bytes(use_system_marker, validated.encode("utf-8"))
         found = shutil.which("java")
         return Path(found) if found else Path("java.exe" if sys.platform == "win32" else "java")
@@ -700,8 +1516,12 @@ def setup_java(
 
     java_bin_name = "java.exe" if target_os == "windows" else "java"
     java_exe = java_dir / "bin" / java_bin_name
+    if java_dir.is_symlink():
+        raise PathTraversalError(f"Java runtime directory must not be a symlink: {java_dir}")
     if (
-        java_exe.is_file()
+        not (java_dir / "bin").is_symlink()
+        and not version_file.is_symlink()
+        and java_exe.is_file()
         and version_file.is_file()
         and version_file.read_text(encoding="utf-8").strip() == validated
     ):
@@ -712,10 +1532,12 @@ def setup_java(
     owns_session = session is None
     tmp_archive: Path | None = None
     tmp_extract: Path | None = None
+    backup_parent: Path | None = None
 
     try:
         meta_url = ADOPTIUM_ASSETS_URL_TEMPLATE.format(version=validated)
-        meta_resp = active_session.get(
+        with _get_https_with_redirects(
+            active_session,
             meta_url,
             params={
                 "architecture": target_arch,
@@ -723,32 +1545,47 @@ def setup_java(
                 "os": target_os,
                 "vendor": "eclipse",
             },
+            stream=True,
             timeout=DEFAULT_REQUEST_TIMEOUT,
-        )
-        meta_resp.raise_for_status()
-        payload = meta_resp.json()
+            label="Adoptium metadata URL",
+        ) as meta_resp:
+            meta_resp.raise_for_status()
+            meta_bytes = _read_response_bytes_bounded(
+                meta_resp,
+                max_bytes=meta_limit,
+                label="Adoptium metadata response",
+            )
+        try:
+            payload = json.loads(meta_bytes.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise LauncherError(
+                f"Malformed JSON from Adoptium metadata endpoint for Java {validated}."
+            ) from exc
         if not isinstance(payload, list) or not payload:
             raise LauncherError(
                 f"No Adoptium JDK {validated} build found for {target_os}/{target_arch}."
             )
-        package = payload[0].get("binary", {}).get("package", {})
+        first = payload[0]
+        binary = first.get("binary") if isinstance(first, dict) else None
+        package = binary.get("package") if isinstance(binary, dict) else None
+        if not isinstance(package, dict):
+            raise LauncherError("Adoptium asset metadata is missing binary.package fields.")
+
         download_url = package.get("link")
         expected_sha = package.get("checksum")
-        filename = Path(str(package.get("name") or f"jdk-{validated}.zip")).name
-        parsed_download = (
-            urllib.parse.urlsplit(download_url) if isinstance(download_url, str) else None
+        raw_name = package.get("name")
+        filename = (
+            Path(raw_name).name
+            if isinstance(raw_name, str) and raw_name.strip()
+            else f"jdk-{validated}.zip"
         )
-        if (
-            not isinstance(download_url, str)
-            or parsed_download is None
-            or parsed_download.scheme.lower() != "https"
-            or not parsed_download.hostname
-        ):
+        if not isinstance(download_url, str) or not download_url.strip():
             raise LauncherError(f"Refusing non-HTTPS Adoptium download URL: {download_url!r}.")
-        if not isinstance(expected_sha, str) or not verify_sha256(expected_sha, expected_sha):
+        _require_https_url(download_url, label="Adoptium download URL")
+        if not isinstance(expected_sha, str) or not is_valid_sha256(expected_sha):
             raise IntegrityError("Adoptium metadata missing valid 64-hex SHA-256 checksum.")
 
-        resolved_runtime.mkdir(parents=True, exist_ok=True)
+        _ensure_private_dir(resolved_runtime)
         suffix = (
             ".tar.gz" if filename.lower().endswith(".tar.gz") else (Path(filename).suffix or ".zip")
         )
@@ -760,15 +1597,17 @@ def setup_java(
 
         hasher = hashlib.sha256()
         downloaded = 0
-        with active_session.get(download_url, stream=True, timeout=(10.0, 600.0)) as resp:
+        with _get_https_with_redirects(
+            active_session,
+            download_url,
+            stream=True,
+            timeout=(10.0, 600.0),
+            label="Adoptium download URL",
+        ) as resp:
             resp.raise_for_status()
-            content_length_raw = getattr(resp, "headers", {}).get("content-length")
-            if content_length_raw is not None:
-                with contextlib.suppress(ValueError):
-                    if int(content_length_raw) > DEFAULT_MAX_DOWNLOAD_BYTES:
-                        raise LauncherError(
-                            "Adoptium archive exceeded maximum allowed download size."
-                        )
+            declared_len = _parse_content_length(getattr(resp, "headers", {}) or {})
+            if declared_len is not None and declared_len > DEFAULT_MAX_DOWNLOAD_BYTES:
+                raise LauncherError("Adoptium archive exceeded maximum allowed download size.")
             with tmp_archive.open("wb") as handle:
                 for chunk in resp.iter_content(chunk_size=HASH_CHUNK_SIZE):
                     if not chunk:
@@ -797,34 +1636,87 @@ def setup_java(
         else:
             raise LauncherError(f"Unsupported Adoptium archive format: {filename!r}.")
 
-        dirs = sorted(entry for entry in tmp_extract.iterdir() if entry.is_dir())
-        if not dirs:
-            raise LauncherError("Extracted JDK archive contains no top-level directory.")
-        extracted_root = dirs[0]
-        macos_home = extracted_root / "Contents" / "Home"
-        if (macos_home / "bin" / java_bin_name).is_file():
-            extracted_root = macos_home
+        extracted_root = _locate_extracted_jdk_root(tmp_extract, java_bin_name=java_bin_name)
+        _validate_tree_symlinks_within(extracted_root)
 
+        if java_dir.is_symlink():
+            raise PathTraversalError(f"Refusing to replace symlinked Java directory: {java_dir}")
+        backup_dir: Path | None = None
         if java_dir.exists():
-            shutil.rmtree(java_dir)
-        shutil.move(str(extracted_root), str(java_dir))
-        atomic_write_bytes(version_file, validated.encode("utf-8"))
+            if not java_dir.is_dir():
+                raise PathTraversalError(
+                    f"Refusing to replace non-directory Java path: {java_dir}"
+                )
+            backup_parent = Path(tempfile.mkdtemp(dir=resolved_runtime, prefix=".jdk-old-"))
+            backup_dir = backup_parent / "java"
+            shutil.move(str(java_dir), str(backup_dir))
+
+        try:
+            shutil.move(str(extracted_root), str(java_dir))
+            if java_dir.is_symlink():
+                raise PathTraversalError(
+                    f"Installed Java directory must not be a symlink: {java_dir}"
+                )
+            _validate_tree_symlinks_within(java_dir)
+            if version_file.is_symlink():
+                raise PathTraversalError(
+                    f"Refusing to write symlinked Java version file: {version_file}"
+                )
+            atomic_write_bytes(version_file, validated.encode("utf-8"))
+        except BaseException:
+            _rmtree_quietly(java_dir)
+            if backup_dir is not None and backup_dir.exists() and not java_dir.exists():
+                with contextlib.suppress(OSError):
+                    shutil.move(str(backup_dir), str(java_dir))
+            raise
+
         return java_exe
     finally:
         if tmp_archive is not None:
             _unlink_quietly(tmp_archive)
         if tmp_extract is not None:
             _rmtree_quietly(tmp_extract)
+        if backup_parent is not None:
+            _rmtree_quietly(backup_parent)
         if owns_session and hasattr(active_session, "close"):
             active_session.close()
 
 
-def _lookup_header_ci(headers: Mapping[str, str], name: str) -> str | None:
-    target = name.lower()
-    for key, value in headers.items():
-        if key.lower() == target:
-            return value
-    return None
+def _fetch_world_java_version(
+    config: StandaloneConfig,
+    session: Any,
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    """Fetch and strictly validate ``java_version`` from ``GET /world/config``."""
+    limit = DEFAULT_MAX_CONFIG_JSON_BYTES if max_bytes is None else max_bytes
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("max_bytes must be non-negative.")
+
+    url = f"{config.server_url}/world/config"
+    with _get_no_redirects(
+        session,
+        url,
+        headers=config.auth_headers(),
+        stream=True,
+        timeout=config.request_timeout,
+    ) as cfg_resp:
+        cfg_resp.raise_for_status()
+        raw_bytes = _read_response_bytes_bounded(
+            cfg_resp,
+            max_bytes=limit,
+            label="/world/config response",
+        )
+    try:
+        cfg_payload = json.loads(raw_bytes.decode("utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise LauncherError("Server returned invalid JSON for /world/config.") from exc
+
+    if not isinstance(cfg_payload, dict):
+        raise LauncherError("Server /world/config response must be a JSON object.")
+
+    raw_java = cfg_payload.get("java_version", "21")
+    return validate_java_version(raw_java)
 
 
 def check_for_updates(
@@ -834,42 +1726,81 @@ def check_for_updates(
     manifest_verifier: ManifestVerifier | None = None,
     check_only: bool = False,
     sleep: Callable[[float], None] = time.sleep,
+    max_manifest_bytes: int | None = None,
+    max_manifest_entries: int | None = None,
+    max_file_bytes: int | None = None,
 ) -> tuple[bool, bool]:
     """Sync client files against ``GET /client/manifest``.
 
     Returns ``(updates_applied, requirements_updated)``. Raises
-    :class:`PathTraversalError` on escaping manifest paths and
-    :class:`IntegrityError` on SHA-256 or signature mismatch BEFORE calling
+    :class:`PathTraversalError` on escaping paths or in-tree symlinks and
+    :class:`IntegrityError` on SHA-256, size, or signature mismatch BEFORE calling
     ``os.replace``.
     """
+    manifest_limit = (
+        DEFAULT_MAX_MANIFEST_BYTES if max_manifest_bytes is None else max_manifest_bytes
+    )
+    entry_limit = (
+        DEFAULT_MAX_MANIFEST_ENTRIES if max_manifest_entries is None else max_manifest_entries
+    )
+    file_limit = DEFAULT_MAX_CLIENT_FILE_BYTES if max_file_bytes is None else max_file_bytes
+    if (
+        isinstance(manifest_limit, bool)
+        or not isinstance(manifest_limit, int)
+        or manifest_limit < 0
+    ):
+        raise ValueError("max_manifest_bytes must be non-negative.")
+    if isinstance(entry_limit, bool) or not isinstance(entry_limit, int) or entry_limit < 0:
+        raise ValueError("max_manifest_entries must be non-negative.")
+    if isinstance(file_limit, bool) or not isinstance(file_limit, int) or file_limit < 0:
+        raise ValueError("max_file_bytes must be non-negative.")
+
     requests_mod = _import_requests()
     active_session = requests_mod.Session() if session is None else session
     owns_session = session is None
 
     try:
         manifest_url = f"{config.server_url}/client/manifest"
-        resp = active_session.get(
+        with _get_no_redirects(
+            active_session,
             manifest_url,
             headers=config.auth_headers(),
+            stream=True,
             timeout=config.request_timeout,
-        )
-        resp.raise_for_status()
-        raw_bytes = (
-            resp.content
-            if isinstance(resp.content, (bytes, bytearray))
-            else resp.text.encode("utf-8")
-        )
+        ) as resp:
+            resp.raise_for_status()
+            resp_headers = dict(getattr(resp, "headers", {}) or {})
+            raw_bytes = _read_response_bytes_bounded(
+                resp,
+                max_bytes=manifest_limit,
+                label="Client manifest response",
+            )
 
         if manifest_verifier is not None:
-            sig = _lookup_header_ci(getattr(resp, "headers", {}) or {}, MANIFEST_SIGNATURE_HEADER)
-            if not manifest_verifier(bytes(raw_bytes), sig):
+            sig = _lookup_header_ci(resp_headers, MANIFEST_SIGNATURE_HEADER)
+            if not manifest_verifier(raw_bytes, sig):
                 raise IntegrityError("Client manifest signature verification failed.")
 
-        manifest = json.loads(raw_bytes.decode("utf-8"))
+        try:
+            manifest = json.loads(raw_bytes.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise LauncherError("Malformed JSON in client manifest response.") from exc
         if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
             raise LauncherError("Malformed client manifest response.")
+        raw_version = manifest.get("version")
+        if not isinstance(raw_version, str):
+            raise LauncherError("Malformed client manifest response: 'version' must be a string.")
+        version = raw_version
 
-        version = str(manifest.get("version", "unknown"))
+        if len(manifest["files"]) > entry_limit:
+            raise LauncherError(
+                f"Client manifest exceeds maximum entry count ({entry_limit})."
+            )
+
+        if config.client_dir.is_symlink():
+            raise PathTraversalError(f"Client directory must not be a symlink: {config.client_dir}")
+        resolved_client = config.client_dir.resolve()
+
         seen: dict[str, str] = {}
         to_download: list[tuple[str, str, int | None]] = []
         up_to_date = 0
@@ -882,21 +1813,28 @@ def check_for_updates(
             raw_size = item.get("size")
             if not isinstance(raw_path, str) or not isinstance(raw_hash, str):
                 raise LauncherError("Manifest entry missing string path or hash.")
-            target = resolve_within(config.client_dir, raw_path)
             norm_path = normalize_rel_path(raw_path)
-            if not verify_sha256(raw_hash, raw_hash):
+            target = resolve_within(resolved_client, norm_path, reject_symlinks=True)
+            if not is_valid_sha256(raw_hash):
                 raise IntegrityError(f"Manifest entry {norm_path!r} has invalid SHA-256 hash.")
+            if raw_size is None:
+                size: int | None = None
+            elif isinstance(raw_size, bool) or not isinstance(raw_size, int) or raw_size < 0:
+                raise LauncherError(f"Manifest entry {norm_path!r} has invalid size: {raw_size!r}.")
+            else:
+                size = raw_size
+
             norm_hash = raw_hash.lower()
-            prev = seen.get(norm_path)
+            folded_path = norm_path.casefold()
+            prev = seen.get(folded_path)
             if prev is not None:
                 if prev != norm_hash:
                     raise IntegrityError(f"Conflicting manifest hashes for {norm_path!r}.")
                 continue
-            seen[norm_path] = norm_hash
-            size = (
-                raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else None
-            )
-            if target.is_file() and verify_sha256(sha256_file(target), norm_hash):
+            seen[folded_path] = norm_hash
+            if not target.is_symlink() and target.is_file() and verify_sha256(
+                sha256_file(target), norm_hash
+            ):
                 up_to_date += 1
             else:
                 to_download.append((norm_path, norm_hash, size))
@@ -916,10 +1854,29 @@ def check_for_updates(
 
         requirements_updated = False
         for norm_path, expected_hash, expected_size in to_download:
-            target = resolve_within(config.client_dir, norm_path)
+            if config.client_dir.is_symlink():
+                raise PathTraversalError(
+                    f"Client directory must not be a symlink: {config.client_dir}"
+                )
+            target = resolve_within(resolved_client, norm_path, reject_symlinks=True)
+            if expected_size is not None:
+                if expected_size > file_limit:
+                    raise IntegrityError(
+                        f"Manifest entry {norm_path!r} exceeds maximum allowed size "
+                        f"({file_limit} bytes)."
+                    )
+                effective_max = min(expected_size, file_limit)
+            else:
+                effective_max = file_limit
+
             encoded = urllib.parse.quote(norm_path, safe="/")
             file_url = f"{config.server_url}/client/files/{encoded}"
-            target.parent.mkdir(parents=True, exist_ok=True)
+            resolved_client.mkdir(parents=True, exist_ok=True)
+            parent_dir = _ensure_dir_no_symlinks(resolved_client, norm_path.split("/")[:-1])
+            if target.is_dir():
+                raise PathTraversalError(
+                    f"Client destination path is an existing directory: {norm_path!r}"
+                )
 
             downloaded_ok = False
             last_exc: Exception | None = None
@@ -928,17 +1885,30 @@ def check_for_updates(
                 hasher = hashlib.sha256()
                 bytes_written = 0
                 try:
-                    with active_session.get(
+                    with _get_no_redirects(
+                        active_session,
                         file_url,
                         headers=config.auth_headers(),
                         stream=True,
                         timeout=config.transfer_timeout_tuple,
                     ) as file_resp:
                         file_resp.raise_for_status()
+                        declared_len = _parse_content_length(
+                            getattr(file_resp, "headers", {}) or {}
+                        )
+                        if declared_len is not None and declared_len > effective_max:
+                            raise IntegrityError(
+                                f"Remote file {norm_path!r} exceeds maximum allowed size "
+                                f"({effective_max} bytes)."
+                            )
+                        if has_symlink_component(resolved_client, norm_path):
+                            raise PathTraversalError(
+                                f"Client destination contains a symlink component: {norm_path!r}"
+                            )
                         with tempfile.NamedTemporaryFile(
                             mode="wb",
-                            dir=target.parent,
-                            prefix=f".{target.name}.",
+                            dir=parent_dir,
+                            prefix=".ph-",
                             suffix=".tmp",
                             delete=False,
                         ) as handle:
@@ -947,6 +1917,11 @@ def check_for_updates(
                                 if not chunk:
                                     continue
                                 bytes_written += len(chunk)
+                                if bytes_written > effective_max:
+                                    raise IntegrityError(
+                                        f"Download for {norm_path!r} exceeded maximum allowed "
+                                        f"size ({effective_max} bytes)."
+                                    )
                                 hasher.update(chunk)
                                 handle.write(chunk)
                             handle.flush()
@@ -962,6 +1937,10 @@ def check_for_updates(
                         raise IntegrityError(
                             f"SHA-256 mismatch for {norm_path!r}: expected {expected_hash}, "
                             f"got {actual_hash}."
+                        )
+                    if has_symlink_component(resolved_client, norm_path):
+                        raise PathTraversalError(
+                            f"Client destination contains a symlink component: {norm_path!r}"
                         )
                     os.replace(tmp_path, target)
                     tmp_path = None
@@ -984,7 +1963,7 @@ def check_for_updates(
 
             if not downloaded_ok:
                 raise LauncherError(f"Could not download {norm_path!r}: {last_exc}")
-            if norm_path == "requirements.txt":
+            if norm_path.casefold() == "requirements.txt":
                 requirements_updated = True
 
         logger.info("Updated %d file(s) to manifest v%s.", len(to_download), version)
@@ -1000,17 +1979,110 @@ def install_dependencies(
     python_exe: Path | None = None,
     runner: Callable[..., Any] | None = None,
 ) -> bool:
-    """Install ``requirements.txt`` with subprocess list arguments (no ``shell=True``)."""
-    if getattr(sys, "frozen", False) or not req_file.is_file():
+    """Validate and install ``requirements.txt`` with safe ``pip`` list arguments."""
+    if getattr(sys, "frozen", False):
         return False
+    if req_file.is_symlink():
+        raise LauncherError(f"Refusing symlinked requirements file: {req_file}")
+    if not req_file.is_file():
+        return False
+
+    use_require_hashes = validate_requirements_file(req_file)
     interpreter = Path(sys.executable) if python_exe is None else python_exe
+    cmd = [
+        str(interpreter),
+        "-m",
+        "pip",
+        "install",
+        "--only-binary=:all:",
+        "--disable-pip-version-check",
+    ]
+    if use_require_hashes:
+        cmd.append("--require-hashes")
+    cmd.extend(["-r", str(req_file)])
+
     run_fn = subprocess.run if runner is None else runner
     run_fn(
-        [str(interpreter), "-m", "pip", "install", "-r", str(req_file)],
+        cmd,
+        env=_sanitized_subprocess_env(),
         timeout=600,
         check=True,
     )
     return True
+
+
+def _pick_str(
+    explicit: str | None,
+    env: Mapping[str, str],
+    env_key: str,
+    file_data: Mapping[str, Any],
+    file_key: str,
+    default: str | None = None,
+) -> str | None:
+    if explicit is not None:
+        if not isinstance(explicit, str):
+            raise ValueError(f"Config field {file_key!r} must be a string.")
+        return explicit
+    env_val = env.get(env_key)
+    if isinstance(env_val, str) and (
+        env_val.strip() != "" or any(ch in env_val for ch in _FORBIDDEN_SECRET_CHARS)
+    ):
+        return env_val
+    file_val = file_data.get(file_key)
+    if file_val is not None:
+        if not isinstance(file_val, str):
+            raise ValueError(f"Config field {file_key!r} must be a string.")
+        if file_val.strip() != "" or any(ch in file_val for ch in _FORBIDDEN_SECRET_CHARS):
+            return file_val
+    return default
+
+
+def _pick_bool(
+    explicit: bool | None,
+    env: Mapping[str, str],
+    env_key: str,
+    file_data: Mapping[str, Any],
+    file_key: str,
+    default: bool = False,
+) -> bool:
+    if explicit is not None:
+        return explicit
+    env_val = env.get(env_key)
+    if isinstance(env_val, str) and env_val.strip() != "":
+        return _parse_bool(env_val, name=env_key)
+    file_val = file_data.get(file_key)
+    if file_val is not None:
+        return _parse_bool(file_val, name=file_key)
+    return default
+
+
+def _pick_float(
+    file_data: Mapping[str, Any],
+    file_key: str,
+    default: float,
+) -> float:
+    raw = file_data.get(file_key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Config field {file_key!r} must be a positive number.")
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"Config field {file_key!r} must be a positive finite number.")
+    return value
+
+
+def _pick_int(
+    file_data: Mapping[str, Any],
+    file_key: str,
+    default: int,
+) -> int:
+    raw = file_data.get(file_key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"Config field {file_key!r} must be an integer.")
+    return raw
 
 
 def load_config(
@@ -1035,35 +2107,25 @@ def load_config(
             raise ValueError(f"Expected JSON object in {json_path}.")
         raw_file = loaded
 
-    if allow_insecure_http is not None:
-        allow_http = allow_insecure_http
-    elif env.get("PEERHOST_ALLOW_INSECURE_HTTP", "").strip():
-        allow_http = _parse_bool(
-            env["PEERHOST_ALLOW_INSECURE_HTTP"],
-            name="PEERHOST_ALLOW_INSECURE_HTTP",
-        )
-    elif raw_file.get("allow_insecure_http") is not None:
-        allow_http = _parse_bool(raw_file["allow_insecure_http"], name="allow_insecure_http")
-    else:
-        allow_http = False
-
+    allow_http = _pick_bool(
+        allow_insecure_http,
+        env,
+        "PEERHOST_ALLOW_INSECURE_HTTP",
+        raw_file,
+        "allow_insecure_http",
+        default=False,
+    )
     resolved_url = (
-        server_url
-        if server_url is not None
-        else env.get("PEERHOST_SERVER_URL", "").strip()
-        or str(raw_file.get("server_url") or "").strip()
+        _pick_str(server_url, env, "PEERHOST_SERVER_URL", raw_file, "server_url", default="") or ""
     )
-    validated_url = validate_server_url(resolved_url, allow_insecure_http=allow_http)
-
     resolved_key = (
-        api_key
-        if api_key is not None
-        else env.get("PEERHOST_API_KEY", "").strip() or str(raw_file.get("api_key") or "").strip()
+        _pick_str(api_key, env, "PEERHOST_API_KEY", raw_file, "api_key", default="") or ""
     )
+
     raw_java: str | int | None
     if java_version is not None:
         raw_java = java_version
-    elif env.get("PEERHOST_JAVA_VERSION", "").strip():
+    elif isinstance(env.get("PEERHOST_JAVA_VERSION"), str) and env["PEERHOST_JAVA_VERSION"].strip():
         raw_java = env["PEERHOST_JAVA_VERSION"].strip()
     elif raw_file.get("java_version") is not None:
         file_java = raw_file["java_version"]
@@ -1077,11 +2139,15 @@ def load_config(
     validated_java = validate_java_version(raw_java) if raw_java is not None else None
 
     return StandaloneConfig(
-        server_url=validated_url,
+        server_url=resolved_url,
         base_dir=resolved_base,
-        api_key=resolved_key.strip(),
+        api_key=resolved_key,
         allow_insecure_http=allow_http,
         java_version=validated_java,
+        request_timeout=_pick_float(raw_file, "request_timeout", DEFAULT_REQUEST_TIMEOUT),
+        connect_timeout=_pick_float(raw_file, "connect_timeout", DEFAULT_CONNECT_TIMEOUT),
+        transfer_timeout=_pick_float(raw_file, "transfer_timeout", DEFAULT_TRANSFER_TIMEOUT),
+        max_retries=_pick_int(raw_file, "max_retries", DEFAULT_MAX_RETRIES),
     )
 
 
@@ -1095,10 +2161,27 @@ def _try_delegate_package_main(argv: Sequence[str] | None) -> int | None:
     return int(package_main(argv))
 
 
+def _configure_logging(*, verbose: bool) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    handler = logging.StreamHandler()
+    handler.setFormatter(SanitizingFormatter("[Launcher] %(levelname)s: %(message)s"))
+    logging.basicConfig(level=level, handlers=[handler])
+
+
+def _has_standalone_flag(argv: Sequence[str]) -> bool:
+    for arg in argv:
+        if arg == "--":
+            return False
+        if arg == "--standalone":
+            return True
+    return False
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="launcher.py",
         description="PeerHost standalone launcher.",
+        allow_abbrev=False,
     )
     parser.add_argument("--server-url", default=None)
     parser.add_argument("--api-key", default=None)
@@ -1110,14 +2193,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-update", action="store_true")
     parser.add_argument("--skip-deps", action="store_true")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Run the standalone launcher directly without delegating to peerhost.launcher.",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     return parser
 
 
 def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
     """Delegate to ``peerhost.launcher.main`` when installed; otherwise run standalone."""
-    if not standalone:
-        delegated = _try_delegate_package_main(argv)
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    if not standalone and not _has_standalone_flag(argv_list):
+        delegated = _try_delegate_package_main(argv_list)
         if delegated is not None:
             return delegated
 
@@ -1127,11 +2216,8 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
             if callable(reconfigure):
                 reconfigure(encoding="utf-8")
 
-    args = _build_parser().parse_args(list(argv) if argv is not None else None)
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="[Launcher] %(levelname)s: %(message)s",
-    )
+    args = _build_parser().parse_args(argv_list)
+    _configure_logging(verbose=bool(args.verbose))
 
     try:
         config = load_config(
@@ -1171,27 +2257,20 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
             java_version = config.java_version
             if java_version is None:
                 try:
-                    cfg_resp = session.get(
-                        f"{config.server_url}/world/config",
-                        headers=config.auth_headers(),
-                        timeout=config.request_timeout,
-                    )
-                    cfg_resp.raise_for_status()
-                    cfg_payload = cfg_resp.json()
-                    raw_java = (
-                        cfg_payload.get("java_version", "21")
-                        if isinstance(cfg_payload, dict)
-                        else "21"
-                    )
-                    java_version = validate_java_version(raw_java)
-                except ValueError as exc:
-                    logger.error("Rejected unsafe Java version from server: %s", exc)
-                    return 1
-                except requests_mod.RequestException as exc:
+                    java_version = _fetch_world_java_version(config, session)
+                except (
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                    LauncherError,
+                    requests_mod.RequestException,
+                ) as exc:
                     logger.warning(
                         "Could not fetch server config (%s); defaulting to Java 21.", exc
                     )
                     java_version = "21"
+                except ValueError as exc:
+                    logger.error("Rejected unsafe Java version from server: %s", exc)
+                    return 1
 
             try:
                 java_exe = setup_java(config.runtime_dir, java_version, session=session)
@@ -1215,10 +2294,19 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
             if updates_applied and reqs_updated and not args.skip_deps:
                 try:
                     install_dependencies(config.requirements_file)
-                except (OSError, subprocess.SubprocessError) as exc:
+                except (
+                    LauncherError,
+                    IntegrityError,
+                    ValueError,
+                    OSError,
+                    subprocess.SubprocessError,
+                ) as exc:
                     logger.error("Dependency installation failed: %s", exc)
                     return 1
 
+    if has_symlink_component(config.base_dir, "client/client.py"):
+        logger.error("Refusing to execute symlinked client script: %s", config.client_script)
+        return 1
     if not config.client_script.is_file():
         logger.error("Client script missing: %s", config.client_script)
         return 1

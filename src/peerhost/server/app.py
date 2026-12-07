@@ -11,11 +11,14 @@ import argparse
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Sequence
+import os
+import shlex
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import anyio
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
@@ -29,9 +32,92 @@ from peerhost.server.session_store import SessionStore
 from peerhost.server.tunnel import ApiTunnelManager
 from peerhost.server.world_store import WorldStore
 from peerhost.shared.files import StatCache
-from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, DEFAULT_SYNC_POLICY
+from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, DEFAULT_SYNC_POLICY, SyncPolicy
+from peerhost.shared.protocol import ROUTE_WORLD_SESSION
 
 logger = logging.getLogger(__name__)
+
+_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_ASGIApp = Callable[
+    [
+        dict[str, Any],
+        Callable[[], Awaitable[dict[str, Any]]],
+        Callable[[dict[str, Any]], Awaitable[None]],
+    ],
+    Awaitable[None],
+]
+
+
+class _SecurityHeadersMiddleware:
+    """Pure ASGI middleware appending defensive HTTP response headers without buffering."""
+
+    def __init__(self, app: _ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        is_session_route = path == ROUTE_WORLD_SESSION or path.startswith(
+            f"{ROUTE_WORLD_SESSION}/"
+        )
+
+        async def _send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers", []))
+                present = {key.lower() for key, _ in raw_headers}
+                if b"x-content-type-options" not in present:
+                    raw_headers.append((b"x-content-type-options", b"nosniff"))
+                if is_session_route and b"cache-control" not in present:
+                    raw_headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self._app(scope, receive, _send_with_headers)
+
+
+def _env_flag_enabled(name: str) -> bool:
+    raw = os.environ.get(name)
+    if not raw:
+        return False
+    return raw.strip().casefold() in _TRUTHY_ENV_VALUES
+
+
+def _extract_start_command_jars(start_command: str | None) -> list[str]:
+    """Extract ``-jar <target>`` values from a legacy ``start_command`` when parseable."""
+    if not start_command or not start_command.strip():
+        return []
+    try:
+        parsed_args = shlex.split(start_command, posix=True)
+    except ValueError:
+        logger.warning("Unable to parse start_command while extracting -jar targets.")
+        return []
+
+    targets: list[str] = []
+    for idx, arg in enumerate(parsed_args[:-1]):
+        if arg == "-jar":
+            candidate = parsed_args[idx + 1].strip()
+            if candidate and not candidate.startswith("-"):
+                targets.append(candidate)
+    return targets
+
+
+def _build_world_sync_policy(settings: ServerSettings) -> SyncPolicy:
+    """Derive the active ``WorldStore`` :class:`SyncPolicy` with dynamic JAR restrictions."""
+    extra_restricted: list[str] = []
+    if settings.server_jar and settings.server_jar.strip():
+        extra_restricted.append(settings.server_jar.strip())
+    extra_restricted.extend(_extract_start_command_jars(settings.start_command))
+    if not extra_restricted:
+        return DEFAULT_SYNC_POLICY
+    return DEFAULT_SYNC_POLICY.with_extra_restricted(extra_restricted)
 
 
 def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
@@ -49,9 +135,13 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     )
     world_store = WorldStore(
         settings.resolved_world_dir,
-        policy=DEFAULT_SYNC_POLICY,
+        policy=_build_world_sync_policy(settings),
         stat_cache=StatCache(),
         max_upload_bytes=settings.max_upload_bytes,
+        max_concurrent_uploads=settings.max_concurrent_uploads,
+        upload_chunk_timeout_seconds=settings.upload_chunk_timeout_seconds,
+        max_world_bytes=settings.max_world_bytes,
+        max_world_files=settings.max_world_files,
     )
     distribution_store = ClientDistributionStore(
         settings.repo_root,
@@ -60,6 +150,10 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         version=__version__,
     )
     rate_limiter = RateLimiter(
+        max_requests=settings.rate_limit_requests,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
+    auth_failure_limiter = RateLimiter(
         max_requests=settings.rate_limit_requests,
         window_seconds=settings.rate_limit_window_seconds,
     )
@@ -74,6 +168,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.world_store = world_store
     app.state.distribution_store = distribution_store
     app.state.rate_limiter = rate_limiter
+    app.state.auth_failure_limiter = auth_failure_limiter
     app.state.tunnel_manager = tunnel_manager
     app.state.monitor_task = None
     app.state.initialized = True
@@ -112,10 +207,18 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
 
         active_settings: ServerSettings = application.state.settings
         session_store: SessionStore = application.state.session_store
+        world_store: WorldStore = application.state.world_store
         tunnel_manager: ApiTunnelManager = application.state.tunnel_manager
 
         active_settings.resolved_world_dir.mkdir(parents=True, exist_ok=True)
         active_settings.resolved_meta_dir.mkdir(parents=True, exist_ok=True)
+
+        removed_tmp = await anyio.to_thread.run_sync(world_store.cleanup_stale_temp_files)
+        if removed_tmp:
+            logger.info(
+                "Removed %d stale temporary upload file(s) from world storage.",
+                removed_tmp,
+            )
 
         logger.info("PeerHost Coordinator Server v%s starting.", __version__)
         monitor_task = asyncio.create_task(
@@ -138,7 +241,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 await monitor_task
             await tunnel_manager.stop()
 
-    docs_enabled = settings.enable_docs if settings is not None else False
+    docs_enabled = (
+        settings.enable_docs
+        if settings is not None
+        else _env_flag_enabled("PEERHOST_ENABLE_DOCS")
+    )
     application = FastAPI(
         title="PeerHost",
         version=__version__,
@@ -147,6 +254,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
+    application.add_middleware(_SecurityHeadersMiddleware)
 
     if settings is not None:
         _attach_services(application, settings)
@@ -223,7 +331,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     settings = ServerSettings.load(settings_file=args.settings_file, **overrides)
     settings.validate_runtime()
     application = create_app(settings)
-    uvicorn.run(application, host=settings.host, port=settings.port)
+    uvicorn.run(
+        application,
+        host=settings.host,
+        port=settings.port,
+        proxy_headers=settings.trusted_proxy_headers,
+        limit_concurrency=settings.max_concurrent_connections,
+    )
 
 
 __all__ = ["create_app", "main"]

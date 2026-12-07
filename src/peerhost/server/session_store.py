@@ -58,10 +58,6 @@ class SessionUnauthorizedError(SessionError):
     """Raised when a session token is invalid, expired, or does not own the active lock."""
 
 
-class SessionNotFoundError(SessionError):
-    """Raised when an expected Session record or metadata directory cannot be found."""
-
-
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -194,6 +190,10 @@ class SessionStore:
         except TokenValidationError as exc:
             raise SessionUnauthorizedError("Invalid or expired session token.") from exc
 
+    def decode_token(self, token: str) -> VerifiedToken:
+        """Cryptographically decode and validate ``token`` without acquiring locks."""
+        return self._decode_or_raise(token)
+
     def _matches_active_host(
         self,
         record: dict[str, Any] | None,
@@ -219,9 +219,21 @@ class SessionStore:
         ):
             return False
 
+        try:
+            subject_matches = hmac.compare_digest(
+                stored_host_id.encode("utf-8"),
+                verified.subject.encode("utf-8"),
+            )
+            jti_matches = hmac.compare_digest(
+                stored_jti.encode("utf-8"),
+                verified.jti.encode("utf-8"),
+            )
+        except UnicodeEncodeError:
+            return False
+
         return (
-            hmac.compare_digest(stored_host_id, verified.subject)
-            and hmac.compare_digest(stored_jti, verified.jti)
+            subject_matches
+            and jti_matches
             and self._token_service.verify_token_hash(token, stored_hash)
         )
 
@@ -269,11 +281,17 @@ class SessionStore:
 
         return await self._run_locked(_op)
 
-    async def heartbeat(self, token: str) -> SessionHeartbeatResponse:
+    async def heartbeat(
+        self,
+        token: str,
+        *,
+        on_verified: Callable[[VerifiedToken], None] | None = None,
+    ) -> SessionHeartbeatResponse:
         """Atomically verify ownership of ``token`` and extend the Lease Lock."""
-        verified = self._decode_or_raise(token)
+        self._decode_or_raise(token)
 
         def _op() -> SessionHeartbeatResponse:
+            verified = self._decode_or_raise(token)
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
             record, expired = self._reset_if_expired_locked(record, now)
@@ -281,6 +299,8 @@ class SessionStore:
                 raise SessionUnauthorizedError("Session expired.")
             if record is None or not self._matches_active_host(record, token, verified):
                 raise SessionUnauthorizedError("Unauthorized or session lost.")
+            if on_verified is not None:
+                on_verified(verified)
 
             raw_timestamps = record.get("timestamps")
             started_at = (
@@ -307,11 +327,17 @@ class SessionStore:
 
         return await self._run_locked(_op)
 
-    async def release(self, token: str) -> None:
+    async def release(
+        self,
+        token: str,
+        *,
+        on_verified: Callable[[VerifiedToken], None] | None = None,
+    ) -> None:
         """Atomically verify ownership of ``token`` and release the Lease Lock."""
-        verified = self._decode_or_raise(token)
+        self._decode_or_raise(token)
 
         def _op() -> None:
+            verified = self._decode_or_raise(token)
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
             record, expired = self._reset_if_expired_locked(record, now)
@@ -319,18 +345,47 @@ class SessionStore:
                 raise SessionUnauthorizedError("Session expired.")
             if not self._matches_active_host(record, token, verified):
                 raise SessionUnauthorizedError("Unauthorized.")
+            if on_verified is not None:
+                on_verified(verified)
             self._write_record_locked(_unlocked_record())
 
         await self._run_locked(_op)
+
+    async def verify_active_host_claims(self, token: str) -> VerifiedToken:
+        """Verify ``token`` cryptographically and against the active persisted session."""
+        self._decode_or_raise(token)
+
+        def _op() -> VerifiedToken:
+            verified = self._decode_or_raise(token)
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, expired = self._reset_if_expired_locked(record, now)
+            if expired:
+                raise SessionUnauthorizedError("Session expired.")
+            if not self._matches_active_host(record, token, verified):
+                raise SessionUnauthorizedError("Unauthorized.")
+            return verified
+
+        return await self._run_locked(_op)
 
     async def verify_active_host(self, token: str) -> str:
         """Verify ``token`` cryptographically and against the active persisted session.
 
         Returns the owning ``host_id`` without relying on client IP address.
         """
-        verified = self._decode_or_raise(token)
+        verified = await self.verify_active_host_claims(token)
+        return verified.subject
 
-        def _op() -> str:
+    async def run_if_active_host(self, token: str, fn: Callable[[], _T]) -> _T:
+        """Re-verify ``token`` and active session ownership under lock, then invoke ``fn()``.
+
+        Holds both ``_async_lock`` and the cross-process lockfile across verification
+        and ``fn()`` so streaming commits cannot race past lease expiry or release.
+        """
+        self._decode_or_raise(token)
+
+        def _op() -> _T:
+            verified = self._decode_or_raise(token)
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
             record, expired = self._reset_if_expired_locked(record, now)
@@ -338,7 +393,7 @@ class SessionStore:
                 raise SessionUnauthorizedError("Session expired.")
             if not self._matches_active_host(record, token, verified):
                 raise SessionUnauthorizedError("Unauthorized.")
-            return verified.subject
+            return fn()
 
         return await self._run_locked(_op)
 
@@ -379,7 +434,6 @@ class SessionStore:
 __all__ = [
     "SessionConflictError",
     "SessionError",
-    "SessionNotFoundError",
     "SessionStore",
     "SessionUnauthorizedError",
 ]

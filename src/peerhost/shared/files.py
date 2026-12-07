@@ -13,19 +13,24 @@ import stat
 import tempfile
 import threading
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
 import anyio
 
-from peerhost.shared.paths import PathTraversalError, normalize_rel_path, resolve_within
+from peerhost.shared.paths import (
+    PathTraversalError,
+    has_symlink_component,
+    normalize_rel_path,
+    resolve_within,
+)
 
 HASH_CHUNK_SIZE: int = 65536  # 64 KiB
 DEFAULT_MAX_ZIP_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_ZIP_FILES: int = 10_000
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_ASCII_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _POSIX_TYPE_MASK = 0o170000
 _POSIX_SYMLINK_TYPE = 0o120000
 _ALLOWED_POSIX_TYPES = frozenset({0, stat.S_IFREG, stat.S_IFDIR})
@@ -52,18 +57,18 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def is_valid_sha256(value: str) -> bool:
+    """Return ``True`` if ``value`` is a strict 64-character ASCII hexadecimal SHA-256 digest."""
+    if not isinstance(value, str):
+        return False
+    return _SHA256_ASCII_HEX_RE.fullmatch(value) is not None
+
+
 def verify_sha256(actual: str, expected: str) -> bool:
     """Compare two 64-character hexadecimal SHA-256 digests in constant time."""
-    if not isinstance(actual, str) or not isinstance(expected, str):
+    if not is_valid_sha256(actual) or not is_valid_sha256(expected):
         return False
-    actual_norm = actual.lower()
-    expected_norm = expected.lower()
-    if (
-        _SHA256_HEX_RE.fullmatch(actual_norm) is None
-        or _SHA256_HEX_RE.fullmatch(expected_norm) is None
-    ):
-        return False
-    return hmac.compare_digest(actual_norm, expected_norm)
+    return hmac.compare_digest(actual.lower(), expected.lower())
 
 
 class StatCache:
@@ -150,7 +155,8 @@ class StatCache:
             return len(self._entries)
 
 
-def _unlink_quietly(path: Path) -> None:
+def unlink_quietly(path: Path) -> None:
+    """Remove ``path`` if it exists, suppressing ``OSError``."""
     with contextlib.suppress(OSError):
         path.unlink(missing_ok=True)
 
@@ -168,7 +174,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=path.parent,
-            prefix=f".{path.name}.",
+            prefix=".ph-",
             suffix=".tmp",
             delete=False,
         ) as handle:
@@ -181,7 +187,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path is not None:
-            _unlink_quietly(tmp_path)
+            unlink_quietly(tmp_path)
         raise
 
 
@@ -228,6 +234,39 @@ async def async_write_json(
     )
 
 
+def _ensure_dir_tracked(
+    resolved_dest: Path,
+    rel_parts: Sequence[str],
+    created_dirs: list[Path],
+) -> Path:
+    """Create missing directories under ``resolved_dest`` without following symlinks."""
+    current = resolved_dest
+    for part in rel_parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                raise PathTraversalError(
+                    f"Destination path contains a symlink component: {current}"
+                )
+        except OSError as exc:
+            raise PathTraversalError(f"Unable to inspect destination path: {current}") from exc
+        if not current.exists():
+            current.mkdir()
+            created_dirs.append(current)
+        elif not current.is_dir():
+            raise PathTraversalError(f"Destination parent path is not a directory: {current}")
+    return current
+
+
+def _rollback_extracted(created_files: Sequence[Path], created_dirs: Sequence[Path]) -> None:
+    """Delete newly extracted files and empty directories without touching pre-existing entries."""
+    for file_path in reversed(created_files):
+        unlink_quietly(file_path)
+    for dir_path in reversed(created_dirs):
+        with contextlib.suppress(OSError):
+            dir_path.rmdir()
+
+
 def safe_extract_zip(
     zip_path: Path,
     dest_dir: Path,
@@ -237,23 +276,41 @@ def safe_extract_zip(
 ) -> list[Path]:
     """Extract a ZIP archive into ``dest_dir`` with zip-slip, symlink, and zip-bomb defenses.
 
+    Counts directory entries against ``max_files``, rejects duplicate normalized
+    entries (case-insensitively), refuses pre-existing symlink components inside
+    ``dest_dir``, writes only to unresolved candidate paths beneath
+    ``dest_dir.resolve()``, and rolls back newly created files and directories on
+    any ``BaseException`` while preserving pre-existing entries in ``dest_dir``.
+
     Raises:
-        PathTraversalError: If any entry attempts path traversal or represents a
-            symlink / special POSIX file node.
-        ValueError: If entry count or actual decompressed size exceeds the limits.
+        PathTraversalError: If any entry attempts path traversal, collides with a
+            symlink component, or represents a symlink / special POSIX file node.
+        ValueError: If limits are negative, entry count or actual decompressed size
+            exceeds the limits, or duplicate normalized entries exist.
     """
-    if max_total_bytes < 0:
+    if isinstance(max_total_bytes, bool) or max_total_bytes < 0:
         raise ValueError("max_total_bytes must be non-negative.")
-    if max_files < 0:
+    if isinstance(max_files, bool) or max_files < 0:
         raise ValueError("max_files must be non-negative.")
 
     dest_dir.mkdir(parents=True, exist_ok=True)
+    resolved_dest = dest_dir.resolve()
+
     extracted: list[Path] = []
-    file_count = 0
+    created_files: list[Path] = []
+    created_dirs: list[Path] = []
     total_bytes = 0
 
     with zipfile.ZipFile(zip_path, "r") as archive:
-        for info in archive.infolist():
+        infos = archive.infolist()
+        if len(infos) > max_files:
+            raise ValueError(f"ZIP archive exceeds maximum file count ({max_files}).")
+
+        # Pre-validate all entries before touching the destination tree.
+        plan: list[tuple[zipfile.ZipInfo, str, Path, int]] = []
+        seen_entries: set[str] = set()
+        declared_bytes = 0
+        for info in infos:
             unix_attr = info.external_attr >> 16
             unix_type = unix_attr & _POSIX_TYPE_MASK
             if unix_type == _POSIX_SYMLINK_TYPE:
@@ -264,55 +321,83 @@ def safe_extract_zip(
                 raise PathTraversalError(
                     f"ZIP archive contains unsupported special file entry: {info.filename!r}"
                 )
-
-            if info.is_dir():
-                if info.filename in (".", "./"):
-                    continue
-                target_dir = resolve_within(dest_dir, info.filename)
-                target_dir.mkdir(parents=True, exist_ok=True)
+            if info.is_dir() and info.filename in (".", "./"):
                 continue
 
-            file_count += 1
-            if file_count > max_files:
-                raise ValueError(f"ZIP archive exceeds maximum file count ({max_files}).")
-            if info.file_size < 0 or total_bytes + info.file_size > max_total_bytes:
-                raise ValueError(
-                    f"ZIP archive exceeds maximum decompressed size ({max_total_bytes} bytes)."
-                )
+            normalized = normalize_rel_path(info.filename)
+            folded = normalized.casefold()
+            if folded in seen_entries:
+                raise ValueError(f"ZIP archive contains duplicate entry: {info.filename!r}")
+            seen_entries.add(folded)
 
-            target_file = resolve_within(dest_dir, info.filename)
-            target_file.parent.mkdir(parents=True, exist_ok=True)
+            if not info.is_dir():
+                if info.file_size < 0 or declared_bytes + info.file_size > max_total_bytes:
+                    raise ValueError(
+                        f"ZIP archive exceeds maximum decompressed size ({max_total_bytes} bytes)."
+                    )
+                declared_bytes += info.file_size
 
-            tmp_path: Path | None = None
-            try:
-                with (
-                    archive.open(info, "r") as src,
-                    tempfile.NamedTemporaryFile(
-                        mode="wb",
-                        dir=target_file.parent,
-                        prefix=f".{target_file.name}.",
-                        suffix=".tmp",
-                        delete=False,
-                    ) as dst,
-                ):
-                    tmp_path = Path(dst.name)
-                    while chunk := src.read(HASH_CHUNK_SIZE):
-                        total_bytes += len(chunk)
-                        if total_bytes > max_total_bytes:
-                            raise ValueError(
-                                "ZIP archive exceeds maximum decompressed size "
-                                f"({max_total_bytes} bytes)."
-                            )
-                        dst.write(chunk)
-                if os.name == "posix" and (unix_attr & stat.S_IXUSR):
-                    os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
-                os.replace(tmp_path, target_file)
-            except BaseException:
-                if tmp_path is not None:
-                    _unlink_quietly(tmp_path)
-                raise
+            candidate = resolve_within(resolved_dest, normalized, reject_symlinks=True)
+            plan.append((info, normalized, candidate, unix_attr))
 
-            extracted.append(target_file)
+        try:
+            for info, normalized, target, unix_attr in plan:
+                parts = normalized.split("/")
+                if info.is_dir():
+                    _ensure_dir_tracked(resolved_dest, parts, created_dirs)
+                    continue
+
+                parent_dir = _ensure_dir_tracked(resolved_dest, parts[:-1], created_dirs)
+                if has_symlink_component(resolved_dest, normalized):
+                    raise PathTraversalError(
+                        f"Destination path contains a symlink component: {info.filename!r}"
+                    )
+                if target.is_dir():
+                    raise PathTraversalError(
+                        f"Destination path is an existing directory: {info.filename!r}"
+                    )
+
+                existed_before = target.exists()
+                tmp_path: Path | None = None
+                try:
+                    with (
+                        archive.open(info, "r") as src,
+                        tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            dir=parent_dir,
+                            prefix=".ph-",
+                            suffix=".tmp",
+                            delete=False,
+                        ) as dst,
+                    ):
+                        tmp_path = Path(dst.name)
+                        while chunk := src.read(HASH_CHUNK_SIZE):
+                            total_bytes += len(chunk)
+                            if total_bytes > max_total_bytes:
+                                raise ValueError(
+                                    "ZIP archive exceeds maximum decompressed size "
+                                    f"({max_total_bytes} bytes)."
+                                )
+                            dst.write(chunk)
+                    if os.name == "posix" and (unix_attr & stat.S_IXUSR):
+                        os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+                    if has_symlink_component(resolved_dest, normalized):
+                        raise PathTraversalError(
+                            f"Destination path contains a symlink component: {info.filename!r}"
+                        )
+                    os.replace(tmp_path, target)
+                    tmp_path = None
+                except BaseException:
+                    if tmp_path is not None:
+                        unlink_quietly(tmp_path)
+                    raise
+
+                if not existed_before:
+                    created_files.append(target)
+                extracted.append(target)
+        except BaseException:
+            _rollback_extracted(created_files, created_dirs)
+            raise
 
     return extracted
 
@@ -327,9 +412,11 @@ __all__ = [
     "async_write_json",
     "atomic_write_bytes",
     "atomic_write_json",
+    "is_valid_sha256",
     "read_json",
     "safe_extract_zip",
     "sha256_bytes",
     "sha256_file",
+    "unlink_quietly",
     "verify_sha256",
 ]

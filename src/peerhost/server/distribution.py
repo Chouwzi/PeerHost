@@ -22,22 +22,14 @@ import anyio
 
 from peerhost import __version__
 from peerhost.shared.files import HASH_CHUNK_SIZE, StatCache
-from peerhost.shared.paths import PathTraversalError, normalize_rel_path, resolve_within
+from peerhost.shared.paths import (
+    PathTraversalError,
+    has_symlink_component,
+    normalize_rel_path,
+    resolve_within,
+)
 from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, DistributionPolicy
 from peerhost.shared.protocol import ClientManifestFileEntry, ClientManifestResponse
-
-
-def _has_symlink_component(resolved_anchor: Path, normalized_rel: str) -> bool:
-    """Return ``True`` if any component under ``resolved_anchor`` is a symlink."""
-    current = resolved_anchor
-    for segment in normalized_rel.split("/"):
-        current = current / segment
-        try:
-            if current.is_symlink():
-                return True
-        except OSError:
-            return True
-    return False
 
 
 class ClientDistributionStore:
@@ -123,14 +115,40 @@ class ClientDistributionStore:
 
         return None
 
-    @staticmethod
-    def _resolve_regular_file(anchor_dir: Path, relative_path: str) -> tuple[Path, str] | None:
-        if anchor_dir.is_symlink() or not anchor_dir.is_dir():
+    def open_file(self, file_path: str) -> tuple[Path, int] | None:
+        """Resolve ``file_path`` and return ``(resolved_path, size_bytes)``, or ``None``."""
+        resolved = self.resolve_file(file_path)
+        if resolved is None:
             return None
         try:
+            size = resolved.stat().st_size
+        except OSError:
+            return None
+        return resolved, size
+
+    def _resolve_anchor_dir(self, anchor_dir: Path) -> Path | None:
+        try:
+            rel_anchor = anchor_dir.relative_to(self._repo_root).as_posix()
+            if rel_anchor != "." and has_symlink_component(self._repo_root, rel_anchor):
+                return None
+            if anchor_dir.is_symlink() or not anchor_dir.is_dir():
+                return None
             resolved_anchor = anchor_dir.resolve()
+        except (ValueError, OSError):
+            return None
+        if not resolved_anchor.is_relative_to(self._repo_root):
+            return None
+        return resolved_anchor
+
+    def _resolve_regular_file(
+        self, anchor_dir: Path, relative_path: str
+    ) -> tuple[Path, str] | None:
+        resolved_anchor = self._resolve_anchor_dir(anchor_dir)
+        if resolved_anchor is None:
+            return None
+        try:
             normalized_inner = normalize_rel_path(relative_path)
-            if _has_symlink_component(resolved_anchor, normalized_inner):
+            if has_symlink_component(resolved_anchor, normalized_inner):
                 return None
             resolved = resolve_within(resolved_anchor, normalized_inner)
             if resolved.is_symlink() or not resolved.is_file():
@@ -148,9 +166,9 @@ class ClientDistributionStore:
         candidates: list[str] = list(self._single_files.keys())
 
         for prefix, source_dir in self._python_trees:
-            if source_dir.is_symlink() or not source_dir.is_dir():
+            resolved_tree = self._resolve_anchor_dir(source_dir)
+            if resolved_tree is None:
                 continue
-            resolved_tree = source_dir.resolve()
             for current_dir, dirnames, filenames in os.walk(resolved_tree, followlinks=False):
                 current_path = Path(current_dir)
                 dirnames[:] = sorted(

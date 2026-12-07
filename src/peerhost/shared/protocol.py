@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import urllib.parse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from peerhost.shared.paths import normalize_rel_path, validate_safe_identifier
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 # --- Backward-compatible HTTP route constants (covers all 11 active endpoints) ---
 ROUTE_WORLD_SESSION: str = "/world/session"
@@ -72,6 +75,13 @@ class SessionStatusResponse(BaseModel):
 
     is_locked: bool
     host_id: str | None = None
+
+    @field_validator("host_id")
+    @classmethod
+    def _reject_control_chars(cls, value: str | None) -> str | None:
+        if value is not None and _CONTROL_CHAR_RE.search(value):
+            raise ValueError("Invalid host_id: contains forbidden control characters.")
+        return value
 
 
 class ManifestFileEntry(BaseModel):
@@ -145,14 +155,6 @@ class ClientManifestResponse(BaseModel):
     files: list[ClientManifestFileEntry]
 
 
-class ErrorResponse(BaseModel):
-    """Standard JSON error envelope returned by the Coordinator Server."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    detail: str
-
-
 def encode_url_path(relative_path: str) -> str:
     """Validate, normalize, and percent-encode a relative path for URL path segments."""
     return urllib.parse.quote(normalize_rel_path(relative_path), safe="/")
@@ -162,7 +164,6 @@ __all__ = [
     "API_KEY_HEADER",
     "ClientManifestFileEntry",
     "ClientManifestResponse",
-    "ErrorResponse",
     "FILE_HASH_HEADER",
     "FileUploadResponse",
     "ManifestFileEntry",

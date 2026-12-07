@@ -32,17 +32,27 @@ from peerhost.launcher.updater import (
     UpdateError,
     install_requirements,
 )
-from peerhost.shared.paths import PathTraversalError
+from peerhost.shared.paths import (
+    PathTraversalError,
+    has_symlink_component,
+    sanitize_terminal_text,
+)
 
 logger = logging.getLogger(__name__)
 
 
+class SanitizingFormatter(logging.Formatter):
+    """Log formatter stripping ANSI/C0/C1 control sequences and flattening newlines."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return sanitize_terminal_text(super().format(record), allow_newlines=False)
+
+
 def _configure_logging(*, verbose: bool) -> None:
     level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="[Launcher] %(levelname)s: %(message)s",
-    )
+    handler = logging.StreamHandler()
+    handler.setFormatter(SanitizingFormatter("[Launcher] %(levelname)s: %(message)s"))
+    logging.basicConfig(level=level, handlers=[handler])
 
 
 def _configure_windows_utf8() -> None:
@@ -59,6 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="peerhost-launcher",
         description="Provision Java runtime, verify/update PeerHost client files, and launch.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--server-url",
@@ -258,6 +269,12 @@ def run_launcher(
             else:
                 logger.info("Client is up to date (manifest v%s).", result.version)
 
+        if has_symlink_component(config.base_dir, "client/client.py"):
+            logger.error(
+                "Refusing to execute symlinked client entrypoint: %s",
+                config.client_script,
+            )
+            return 1
         if not config.client_script.is_file():
             logger.error("Client entrypoint not found: %s", config.client_script)
             return 1
@@ -309,4 +326,4 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-__all__ = ["build_parser", "main", "run_launcher"]
+__all__ = ["SanitizingFormatter", "build_parser", "main", "run_launcher"]

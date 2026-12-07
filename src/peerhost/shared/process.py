@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import signal
 import threading
@@ -29,6 +30,36 @@ except ImportError:  # pragma: no cover - optional when client extra is not inst
 logger = logging.getLogger(__name__)
 
 CREATE_TIME_TOLERANCE_SECONDS: float = 1.0
+_JAVA_ENV_VARS: frozenset[str] = frozenset(
+    {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"}
+)
+
+
+def sanitized_subprocess_env(
+    *,
+    strip_java_opts: bool = False,
+    extra: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a child-process environment stripped of PeerHost secrets and tokens.
+
+    Removes every variable whose uppercased name starts with ``PEERHOST_`` or equals
+    ``TUNNEL_TOKEN``. When ``strip_java_opts=True``, also removes JVM option/classpath
+    injection variables (``JAVA_TOOL_OPTIONS``, ``_JAVA_OPTIONS``, ``JDK_JAVA_OPTIONS``,
+    ``CLASSPATH``). Overlays ``extra`` last when provided.
+    """
+    source = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    for key, value in source.items():
+        upper_key = key.upper()
+        if upper_key.startswith("PEERHOST_") or upper_key == "TUNNEL_TOKEN":
+            continue
+        if strip_java_opts and upper_key in _JAVA_ENV_VARS:
+            continue
+        cleaned[key] = value
+    if extra is not None:
+        cleaned.update(extra)
+    return cleaned
 
 
 def _terminate_pid_fallback(pid: int, timeout: float) -> None:
@@ -58,10 +89,10 @@ def _terminate_pid_fallback(pid: int, timeout: float) -> None:
 def terminate_process_tree(pid: int, *, timeout: float = 5.0) -> None:
     """Terminate ``pid`` and all descendant processes gracefully, then force-kill stragglers.
 
-    Ignores non-positive PIDs, already-exited processes, and access errors. Never
-    shells out to ``taskkill``.
+    Ignores boolean or non-positive PIDs, already-exited processes, and access
+    errors. Never shells out to ``taskkill``.
     """
-    if pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return
 
     wait_timeout = max(0.0, timeout)
@@ -99,28 +130,79 @@ def terminate_process_tree(pid: int, *, timeout: float = 5.0) -> None:
     _psutil.wait_procs(alive, timeout=min(max(0.5, wait_timeout), 3.0))
 
 
+def _emit_stream_line(raw: bytearray, on_line: Callable[[str], None]) -> None:
+    line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+    try:
+        on_line(line)
+    except Exception:
+        logger.debug("Stream line callback raised an exception.", exc_info=True)
+
+
 async def drain_stream(
     stream: asyncio.StreamReader | None,
     on_line: Callable[[str], None] | None = None,
+    *,
+    chunk_size: int = 8192,
+    max_line_bytes: int = 65536,
 ) -> None:
     """Continuously drain an async subprocess stream until EOF to prevent pipe deadlocks.
 
-    Callback errors are caught and logged at DEBUG so the pipe always continues
-    draining; ``asyncio.CancelledError`` propagates normally.
+    Reads fixed-size chunks via ``stream.read(chunk_size)`` so lines exceeding
+    ``StreamReader``'s internal limit never raise ``ValueError`` or stall draining.
+    Lines longer than ``max_line_bytes`` are truncated to ``max_line_bytes`` bytes
+    while remaining bytes up to the next ``\\n`` are discarded. Callback errors are
+    caught and logged at DEBUG; ``asyncio.CancelledError`` propagates normally.
     """
+    if isinstance(chunk_size, bool) or chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer.")
+    if isinstance(max_line_bytes, bool) or max_line_bytes <= 0:
+        raise ValueError("max_line_bytes must be a positive integer.")
     if stream is None:
         return
 
+    if on_line is None:
+        while await stream.read(chunk_size):
+            pass
+        return
+
+    buf = bytearray()
+    discarding = False
+
     while True:
-        raw_line = await stream.readline()
-        if not raw_line:
+        chunk = await stream.read(chunk_size)
+        if not chunk:
+            if buf or discarding:
+                _emit_stream_line(buf, on_line)
             break
-        if on_line is not None:
-            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            try:
-                on_line(line)
-            except Exception:
-                logger.debug("Stream line callback raised an exception.", exc_info=True)
+
+        view = memoryview(chunk)
+        pos = 0
+        chunk_len = len(chunk)
+        while pos < chunk_len:
+            nl_idx = chunk.find(b"\n", pos)
+            if nl_idx == -1:
+                if not discarding:
+                    segment = view[pos:]
+                    remaining = max_line_bytes - len(buf)
+                    if len(segment) <= remaining:
+                        buf.extend(segment)
+                    else:
+                        if remaining > 0:
+                            buf.extend(segment[:remaining])
+                        discarding = True
+                break
+
+            if not discarding:
+                segment = view[pos:nl_idx]
+                remaining = max_line_bytes - len(buf)
+                if len(segment) <= remaining:
+                    buf.extend(segment)
+                elif remaining > 0:
+                    buf.extend(segment[:remaining])
+            _emit_stream_line(buf, on_line)
+            buf.clear()
+            discarding = False
+            pos = nl_idx + 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +235,7 @@ class TrackedProcess:
             or pid <= 0
             or isinstance(create_time, bool)
             or not isinstance(create_time, (int, float))
+            or not math.isfinite(create_time)
             or not isinstance(exe_name, str)
             or not exe_name
         ):
@@ -196,7 +279,7 @@ class ProcessTracker:
         *,
         create_time_tolerance: float = CREATE_TIME_TOLERANCE_SECONDS,
     ) -> None:
-        if create_time_tolerance <= 0:
+        if not math.isfinite(create_time_tolerance) or create_time_tolerance <= 0:
             raise ValueError("create_time_tolerance must be positive.")
         self._state_file = state_file
         self._tolerance = create_time_tolerance
@@ -269,6 +352,8 @@ class ProcessTracker:
         resolved_create_time = (
             float(create_time) if create_time is not None else self._query_create_time(pid)
         )
+        if not math.isfinite(resolved_create_time):
+            raise ValueError("Process create_time must be a finite number.")
         entry = TrackedProcess(
             name=name,
             pid=pid,
@@ -293,13 +378,21 @@ class ProcessTracker:
 
     def is_running(self, entry: TrackedProcess) -> bool:
         """Return ``True`` only if ``entry.pid`` is alive and matches ``create_time`` and name."""
-        if entry.pid <= 0 or entry.create_time <= 0.0 or _psutil is None:
+        if (
+            isinstance(entry.pid, bool)
+            or entry.pid <= 0
+            or not math.isfinite(entry.create_time)
+            or entry.create_time <= 0.0
+            or _psutil is None
+        ):
             return False
         try:
             proc = _psutil.Process(entry.pid)
             if proc.status() == _psutil.STATUS_ZOMBIE:
                 return False
             actual_create_time = proc.create_time()
+            if not math.isfinite(actual_create_time):
+                return False
             if abs(actual_create_time - entry.create_time) >= self._tolerance:
                 return False
             return _exe_names_match(proc.name(), entry.exe_name)
@@ -307,7 +400,7 @@ class ProcessTracker:
             return False
 
     def cleanup_orphans(self, *, timeout: float = 5.0) -> list[TrackedProcess]:
-        """Terminate verified orphaned processes from previous runs and clear state."""
+        """Terminate verified orphaned processes from previous runs and drop inspected entries."""
         with self._lock:
             entries = list(self._processes.values())
 
@@ -327,8 +420,13 @@ class ProcessTracker:
                 terminated.append(entry)
 
         with self._lock:
-            self._processes.clear()
-            self._persist_locked()
+            changed = False
+            for entry in entries:
+                if self._processes.get(entry.name) is entry:
+                    del self._processes[entry.name]
+                    changed = True
+            if changed:
+                self._persist_locked()
 
         return terminated
 
@@ -338,5 +436,6 @@ __all__ = [
     "ProcessTracker",
     "TrackedProcess",
     "drain_stream",
+    "sanitized_subprocess_env",
     "terminate_process_tree",
 ]

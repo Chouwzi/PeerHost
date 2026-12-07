@@ -31,6 +31,8 @@ from rich.progress import (
 from rich.text import Text
 from rich.theme import Theme
 
+from peerhost.shared.paths import sanitize_terminal_text
+
 PEERHOST_THEME = Theme(
     {
         "info": "bold #FFFFFF on #61AD00",
@@ -47,16 +49,18 @@ PEERHOST_THEME = Theme(
 )
 
 
-def escape_markup(value: object) -> str:
-    """Escape untrusted values before interpolating them into Rich markup strings."""
-    return rich_escape(str(value))
+def escape_markup(value: object, *, allow_newlines: bool = True) -> str:
+    """Sanitize terminal escapes and escape Rich markup in untrusted values."""
+    sanitized = sanitize_terminal_text(str(value), allow_newlines=allow_newlines)
+    return rich_escape(sanitized)
 
 
 class PeerHostRichHandler(RichHandler):
     """Rich logging handler applying readable tinted styles to warnings and errors."""
 
     def render_message(self, record: logging.LogRecord, message: str) -> ConsoleRenderable:
-        rendered = super().render_message(record, message)
+        safe_message = sanitize_terminal_text(message, allow_newlines=False)
+        rendered = super().render_message(record, safe_message)
         if isinstance(rendered, Text):
             if record.levelno >= logging.ERROR:
                 rendered.style = "#FF7878"
@@ -81,7 +85,7 @@ class RichProgressSink:
 
     def on_phase(self, name: str, total: int) -> None:
         """Start or replace a named transfer progress bar."""
-        safe_name = escape_markup(name)
+        safe_name = escape_markup(name, allow_newlines=False)
         if self._progress is None:
             self._progress = Progress(
                 SpinnerColumn(),
@@ -118,7 +122,8 @@ class RichProgressSink:
         if self._progress is None or not self._tasks:
             return
         task_id = next(reversed(self._tasks.values()))
-        safe_filename = escape_markup(Path(path).name)
+        clean_path = sanitize_terminal_text(path, allow_newlines=False)
+        safe_filename = escape_markup(Path(clean_path).name, allow_newlines=False)
         self._progress.update(task_id, filename=safe_filename)
         if bytes_delta > 0:
             self._progress.advance(task_id, advance=bytes_delta)
@@ -194,8 +199,8 @@ class ClientUI:
     def render_banner(self, host_id: str, *, server_url: str = "") -> None:
         """Render the PeerHost startup banner with all dynamic values markup-escaped."""
         ascii_art = _format_ascii_title("PeerHost")
-        safe_art = escape_markup(ascii_art)
-        safe_host = escape_markup(host_id)
+        safe_art = escape_markup(ascii_art, allow_newlines=True)
+        safe_host = escape_markup(host_id, allow_newlines=False)
         lines = [
             f"[bold cyan]{safe_art}[/bold cyan]",
             "[bold green]Hybrid P2P • Distributed Cloud Infrastructure[/bold green]",
@@ -204,7 +209,7 @@ class ClientUI:
             f"[bold yellow]Host Identity:[/bold yellow] [bold white]{safe_host}[/bold white]",
         ]
         if server_url:
-            safe_url = escape_markup(server_url)
+            safe_url = escape_markup(server_url, allow_newlines=False)
             lines.append(
                 f"[bold yellow]Coordinator:[/bold yellow] [bold white]{safe_url}[/bold white]"
             )
@@ -221,7 +226,7 @@ class ClientUI:
     @contextmanager
     def status(self, message: str, *, spinner: str = "dots") -> Iterator[Any]:
         """Display a transient status spinner with an escaped message."""
-        label = f"[bold cyan]{escape_markup(message)}[/bold cyan]"
+        label = f"[bold cyan]{escape_markup(message, allow_newlines=False)}[/bold cyan]"
         with self.console.status(label, spinner=spinner) as st:
             yield st
 

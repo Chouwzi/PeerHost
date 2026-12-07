@@ -99,6 +99,9 @@ class ClientApp:
                 sync_concurrency=settings.sync_concurrency,
                 upload_debounce_seconds=settings.upload_debounce_seconds,
                 upload_max_retries=settings.upload_max_retries,
+                allow_world_cloudflared=settings.allow_world_cloudflared,
+                max_download_bytes=settings.max_download_bytes,
+                max_manifest_entries=settings.max_manifest_entries,
                 logger=self._ui.get_logger("peerhost.client.sync"),
             )
         )
@@ -143,9 +146,12 @@ class ClientApp:
         if self._tunnel_manager is None:
             self._tunnel_manager = ClientTunnelManager(
                 self._settings.watch_dir,
+                runtime_dir=self._settings.runtime_dir,
                 tunnel_token=self._settings.tunnel_token,
                 config_file=self._settings.tunnel_config_file,
                 origincert_file=self._settings.tunnel_origincert_file,
+                allow_world_cloudflared=self._settings.allow_world_cloudflared,
+                cloudflared_sha256=self._settings.cloudflared_sha256,
                 process_tracker=self._process_tracker,
                 debug=self._settings.debug,
                 logger=self._ui.get_logger("peerhost.client.tunnel"),
@@ -217,14 +223,14 @@ class ClientApp:
     # --- ClientContext lifecycle methods ---
 
     async def initialize_environment(self) -> None:
-        """Fetch Coordinator config, sync ``cloudflared`` if missing, start Participant tunnel."""
+        """Fetch Coordinator config, sync ``cloudflared`` if opted in, start Participant tunnel."""
         _, tunnel_manager = self._ensure_managers()
         await anyio.to_thread.run_sync(
             lambda: self._settings.watch_dir.mkdir(parents=True, exist_ok=True)
         )
 
         config = await self._refresh_world_config()
-        if not tunnel_manager.has_cloudflared():
+        if not tunnel_manager.has_cloudflared() and self._settings.allow_world_cloudflared:
             self._log.info("[Init] cloudflared binary not found; running priority sync...")
             try:
                 await self._sync_engine.sync_priority(["cloudflared-tunnel/*"], config=config)
@@ -289,12 +295,19 @@ class ClientApp:
             self._log.warning("[Session] Failed to claim session: %s", exc)
             return False
 
-        self._active_token = claimed.token
+        cleaned_token = claimed.token.strip()
+        if not cleaned_token or any(
+            ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in cleaned_token
+        ):
+            self._log.error("[Session] Coordinator returned an invalid session token.")
+            return False
+
+        self._active_token = cleaned_token
         self._heartbeat_interval = claimed.heartbeat_interval
         self._lock_timeout = claimed.lock_timeout
         try:
-            await anyio.to_thread.run_sync(self._token_store.save, claimed.token)
-        except OSError as exc:
+            await anyio.to_thread.run_sync(self._token_store.save, cleaned_token)
+        except (OSError, ValueError) as exc:
             self._log.warning("[Session] Unable to persist session token file: %s", exc)
 
         self._log.info(
@@ -604,6 +617,11 @@ class ClientApp:
         if self._game_server is not None:
             self._game_server.force_kill_sync()
 
+    def force_kill_tunnels_sync(self) -> None:
+        """Emergency synchronous tunnel process-tree kill used by Win32 console-close handler."""
+        if self._tunnel_manager is not None:
+            self._tunnel_manager.force_kill_all_sync()
+
     # --- Interactive command loop ---
 
     async def handle_command(self, raw_line: str) -> str:
@@ -631,7 +649,10 @@ class ClientApp:
                 return "Usage: mc <command>"
             if self._game_server is None or not self._game_server.is_running():
                 return "Game server is not currently running."
-            sent = await self._game_server.send_command(arg)
+            try:
+                sent = await self._game_server.send_command(arg)
+            except ValueError as exc:
+                return f"Invalid server command: {exc}"
             return f"Sent command to server: {arg}" if sent else "Failed to send command."
         return f"Unknown command: {cmd}. Type 'help' for options."
 
@@ -735,6 +756,12 @@ def _install_win32_close_handler(
 
     handler_type = winfunctype(ctypes.c_bool, ctypes.c_uint)
 
+    def _emergency_kill() -> None:
+        try:
+            app.force_kill_game_server_sync()
+        finally:
+            app.force_kill_tunnels_sync()
+
     def _handler(ctrl_type: int) -> bool:
         if ctrl_type != ctrl_close_event:
             return False
@@ -743,9 +770,9 @@ def _install_win32_close_handler(
                 future = asyncio.run_coroutine_threadsafe(app.stop(), loop)
                 future.result(timeout=6.0)
             except Exception:
-                app.force_kill_game_server_sync()
+                _emergency_kill()
         else:
-            app.force_kill_game_server_sync()
+            _emergency_kill()
         return True
 
     callback = handler_type(_handler)

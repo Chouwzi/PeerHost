@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 import re
 import socket
-import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -17,11 +16,18 @@ from typing import Any
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from peerhost.shared.files import read_json
-from peerhost.shared.paths import default_repo_root, validate_safe_identifier
+from peerhost.shared.files import is_valid_sha256, read_json
+from peerhost.shared.paths import (
+    default_repo_root,
+    validate_safe_identifier,
+    validate_server_url,
+)
 
-_LOCALHOST_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
-_CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+DEFAULT_MAX_DOWNLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_MAX_MANIFEST_ENTRIES: int = 100_000
+DEFAULT_MAX_MANIFEST_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _DISALLOWED_HOST_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -49,46 +55,20 @@ def default_host_id() -> str:
     return validate_safe_identifier(truncated, name="host_id")
 
 
-def validate_server_url(url: str, *, allow_insecure_http: bool = False) -> str:
-    """Normalize and validate the Coordinator Server base URL.
-
-    Enforces ``https://`` by default. Permits ``http://`` only for loopback hosts
-    (``localhost``, ``127.0.0.1``, ``[::1]``) or when ``allow_insecure_http=True``.
-    Always strips trailing slashes.
-    """
-    if not isinstance(url, str):
-        raise ValueError("server_url must be a string.")
-    cleaned = url.strip().rstrip("/")
-    if not cleaned:
+def _validate_safe_watch_dir(resolved_watch: Path) -> None:
+    """Reject overly broad ``watch_dir`` roots (filesystem root or exact user ``$HOME``)."""
+    if resolved_watch == resolved_watch.parent:
         raise ValueError(
-            "server_url must not be empty. Configure PEERHOST_SERVER_URL or client/settings.json."
+            f"Refusing unsafe watch_dir pointing to filesystem root: {resolved_watch}"
         )
-    if _CONTROL_OR_SPACE_RE.search(cleaned):
-        raise ValueError("server_url must not contain whitespace or control characters.")
-
-    parsed = urllib.parse.urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ValueError(f"Unsupported server_url scheme {parsed.scheme!r}; use 'https'.")
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("server_url must not embed userinfo credentials.")
-    if parsed.query or parsed.fragment:
-        raise ValueError("server_url must not contain query parameters or fragments.")
-
-    hostname = parsed.hostname
-    if not hostname:
-        raise ValueError("server_url must include a valid hostname.")
-
-    # Triggers ValueError on out-of-range or non-numeric ports (e.g. :abc or :99999).
-    _ = parsed.port
-
-    if scheme == "http" and not allow_insecure_http and hostname.lower() not in _LOCALHOST_HOSTS:
+    try:
+        resolved_home = Path.home().resolve()
+    except (RuntimeError, OSError):
+        resolved_home = None
+    if resolved_home is not None and resolved_watch == resolved_home:
         raise ValueError(
-            "Insecure 'http://' server_url is rejected for non-localhost hosts. "
-            "Use 'https://' or set PEERHOST_ALLOW_INSECURE_HTTP=true explicitly."
+            f"Refusing unsafe watch_dir pointing to user home directory: {resolved_watch}"
         )
-
-    return cleaned
 
 
 class ClientSettings(BaseSettings):
@@ -108,6 +88,7 @@ class ClientSettings(BaseSettings):
     )
     api_key: str = Field(
         default="",
+        repr=False,
         description="Optional shared API key sent via the X-API-Key request header.",
     )
     host_id: str = Field(
@@ -148,6 +129,21 @@ class ClientSettings(BaseSettings):
         le=64,
         description="Maximum concurrent file uploads or downloads.",
     )
+    max_download_bytes: int = Field(
+        default=DEFAULT_MAX_DOWNLOAD_BYTES,
+        ge=1,
+        description="Hard per-file byte limit enforced while streaming World file downloads.",
+    )
+    max_manifest_entries: int = Field(
+        default=DEFAULT_MAX_MANIFEST_ENTRIES,
+        ge=1,
+        description="Maximum number of file entries accepted in a World manifest response.",
+    )
+    max_manifest_bytes: int = Field(
+        default=DEFAULT_MAX_MANIFEST_BYTES,
+        ge=1,
+        description="Maximum JSON body size in bytes accepted for World manifest responses.",
+    )
     participant_poll_interval: float = Field(
         default=2.0,
         gt=0,
@@ -183,8 +179,23 @@ class ClientSettings(BaseSettings):
         ),
     )
 
+    allow_world_cloudflared: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in allowing execution (and POSIX chmod +x) of a cloudflared binary "
+            "synced inside watch_dir/cloudflared-tunnel."
+        ),
+    )
+    cloudflared_sha256: str | None = Field(
+        default=None,
+        description=(
+            "Optional pinned 64-character hexadecimal SHA-256 digest required before spawning "
+            "cloudflared."
+        ),
+    )
     tunnel_token: str = Field(
         default="",
+        repr=False,
         description="Optional Cloudflare tunnel token passed via TUNNEL_TOKEN env var for Hosts.",
     )
     tunnel_config_file: Path | None = Field(
@@ -213,9 +224,25 @@ class ClientSettings(BaseSettings):
         if not isinstance(value, str):
             raise ValueError("Secret setting must be a string.")
         stripped = value.strip()
-        if any(ch in stripped for ch in ("\x00", "\r", "\n")):
+        if _CONTROL_CHAR_RE.search(stripped):
             raise ValueError("Secret setting must not contain control characters.")
         return stripped
+
+    @field_validator("cloudflared_sha256", mode="before")
+    @classmethod
+    def _validate_cloudflared_sha256(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("cloudflared_sha256 must be a string.")
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if not is_valid_sha256(cleaned):
+            raise ValueError(
+                "cloudflared_sha256 must be a 64-character hexadecimal SHA-256 digest."
+            )
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_url_and_resolve_paths(self) -> ClientSettings:
@@ -231,6 +258,15 @@ class ClientSettings(BaseSettings):
                 return expanded.resolve()
             return (resolved_base / expanded).resolve()
 
+        def _anchor_unresolved(path: Path) -> Path:
+            expanded = path.expanduser()
+            if expanded.is_absolute():
+                return Path(os.path.abspath(expanded))
+            return Path(os.path.abspath(resolved_base / expanded))
+
+        resolved_watch = _resolve_rel(self.watch_dir)
+        _validate_safe_watch_dir(resolved_watch)
+
         runtime_explicit = (
             "runtime_dir" in self.model_fields_set or "PEERHOST_RUNTIME_DIR" in os.environ
         )
@@ -242,16 +278,20 @@ class ClientSettings(BaseSettings):
 
         object.__setattr__(self, "server_url", validated_url)
         object.__setattr__(self, "base_dir", resolved_base)
-        object.__setattr__(self, "watch_dir", _resolve_rel(self.watch_dir))
+        object.__setattr__(self, "watch_dir", resolved_watch)
         object.__setattr__(self, "cache_dir", _resolve_rel(self.cache_dir))
         object.__setattr__(self, "runtime_dir", resolved_runtime)
         if self.tunnel_config_file is not None:
-            object.__setattr__(self, "tunnel_config_file", _resolve_rel(self.tunnel_config_file))
+            object.__setattr__(
+                self,
+                "tunnel_config_file",
+                _anchor_unresolved(self.tunnel_config_file),
+            )
         if self.tunnel_origincert_file is not None:
             object.__setattr__(
                 self,
                 "tunnel_origincert_file",
-                _resolve_rel(self.tunnel_origincert_file),
+                _anchor_unresolved(self.tunnel_origincert_file),
             )
         return self
 
@@ -311,7 +351,9 @@ class ClientSettings(BaseSettings):
             env_key = f"{prefix}{field_name.upper()}"
             if field_name in overrides and overrides[field_name] is not None:
                 merged[field_name] = overrides[field_name]
-            elif env_key in os.environ:
+            elif env_key in os.environ and (
+                field_name != "cloudflared_sha256" or os.environ[env_key].strip()
+            ):
                 # Defer to BaseSettings environment parsing (handles bool/int/float/Path).
                 continue
             elif field_name in raw_file_data and raw_file_data[field_name] is not None:
@@ -324,6 +366,9 @@ class ClientSettings(BaseSettings):
 
 
 __all__ = [
+    "DEFAULT_MAX_DOWNLOAD_BYTES",
+    "DEFAULT_MAX_MANIFEST_BYTES",
+    "DEFAULT_MAX_MANIFEST_ENTRIES",
     "ClientSettings",
     "default_client_base_dir",
     "default_host_id",

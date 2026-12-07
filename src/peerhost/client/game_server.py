@@ -30,16 +30,38 @@ from typing import Any
 
 import anyio
 
-from peerhost.shared.paths import executable_name, normalize_rel_path, resolve_within
-from peerhost.shared.process import ProcessTracker, drain_stream, terminate_process_tree
+from peerhost.shared.paths import (
+    executable_name,
+    resolve_within,
+    sanitize_terminal_text,
+)
+from peerhost.shared.paths import (
+    validate_jvm_memory as shared_validate_jvm_memory,
+)
+from peerhost.shared.paths import (
+    validate_server_jar as shared_validate_server_jar,
+)
+from peerhost.shared.process import (
+    ProcessTracker,
+    drain_stream,
+    sanitized_subprocess_env,
+    terminate_process_tree,
+)
 from peerhost.shared.protocol import WorldSyncConfigResponse
 
 _default_logger = logging.getLogger(__name__)
 
 _WIN_CREATE_NO_WINDOW = 0x08000000
-_MEMORY_SPEC_RE = re.compile(r"^[0-9]+[MGmg]$")
-_SHELL_METACHAR_RE = re.compile(r"[;&|`$><\r\n\x00(){}]")
+_MAX_LEGACY_COMMAND_LENGTH = 4096
+_MAX_LEGACY_COMMAND_TOKENS = 64
+_MAX_GC_THREADS = 128
+_SHELL_METACHAR_RE = re.compile(r"[;&|`$><(){}\x00-\x08\x0a-\x1f\x7f-\x9f]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ALLOWED_JAVA_EXECUTABLES: frozenset[str] = frozenset({"java", "java.exe"})
+_WORLD_SAVED_LOG_RE = re.compile(
+    r"^(?:\[\d{2}:\d{2}:\d{2}\]\s+)?\[[^\]]*Server thread/INFO\]"
+    r"(?:\s+\[[^\]]+\])?:\s+(?:ThreadedAnvilChunkStorage:\s+)?All dimensions are saved$"
+)
 
 # Static allowlisted JVM flags (excludes -javaagent, -agentlib, -XX:OnError, -cp, etc.).
 _ALLOWED_STATIC_JVM_FLAGS: frozenset[str] = frozenset(
@@ -61,11 +83,11 @@ _ALLOWED_STATIC_JVM_FLAGS: frozenset[str] = frozenset(
 )
 
 _ALLOWED_PARAM_JVM_FLAG_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^-Xm[sx][0-9]+[MGmg]$"),
+    re.compile(r"^-Xm[sx][1-9][0-9]{0,5}[MGmg]$"),
     re.compile(r"^-XX:MaxGCPauseMillis=[0-9]{1,5}$"),
     re.compile(r"^-XX:G1NewSizePercent=[0-9]{1,3}$"),
     re.compile(r"^-XX:G1MaxNewSizePercent=[0-9]{1,3}$"),
-    re.compile(r"^-XX:G1HeapRegionSize=[0-9]+[MGmg]$"),
+    re.compile(r"^-XX:G1HeapRegionSize=[1-9][0-9]{0,3}[MGmg]$"),
     re.compile(r"^-XX:G1ReservePercent=[0-9]{1,3}$"),
     re.compile(r"^-XX:G1HeapWastePercent=[0-9]{1,3}$"),
     re.compile(r"^-XX:G1MixedGCCountTarget=[0-9]{1,3}$"),
@@ -74,8 +96,8 @@ _ALLOWED_PARAM_JVM_FLAG_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"^-XX:G1RSetUpdatingPauseTimePercent=[0-9]{1,3}$"),
     re.compile(r"^-XX:SurvivorRatio=[0-9]{1,3}$"),
     re.compile(r"^-XX:MaxTenuringThreshold=[0-9]{1,3}$"),
-    re.compile(r"^-XX:ConcGCThreads=[0-9]{1,3}$"),
-    re.compile(r"^-XX:ParallelGCThreads=[0-9]{1,3}$"),
+    re.compile(r"^-XX:ConcGCThreads=[1-9][0-9]{0,2}$"),
+    re.compile(r"^-XX:ParallelGCThreads=[1-9][0-9]{0,2}$"),
 )
 
 _ALLOWED_SERVER_ARGS: frozenset[str] = frozenset({"nogui", "--nogui"})
@@ -86,63 +108,45 @@ class CommandValidationError(ValueError):
     """Raised when a JVM memory value, server JAR path, or legacy command fails validation."""
 
 
+def _memory_spec_to_megabytes(normalized_spec: str) -> int:
+    amount = int(normalized_spec[:-1])
+    return amount * 1024 if normalized_spec.endswith("G") else amount
+
+
 def validate_memory_spec(spec: str, *, field_name: str = "memory") -> str:
     """Validate a JVM heap memory specification (e.g. ``'4G'``, ``'2048M'``)."""
-    if not isinstance(spec, str):
-        raise CommandValidationError(f"Invalid {field_name}: must be a string.")
-    cleaned = spec.strip()
-    if _MEMORY_SPEC_RE.fullmatch(cleaned) is None or int(cleaned[:-1]) <= 0:
-        raise CommandValidationError(
-            f"Invalid {field_name} {spec!r}: expected positive integer followed by M or G."
-        )
-    return cleaned.upper()
+    try:
+        return shared_validate_jvm_memory(spec, field_name=field_name)
+    except ValueError as exc:
+        raise CommandValidationError(str(exc)) from exc
 
 
 def validate_server_jar(world_dir: Path, server_jar: str) -> str:
     """Validate that ``server_jar`` resolves strictly inside ``world_dir`` as a ``.jar`` path.
 
-    Rejects control characters and leading ``@`` / ``-`` (both before and after path
-    normalization) to block OpenJDK ``@argfile`` expansion and CLI option injection.
+    Delegates normalization and bare ``.jar`` / control-character / leading ``@`` or ``-``
+    checks to :func:`peerhost.shared.paths.validate_server_jar`, and rejects symlinks
+    beneath ``world_dir`` via :func:`resolve_within`.
     """
-    if not isinstance(server_jar, str):
-        raise CommandValidationError("server_jar must be a non-empty relative path.")
-    if any(ch in server_jar for ch in ("\x00", "\r", "\n")):
-        raise CommandValidationError(
-            f"Unsafe server_jar path {server_jar!r}: contains forbidden control characters."
-        )
-    cleaned = server_jar.strip()
-    if not cleaned:
-        raise CommandValidationError("server_jar must be a non-empty relative path.")
-    if cleaned.startswith(("@", "-")):
-        raise CommandValidationError(
-            f"Unsafe server_jar path {server_jar!r}: must not start with '@' or '-'."
-        )
     try:
-        normalized = normalize_rel_path(cleaned)
-        if normalized.startswith(("@", "-")):
-            raise CommandValidationError(
-                f"Unsafe server_jar path {server_jar!r}: must not start with '@' or '-'."
-            )
-        resolve_within(world_dir, normalized)
-    except CommandValidationError:
-        raise
+        normalized = shared_validate_server_jar(server_jar)
+        resolve_within(world_dir, normalized, reject_symlinks=True)
     except ValueError as exc:
         raise CommandValidationError(f"Unsafe server_jar path {server_jar!r}: {exc}") from exc
-    if not normalized.casefold().endswith(".jar"):
-        raise CommandValidationError(f"Invalid server_jar {server_jar!r}: must end with '.jar'.")
     return normalized
 
 
 def is_allowed_jvm_flag(flag: str) -> bool:
     """Return ``True`` if ``flag`` matches the strict allowlist of safe JVM flags."""
-    if flag.startswith("@"):
+    if not isinstance(flag, str) or flag.startswith("@") or _CONTROL_CHAR_RE.search(flag):
         return False
     if flag in _ALLOWED_STATIC_JVM_FLAGS:
         return True
     for pattern in _ALLOWED_PARAM_JVM_FLAG_RES:
         if pattern.fullmatch(flag) is not None:
-            if flag.startswith(("-Xms", "-Xmx")):
-                return int(flag[4:-1]) > 0
+            if flag.startswith(("-XX:ConcGCThreads=", "-XX:ParallelGCThreads=")):
+                threads = int(flag.split("=", 1)[1])
+                return 1 <= threads <= _MAX_GC_THREADS
             return True
     return False
 
@@ -160,6 +164,10 @@ def _parse_legacy_start_command(
     world_dir: Path,
     java_executable: str,
 ) -> list[str]:
+    if len(raw_command) > _MAX_LEGACY_COMMAND_LENGTH:
+        raise CommandValidationError(
+            f"Legacy start_command exceeds maximum length ({_MAX_LEGACY_COMMAND_LENGTH} chars)."
+        )
     if _SHELL_METACHAR_RE.search(raw_command):
         raise CommandValidationError(
             "Legacy start_command contains disallowed shell metacharacters."
@@ -173,6 +181,10 @@ def _parse_legacy_start_command(
         tokens = [tok.strip('"') for tok in tokens]
     if not tokens:
         raise CommandValidationError("Legacy start_command must not be empty.")
+    if len(tokens) > _MAX_LEGACY_COMMAND_TOKENS:
+        raise CommandValidationError(
+            f"Legacy start_command exceeds maximum token count ({_MAX_LEGACY_COMMAND_TOKENS})."
+        )
 
     exe_name = Path(tokens[0]).name.casefold()
     if exe_name not in _ALLOWED_JAVA_EXECUTABLES:
@@ -183,6 +195,8 @@ def _parse_legacy_start_command(
     validated_args: list[str] = [java_executable]
     saw_jar = False
     saw_disable_argfiles = False
+    last_xms: str | None = None
+    last_xmx: str | None = None
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
@@ -214,6 +228,10 @@ def _parse_legacy_start_command(
                 raise CommandValidationError(
                     f"Disallowed JVM flag in legacy start_command: {tok!r}."
                 )
+            if tok.startswith("-Xms"):
+                last_xms = tok[4:].upper()
+            elif tok.startswith("-Xmx"):
+                last_xmx = tok[4:].upper()
             validated_args.append(tok)
         else:
             if tok not in _ALLOWED_SERVER_ARGS:
@@ -225,6 +243,14 @@ def _parse_legacy_start_command(
 
     if not saw_jar:
         raise CommandValidationError("Legacy start_command must specify '-jar <server.jar>'.")
+    if (
+        last_xms is not None
+        and last_xmx is not None
+        and _memory_spec_to_megabytes(last_xms) > _memory_spec_to_megabytes(last_xmx)
+    ):
+        raise CommandValidationError(
+            f"Legacy start_command -Xms{last_xms} must not exceed -Xmx{last_xmx}."
+        )
     return _ensure_no_argfile_tokens(validated_args)
 
 
@@ -246,7 +272,7 @@ def build_java_command(
     shell-metacharacter rejection, ``java`` allowlist, flag allowlist, and
     :func:`resolve_within` on the JAR path).
     """
-    if not java_executable or any(ch in java_executable for ch in ("\x00", "\r", "\n")):
+    if not java_executable or _CONTROL_CHAR_RE.search(java_executable):
         raise CommandValidationError("Invalid java executable path.")
 
     if allow_legacy_start_command and config.start_command and config.start_command.strip():
@@ -254,6 +280,10 @@ def build_java_command(
 
     min_mem = validate_memory_spec(config.jvm_min_memory, field_name="jvm_min_memory")
     max_mem = validate_memory_spec(config.jvm_max_memory, field_name="jvm_max_memory")
+    if _memory_spec_to_megabytes(min_mem) > _memory_spec_to_megabytes(max_mem):
+        raise CommandValidationError(
+            f"jvm_min_memory ({min_mem}) must not exceed jvm_max_memory ({max_mem})."
+        )
     jar_rel = validate_server_jar(world_dir, config.server_jar)
 
     safe_flags: list[str] = []
@@ -287,6 +317,7 @@ async def verify_java_executable(java_path: str, *, timeout: float = 10.0) -> bo
             "-version",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=sanitized_subprocess_env(strip_java_opts=True),
             **kwargs,
         )
     except OSError:
@@ -433,6 +464,7 @@ class GameServerManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE,
+            env=sanitized_subprocess_env(strip_java_opts=True),
             **kwargs,
         )
         self._process = proc
@@ -481,6 +513,7 @@ class GameServerManager:
         self._log.info("[GameServer] Stopping Minecraft server (PID: %s)...", proc.pid)
         try:
             if proc.returncode is None:
+                self.world_saved.clear()
                 if proc.stdin is not None:
                     with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
                         proc.stdin.write(b"stop\n")
@@ -548,13 +581,18 @@ class GameServerManager:
         if self._on_log_line is not None:
             self._on_log_line(stripped, False)
 
-        if "Done" in stripped and "For help, type" in stripped and not self.server_ready.is_set():
+        clean_line = sanitize_terminal_text(stripped, allow_newlines=False).strip()
+        if (
+            "Done" in clean_line
+            and "For help, type" in clean_line
+            and not self.server_ready.is_set()
+        ):
             self.server_ready.set()
             self._log.info("[GameServer] Minecraft server is ready for connections.")
             if self._on_ready is not None:
                 self._on_ready()
 
-        if "All dimensions are saved" in stripped:
+        if _WORLD_SAVED_LOG_RE.match(clean_line) is not None:
             self.world_saved.set()
 
     def _handle_stderr_line(self, line: str) -> None:

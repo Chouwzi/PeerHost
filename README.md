@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-1.0.0-blue?style=flat-square" alt="Version" /></a>
+  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-blue?style=flat-square" alt="Version" /></a>
   <img src="https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/framework-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/tunnels-Cloudflare-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Tunnels" />
@@ -24,7 +24,7 @@
 
 **PeerHost** is a distributed, hybrid peer-to-peer (P2P) hosting infrastructure engineered to eliminate the high cost of dedicated 24/7 game servers. By decoupling session coordination from heavy game server execution, PeerHost allows any authorized player in a community to dynamically claim the **Host** role, synchronize **World** state in real time, and route player traffic securely via **Cloudflare Tunnels** without port forwarding or public IP exposure.
 
-Core domain terminology is maintained in [GLOSSARY.md](GLOSSARY.md), and architectural decisions are recorded in [`docs/adr/`](docs/adr/0001-src-deep-module-architecture.md).
+Core domain terminology is maintained in [GLOSSARY.md](GLOSSARY.md), architectural decisions are recorded in [`docs/adr/`](docs/adr/0001-src-deep-module-architecture.md), and release history (including the `v1.0.0` → `v2.0.0` migration guide) is tracked in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -174,7 +174,7 @@ cp app/settings.example.json app/settings.json
 cp client/settings.example.json client/settings.json
 ```
 
-Generate cryptographically strong values for `PEERHOST_SECRET_KEY` (minimum **32 characters**, server fails fast on startup if missing, short, or a placeholder) and `PEERHOST_API_KEY`:
+Generate cryptographically strong values for `PEERHOST_SECRET_KEY` (minimum **32 characters**) and `PEERHOST_API_KEY` (minimum **24 characters**); the server fails fast on startup if either is missing, too short, or matches a placeholder value (whenever `PEERHOST_REQUIRE_API_KEY=true` or `PEERHOST_API_KEY` is non-empty):
 
 ```bash
 openssl rand -hex 32
@@ -220,8 +220,14 @@ PeerHost uses two distinct Cloudflare Tunnels:
 
 Download `cloudflared` for your OS from [Cloudflare Releases](https://github.com/cloudflare/cloudflared/releases).
 
+**Client `cloudflared` resolution priority** (symlinks are rejected; optionally pin a 64-hex SHA-256 digest via `PEERHOST_CLOUDFLARED_SHA256`):
+1. Explicit `cloudflared_path` override (constructor argument)
+2. Local `runtime_dir` (`PEERHOST_RUNTIME_DIR`, default `./runtime`)
+3. System `PATH` (binaries inside `world_dir` are ignored unless opted in)
+4. World-synced `world_dir/cloudflared-tunnel/` — **disabled by default** (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`, including POSIX `chmod +x` gating)
+
 > [!IMPORTANT]
-> **Do NOT place `cert.pem`, `config.yaml`, `*.key`, or `<tunnel-uuid>.json` inside `app/storage/world_data/`.**
+> **Do NOT place `cert.pem`, `config.yaml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*`, or `<tunnel-uuid>.json` inside `app/storage/world_data/`.**
 > The server's `SyncPolicy` blocks host credential files from manifests and downloads so anonymous callers and **Participants** can never retrieve tunnel credentials.
 > - **Active Hosts**: Provision a narrow-scoped per-tunnel token and supply it only to authorized Hosts via **`PEERHOST_TUNNEL_TOKEN`** (passed to `cloudflared` via environment variable, never leaked in process args) or store a local tunnel config **outside** `world_dir`.
 > - **Participants**: Only need the `cloudflared` binary to run a local TCP access listener — no origin certificate or host credentials required.
@@ -282,13 +288,20 @@ Environment variables use the `PEERHOST_` prefix and override JSON template defa
 | Variable / Key | Scope | Description | Example / Default |
 | :--- | :--- | :--- | :--- |
 | `PEERHOST_SECRET_KEY` | Server | **Required.** JWT HS256 signing secret (min 32 chars; fail-fast if empty/placeholder). | `openssl rand -hex 32` |
-| `PEERHOST_API_KEY` | Server / Client / Launcher | Shared API key sent in the `X-API-Key` header (required on server by default). | `openssl rand -hex 32` |
+| `PEERHOST_API_KEY` | Server / Client / Launcher | Shared API key sent in `X-API-Key` (required on server by default; min **24 chars** + placeholder rejection). | `openssl rand -hex 32` |
 | `PEERHOST_ALGORITHM` (`algorithm`) | Server | JWT signing algorithm (pinned to `HS256`). | `HS256` |
 | `heartbeat_interval` | Server | Active host heartbeat interval (seconds). | `2` (template) / `10` (model default) |
 | `lock_timeout` | Server | Session lease lock expiration window (seconds; must exceed `heartbeat_interval`). | `7` (template) / `60` (model default) |
 | `mirror_sync` | Server | Mirror cloud world state (prune stale local files outside `user_safe`). | `true` (template) / `false` (model default) |
 | `PEERHOST_MAX_UPLOAD_BYTES` | Server | Maximum single-file streaming upload size (bytes; HTTP 413 if exceeded). | `536870912` (512 MiB) |
-| `jvm_min_memory` / `jvm_max_memory` / `server_jar` | Server | Structured Java memory &amp; jar settings validated against safe patterns. | `4G` / `4G` / `server.jar` |
+| `PEERHOST_MAX_CONCURRENT_CONNECTIONS` | Server | Maximum concurrent HTTP connections passed to Uvicorn (`limit_concurrency`). | `256` |
+| `PEERHOST_MAX_CONCURRENT_UPLOADS` | Server | Semaphore cap on simultaneous in-flight file upload streams. | `16` |
+| `PEERHOST_UPLOAD_CHUNK_TIMEOUT_SECONDS` | Server | Per-chunk idle timeout for streaming uploads (seconds; HTTP 408 on stall). | `60.0` |
+| `PEERHOST_MAX_WORLD_BYTES` | Server | Optional aggregate world storage quota in bytes (HTTP 507 when exceeded). | Unset (unlimited) |
+| `PEERHOST_MAX_WORLD_FILES` | Server | Optional aggregate world file-count quota (HTTP 507 when exceeded). | Unset (unlimited) |
+| `PEERHOST_TRUSTED_PROXY_IPS` | Server | Comma-separated or JSON list of trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` when `PEERHOST_TRUSTED_PROXY_HEADERS=true`. | `127.0.0.1,::1` |
+| `PEERHOST_TRUST_CF_CONNECTING_IP` | Server | Opt-in trust for `CF-Connecting-IP` headers arriving from a trusted proxy. | `false` |
+| `jvm_min_memory` / `jvm_max_memory` / `server_jar` | Server | Structured Java memory &amp; jar settings validated against safe patterns (`--disable-@files` applied). | `4G` / `4G` / `server.jar` |
 | `tunnel_name` | Server | Validated Cloudflare tunnel name (flags / leading `-` rejected). | `PeerHost` |
 | `game_hostname` | Server | Public hostname for Minecraft connection routing. | `mc.example.com` |
 | `game_local_port` | Server | Client local loopback port (`1–65535`) for Minecraft TCP access. | `2812` |
@@ -296,6 +309,11 @@ Environment variables use the `PEERHOST_` prefix and override JSON template defa
 | `PEERHOST_SERVER_URL` (`server_url`) | Client / Launcher | Base HTTPS URL of the Coordinator Server (no trailing slash). | `https://your-peerhost-server.example.com` |
 | `PEERHOST_HOST_ID` (`host_id`) | Client | Safe peer identifier (`[A-Za-z0-9._-]`). | `""` (prompt / hostname) |
 | `PEERHOST_WATCH_DIR` (`watch_dir`) | Client | Local world directory synchronized with the server. | `./world` |
+| `PEERHOST_ALLOW_WORLD_CLOUDFLARED` | Client | Opt-in allowance to execute (and `chmod +x`) a `cloudflared` binary synced under `watch_dir/cloudflared-tunnel/`. | `false` |
+| `PEERHOST_CLOUDFLARED_SHA256` | Client | Optional 64-hex SHA-256 digest verified before spawning `cloudflared`. | `""` (unset) |
+| `PEERHOST_MAX_DOWNLOAD_BYTES` | Client | Maximum single-file mid-stream download size cap (bytes). | `536870912` (512 MiB) |
+| `PEERHOST_MAX_MANIFEST_ENTRIES` | Client | Maximum number of file entries accepted in a world manifest. | `100000` |
+| `PEERHOST_MAX_MANIFEST_BYTES` | Client | Maximum JSON payload size accepted for a world manifest (bytes). | `16777216` (16 MiB) |
 | `PEERHOST_TUNNEL_TOKEN` | Client (Host only) | Scoped Cloudflare tunnel run token for authorized Hosts. | `""` (unset) |
 | `PEERHOST_DEBUG` (`debug`) | Client | Enable verbose debug logging (never logs raw tokens). | `false` |
 
@@ -362,6 +380,7 @@ PeerHost/
 ├── pyproject.toml                    # PEP 621 metadata, extras, scripts, tool configs
 ├── .env.example                      # Environment variable template (no real secrets)
 ├── requirements.txt                  # Synced server runtime dependencies
+├── CHANGELOG.md                      # Release history & v1.0.0 → v2.0.0 migration guide
 ├── CONTRIBUTING.md                   # Gitflow workflow & contributor guide
 ├── GLOSSARY.md                       # Canonical PeerHost domain glossary
 └── LICENSE.md                        # MIT License

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-1.0.0-blue?style=flat-square" alt="Version" /></a>
+  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-blue?style=flat-square" alt="Version" /></a>
   <img src="https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/framework-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/tunnels-Cloudflare-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Tunnels" />
@@ -24,7 +24,7 @@
 
 **PeerHost** là hệ thống hạ tầng hosting Minecraft phân tán dạng P2P kết hợp Đám mây, được thiết kế nhằm xóa bỏ chi phí đắt đỏ của các VPS game server 24/7. Bằng cách tách biệt nhiệm vụ điều phối session khỏi việc thực thi game server nặng, PeerHost cho phép bất kỳ người chơi được cấp quyền nào trong cộng đồng tự động nhận quyền làm **Host**, đồng bộ thế giới (**World**) theo thời gian thực và định tuyến lưu lượng truy cập an toàn qua **Cloudflare Tunnels** mà không cần Mở Port (Port Forwarding) hay công khai IP cá nhân.
 
-Thuật ngữ miền chuẩn được duy trì tại [GLOSSARY.md](GLOSSARY.md) và các quyết định kiến trúc được ghi nhận tại [`docs/adr/`](docs/adr/0001-src-deep-module-architecture.md).
+Thuật ngữ miền chuẩn được duy trì tại [GLOSSARY.md](GLOSSARY.md), các quyết định kiến trúc được ghi nhận tại [`docs/adr/`](docs/adr/0001-src-deep-module-architecture.md) và lịch sử phát hành (kèm hướng dẫn nâng cấp `v1.0.0` → `v2.0.0`) được theo dõi tại [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -174,7 +174,7 @@ cp app/settings.example.json app/settings.json
 cp client/settings.example.json client/settings.json
 ```
 
-Tạo khóa ngẫu nhiên an toàn cho `PEERHOST_SECRET_KEY` (tối thiểu **32 ký tự**; server sẽ dừng ngay khi khởi động — fail-fast — nếu để trống, quá ngắn hoặc dùng chuỗi giữ chỗ) và `PEERHOST_API_KEY`:
+Tạo khóa ngẫu nhiên an toàn cho `PEERHOST_SECRET_KEY` (tối thiểu **32 ký tự**) và `PEERHOST_API_KEY` (tối thiểu **24 ký tự**); server sẽ dừng ngay khi khởi động (**fail-fast**) nếu thiếu, quá ngắn hoặc trùng chuỗi giữ chỗ (khi `PEERHOST_REQUIRE_API_KEY=true` hoặc `PEERHOST_API_KEY` khác rỗng):
 
 ```bash
 openssl rand -hex 32
@@ -220,8 +220,14 @@ PeerHost sử dụng 2 Cloudflare Tunnels riêng biệt:
 
 Tải `cloudflared` tương ứng hệ điều hành từ [Cloudflare Releases](https://github.com/cloudflare/cloudflared/releases).
 
+**Thứ tự ưu tiên tìm `cloudflared` trên Client** (từ chối symlink; có thể ghim mã băm SHA-256 64 ký tự hex qua `PEERHOST_CLOUDFLARED_SHA256`):
+1. Tham số tường minh `cloudflared_path` (truyền vào constructor)
+2. Thư mục `runtime_dir` cục bộ (`PEERHOST_RUNTIME_DIR`, mặc định `./runtime`)
+3. Biến `PATH` hệ thống (bỏ qua file nằm trong `world_dir` trừ khi chủ động bật)
+4. `world_dir/cloudflared-tunnel/` đồng bộ từ world — **tắt mặc định** (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`, đồng thời chặn `chmod +x` trên POSIX)
+
 > [!IMPORTANT]
-> **KHÔNG đặt `cert.pem`, `config.yaml`, `*.key` hoặc `<tunnel-uuid>.json` bên trong `app/storage/world_data/`.**
+> **KHÔNG đặt `cert.pem`, `config.yaml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*` hoặc `<tunnel-uuid>.json` bên trong `app/storage/world_data/`.**
 > `SyncPolicy` của server chặn các file thông tin xác thực tunnel khỏi manifest và API tải file để người gọi ẩn danh hoặc **Participant** không thể truy cập khóa tunnel.
 > - **Host hoạt động**: Cấp token giới hạn phạm vi theo từng tunnel và chỉ truyền cho máy Host được phép qua **`PEERHOST_TUNNEL_TOKEN`** (truyền vào `cloudflared` qua biến môi trường, không lộ trên tham số dòng lệnh) hoặc lưu cấu hình tunnel cục bộ **bên ngoài** `world_dir`.
 > - **Participant**: Chỉ cần file thực thi `cloudflared` để mở TCP listener cục bộ — không cần chứng chỉ gốc hay khóa Host.
@@ -282,13 +288,20 @@ Biến môi trường dùng tiền tố `PEERHOST_` và ghi đè giá trị mặ
 | Biến / Key | Phạm vi | Mô tả | Ví dụ / Mặc định |
 | :--- | :--- | :--- | :--- |
 | `PEERHOST_SECRET_KEY` | Server | **Bắt buộc.** Khóa ký JWT HS256 (tối thiểu 32 ký tự; fail-fast nếu rỗng/giữ chỗ). | `openssl rand -hex 32` |
-| `PEERHOST_API_KEY` | Server / Client / Launcher | Khóa API dùng chung gửi qua header `X-API-Key` (mặc định bắt buộc trên server). | `openssl rand -hex 32` |
+| `PEERHOST_API_KEY` | Server / Client / Launcher | Khóa API dùng chung gửi qua `X-API-Key` (mặc định bắt buộc trên server; tối thiểu **24 ký tự** + từ chối chuỗi giữ chỗ). | `openssl rand -hex 32` |
 | `PEERHOST_ALGORITHM` (`algorithm`) | Server | Thuật toán ký JWT (cố định `HS256`). | `HS256` |
 | `heartbeat_interval` | Server | Chu kỳ phát tín hiệu sống của Host (giây). | `2` (template) / `10` (mặc định model) |
 | `lock_timeout` | Server | Thời gian hết hạn lease lock (giây; phải lớn hơn `heartbeat_interval`). | `7` (template) / `60` (mặc định model) |
 | `mirror_sync` | Server | Phản chiếu dữ liệu world (xóa file cục bộ thừa ngoài `user_safe`). | `true` (template) / `false` (mặc định model) |
 | `PEERHOST_MAX_UPLOAD_BYTES` | Server | Giới hạn dung lượng mỗi file upload streaming (byte; HTTP 413 nếu vượt). | `536870912` (512 MiB) |
-| `jvm_min_memory` / `jvm_max_memory` / `server_jar` | Server | Tham số bộ nhớ Java &amp; file jar có cấu trúc, kiểm tra chặt chẽ. | `4G` / `4G` / `server.jar` |
+| `PEERHOST_MAX_CONCURRENT_CONNECTIONS` | Server | Số kết nối HTTP đồng thời tối đa truyền cho Uvicorn (`limit_concurrency`). | `256` |
+| `PEERHOST_MAX_CONCURRENT_UPLOADS` | Server | Giới hạn semaphore cho số luồng upload file chạy đồng thời. | `16` |
+| `PEERHOST_UPLOAD_CHUNK_TIMEOUT_SECONDS` | Server | Thời gian chờ tối đa giữa các chunk upload streaming (giây; HTTP 408 khi treo). | `60.0` |
+| `PEERHOST_MAX_WORLD_BYTES` | Server | Hạn mức tổng dung lượng world tùy chọn tính theo byte (HTTP 507 khi vượt). | Chưa đặt (không giới hạn) |
+| `PEERHOST_MAX_WORLD_FILES` | Server | Hạn mức tổng số lượng file world tùy chọn (HTTP 507 khi vượt). | Chưa đặt (không giới hạn) |
+| `PEERHOST_TRUSTED_PROXY_IPS` | Server | Danh sách IP/CIDR proxy tin cậy (phân cách bằng dấu phẩy hoặc mảng JSON) được phép gửi `X-Forwarded-For` khi `PEERHOST_TRUSTED_PROXY_HEADERS=true`. | `127.0.0.1,::1` |
+| `PEERHOST_TRUST_CF_CONNECTING_IP` | Server | Bật tin cậy header `CF-Connecting-IP` khi request đến từ proxy tin cậy. | `false` |
+| `jvm_min_memory` / `jvm_max_memory` / `server_jar` | Server | Tham số bộ nhớ Java &amp; file jar có cấu trúc, kiểm tra chặt chẽ (bật `--disable-@files`). | `4G` / `4G` / `server.jar` |
 | `tunnel_name` | Server | Tên Cloudflare tunnel hợp lệ (từ chối cờ bắt đầu bằng `-`). | `PeerHost` |
 | `game_hostname` | Server | Tên miền công khai định tuyến kết nối Minecraft. | `mc.example.com` |
 | `game_local_port` | Server | Cổng loopback cục bộ (`1–65535`) cho client kết nối Minecraft. | `2812` |
@@ -296,6 +309,11 @@ Biến môi trường dùng tiền tố `PEERHOST_` và ghi đè giá trị mặ
 | `PEERHOST_SERVER_URL` (`server_url`) | Client / Launcher | URL HTTPS gốc của Coordinator Server (không có `/` ở cuối). | `https://your-peerhost-server.example.com` |
 | `PEERHOST_HOST_ID` (`host_id`) | Client | Định danh người chơi hợp lệ (`[A-Za-z0-9._-]`). | `""` (nhập tay / hostname) |
 | `PEERHOST_WATCH_DIR` (`watch_dir`) | Client | Thư mục world cục bộ được đồng bộ với server. | `./world` |
+| `PEERHOST_ALLOW_WORLD_CLOUDFLARED` | Client | Cho phép (tùy chọn) thực thi và `chmod +x` file `cloudflared` đồng bộ trong `watch_dir/cloudflared-tunnel/`. | `false` |
+| `PEERHOST_CLOUDFLARED_SHA256` | Client | Mã băm SHA-256 64 ký tự hex tùy chọn dùng kiểm tra trước khi chạy `cloudflared`. | `""` (chưa đặt) |
+| `PEERHOST_MAX_DOWNLOAD_BYTES` | Client | Giới hạn dung lượng tối đa khi tải từng file dạng streaming (byte). | `536870912` (512 MiB) |
+| `PEERHOST_MAX_MANIFEST_ENTRIES` | Client | Số lượng mục file tối đa được chấp nhận trong world manifest. | `100000` |
+| `PEERHOST_MAX_MANIFEST_BYTES` | Client | Dung lượng payload JSON tối đa được chấp nhận cho world manifest (byte). | `16777216` (16 MiB) |
 | `PEERHOST_TUNNEL_TOKEN` | Client (chỉ Host) | Token chạy Cloudflare tunnel phân quyền cho Host hợp lệ. | `""` (chưa đặt) |
 | `PEERHOST_DEBUG` (`debug`) | Client | Bật log debug chi tiết (không bao giờ ghi raw token). | `false` |
 
@@ -362,6 +380,7 @@ PeerHost/
 ├── pyproject.toml                    # Metadata PEP 621, extras, scripts, cấu hình công cụ QA
 ├── .env.example                      # Mẫu biến môi trường (không chứa khóa thật)
 ├── requirements.txt                  # Phụ thuộc runtime server đã đồng bộ
+├── CHANGELOG.md                      # Lịch sử phát hành & hướng dẫn nâng cấp v1.0.0 → v2.0.0
 ├── CONTRIBUTING.md                   # Quy trình Gitflow & hướng dẫn đóng góp
 ├── GLOSSARY.md                       # Từ điển thuật ngữ miền chuẩn PeerHost
 └── LICENSE.md                        # Giấy phép MIT

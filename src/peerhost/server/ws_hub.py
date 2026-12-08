@@ -1,0 +1,2235 @@
+"""WebSocket control hub for ``WS /world/ws/control``, failover, ``/handoff``, and console relay.
+
+Security & operational guarantees (v3 amendments #6, #7, #8):
+- Rejects any WebSocket upgrade carrying an ``Origin`` header (pre-accept).
+- Rejects query-string secret parameters (``api_key``, ``token``, ``secret``,
+  ``auth``, ``authorization``) BEFORE calling ``websocket.accept()``.
+- Enforces bounded global (``64``) and per-IP pre-auth (``16``) connection caps.
+- Mandatory first-frame JSON auth (``5.0s`` timeout, ``<= 64 KiB``, ``extra="forbid"``).
+- Anti-eviction: an unprivileged Participant claiming ``host_id == <active_host>``
+  without proving active session ownership via ``session_token`` (``verified.subject == host_id``)
+  NEVER evicts the live Host socket (closed with code ``4009``).
+- Per-socket inbound rate limit (``30 msg/s``), ``64 KiB`` max frame size, and bounded
+  outbound per-client ``asyncio.Queue(maxsize=64)`` disconnecting slow consumers (``4010``).
+- Server-measured RTT exclusively from Coordinator ping/pong frames (client-supplied
+  ``pong.last_synced_rev`` is ignored to prevent score spoofing).
+- Serialized ``/handoff`` FSM with atomic ``session_store.force_release_and_bump_epoch()``
+  on any abort prior to ``TRANSFERRING`` so late-starting target Hosts are fenced.
+- Remote admin console relay validates commands (``<= 512 B``, single-line), checks
+  active Host socket epoch equality, enforces ``<= 64 KiB`` output & timeout, and emits
+  ``console_line`` strictly on ``channel="admin"``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hmac
+import json
+import logging
+import secrets
+import time
+from collections import deque
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal, Protocol
+
+import anyio
+from fastapi import WebSocket, WebSocketDisconnect
+from fastapi.responses import PlainTextResponse
+from pydantic import ValidationError
+
+from peerhost.server.auth import TokenService, VerifiedToken
+from peerhost.server.election import StandbyElection
+from peerhost.server.proxy import (
+    DEFAULT_LIMBO_SERVER,
+    AllocatedSlot,
+    NullProxyAdapter,
+    ProxyError,
+    ProxyPort,
+    SlotAllocator,
+    format_slot_name,
+)
+from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.session_store import (
+    EpochStaleError,
+    SessionStore,
+    SessionUnauthorizedError,
+)
+from peerhost.shared.paths import (
+    sanitize_terminal_text,
+    validate_console_command,
+    validate_safe_identifier,
+)
+from peerhost.shared.protocol import (
+    API_KEY_HEADER,
+    HandoffPhase,
+    HandoffStateResponse,
+    PeerRankEntry,
+    WsAuthMessage,
+    WsConsoleLogMessage,
+    WsConsoleResultMessage,
+    WsHandoffAckMessage,
+    WsMetricsMessage,
+    WsPongMessage,
+    WsReauthMessage,
+)
+
+logger = logging.getLogger(__name__)
+
+WS_MAX_CONNECTIONS: int = 64
+WS_MAX_PREAUTH_PER_IP: int = 16
+WS_MAX_POSTAUTH_PER_IP: int = 16
+WS_AUTH_TIMEOUT_SECONDS: float = 5.0
+WS_MAX_FRAME_BYTES: int = 65_536
+WS_INBOUND_RATE_LIMIT: int = 30
+WS_INBOUND_RATE_WINDOW_SECONDS: float = 1.0
+WS_OUTBOUND_QUEUE_SIZE: int = 64
+WS_CONSOLE_LOG_RATE_LIMIT: int = 20
+WS_CONSOLE_LOG_MAX_CHARS: int = 2048
+WS_CONSOLE_OUTPUT_MAX_BYTES: int = 65_536
+WS_SEND_TIMEOUT_SECONDS: float = 5.0
+WS_DEAD_HOST_LIMBO_MOVE_TIMEOUT_SECONDS: float = 5.0
+
+WS_DEFAULT_PING_INTERVAL_SECONDS: float = 1.0
+WS_DEFAULT_SUSPECT_SECONDS: float = 2.5
+WS_DEFAULT_DEAD_SECONDS: float = 5.0
+WS_DEFAULT_DISCONNECT_DEBOUNCE_SECONDS: float = 0.15
+WS_DEFAULT_FAILOVER_COOLDOWN_SECONDS: float = 60.0
+
+HANDOFF_DRAIN_TIMEOUT_SECONDS: float = 5.0
+HANDOFF_FLUSH_TIMEOUT_SECONDS: float = 15.0
+HANDOFF_PROMOTE_TIMEOUT_SECONDS: float = 30.0
+HANDOFF_TRANSFER_TIMEOUT_SECONDS: float = 10.0
+
+WS_QUERY_SECRET_PARAMS: frozenset[str] = frozenset(
+    {"api_key", "token", "secret", "auth", "authorization"}
+)
+
+WS_CLOSE_POLICY: int = 1008
+WS_CLOSE_MESSAGE_TOO_BIG: int = 1009
+WS_CLOSE_TRY_AGAIN_LATER: int = 1013
+WS_CLOSE_AUTH_FAILED: int = 4001
+WS_CLOSE_RATE_LIMITED: int = 4008
+WS_CLOSE_DUPLICATE_HOST: int = 4009
+WS_CLOSE_SLOW_CONSUMER: int = 4010
+WS_CLOSE_REPLACED: int = 4011
+
+
+class EventPublisher(Protocol):
+    """Structural interface matching ``EventBus.publish``."""
+
+    def publish(
+        self,
+        event: str,
+        data: Mapping[str, Any],
+        *,
+        channel: Literal["world", "admin"] = "world",
+        priority_peer_id: str | None = None,
+    ) -> int:
+        """Publish an event to the isolated SSE channel and return its sequence ID."""
+        ...
+
+
+class WsHubError(Exception):
+    """Base error raised by :class:`WsHub` operations."""
+
+
+class HandoffError(WsHubError):
+    """Base error for coordinated ``/handoff`` state machine failures."""
+
+
+class HandoffInProgressError(HandoffError):
+    """Raised when a second ``/handoff`` is requested while one is already running (409)."""
+
+
+class HandoffUnauthorizedError(HandoffError):
+    """Raised when a caller is neither the active Host nor a VPS Admin."""
+
+
+class HandoffConflictError(HandoffError):
+    """Raised when handoff preconditions cannot be satisfied (no active host or target)."""
+
+
+class ConsoleRelayError(WsHubError):
+    """Base error for admin-to-Host remote console command execution."""
+
+
+class ConsoleNoActiveHostError(ConsoleRelayError):
+    """Raised when no active Host control socket matches the current ``host_epoch``."""
+
+
+class ConsoleTimeoutError(ConsoleRelayError):
+    """Raised when the active Host does not return a console result before timeout."""
+
+
+def _utc_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON numeric constant {token!r} is forbidden.")
+
+
+def _parse_strict_json_object(raw_text: str) -> dict[str, Any]:
+    parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
+    if not isinstance(parsed, dict):
+        raise ValueError("WebSocket frame must decode to a JSON object.")
+    return parsed
+
+
+def _check_sliding_window(
+    timestamps: deque[float],
+    *,
+    now: float,
+    limit: int,
+    window_seconds: float,
+) -> bool:
+    cutoff = now - window_seconds
+    while timestamps and timestamps[0] <= cutoff:
+        timestamps.popleft()
+    if len(timestamps) >= limit:
+        return False
+    timestamps.append(now)
+    return True
+
+
+async def _reject_before_accept(
+    websocket: WebSocket,
+    *,
+    status_code: int,
+    close_code: int,
+    reason: str,
+) -> None:
+    """Reject a WebSocket handshake strictly prior to calling ``websocket.accept()``."""
+    scope = getattr(websocket, "scope", None)
+    extensions = scope.get("extensions") if isinstance(scope, Mapping) else None
+    if isinstance(extensions, Mapping) and "websocket.http.response" in extensions:
+        await websocket.send_denial_response(PlainTextResponse(reason, status_code=status_code))
+        return
+    await websocket.close(code=close_code, reason=reason)
+
+
+async def _safe_close(websocket: WebSocket, *, code: int, reason: str) -> None:
+    with contextlib.suppress(Exception):
+        await websocket.close(code=code, reason=reason)
+
+
+@dataclass(slots=True)
+class _PeerConnection:
+    host_id: str
+    client_ip: str
+    websocket: WebSocket
+    is_host: bool
+    host_epoch: int | None
+    session_jti: str | None
+    last_pong_at: float
+    queue: asyncio.Queue[dict[str, Any]]
+    ping_seq: int = 0
+    pending_pings: dict[int, float] = field(default_factory=dict)
+    inbound_timestamps: deque[float] = field(default_factory=deque)
+    console_log_timestamps: deque[float] = field(default_factory=deque)
+    suspect: bool = False
+    replaced: bool = False
+    closing: bool = False
+    postauth_counted: bool = False
+    writer_task: asyncio.Task[None] | None = None
+    reader_task: asyncio.Task[None] | None = None
+
+
+@dataclass(slots=True)
+class _PendingHandoffAck:
+    expected_host_id: str
+    expected_phase: HandoffPhase
+    future: asyncio.Future[WsHandoffAckMessage]
+    require_host_epoch: int | None = None
+
+
+class WsHub:
+    """Owns ``WS /world/ws/control`` peers, failover monitor, handoff FSM, and console relay."""
+
+    def __init__(
+        self,
+        session_store: SessionStore,
+        election: StandbyElection,
+        proxy: ProxyPort | None = None,
+        *,
+        event_bus: EventPublisher | None = None,
+        slot_allocator: SlotAllocator | None = None,
+        api_key: str = "",
+        require_api_key: bool = True,
+        auth_failure_limiter: RateLimiter | None = None,
+        get_head_rev: Callable[[], int] | None = None,
+        limbo_server: str = DEFAULT_LIMBO_SERVER,
+        max_connections: int = WS_MAX_CONNECTIONS,
+        max_preauth_per_ip: int = WS_MAX_PREAUTH_PER_IP,
+        max_postauth_per_ip: int = WS_MAX_POSTAUTH_PER_IP,
+        auth_timeout_seconds: float = WS_AUTH_TIMEOUT_SECONDS,
+        max_frame_bytes: int = WS_MAX_FRAME_BYTES,
+        inbound_rate_limit: int = WS_INBOUND_RATE_LIMIT,
+        inbound_rate_window_seconds: float = WS_INBOUND_RATE_WINDOW_SECONDS,
+        outbound_queue_size: int = WS_OUTBOUND_QUEUE_SIZE,
+        console_log_rate_limit: int = WS_CONSOLE_LOG_RATE_LIMIT,
+        ping_interval_seconds: float = WS_DEFAULT_PING_INTERVAL_SECONDS,
+        suspect_seconds: float = WS_DEFAULT_SUSPECT_SECONDS,
+        dead_seconds: float = WS_DEFAULT_DEAD_SECONDS,
+        disconnect_debounce_seconds: float = WS_DEFAULT_DISCONNECT_DEBOUNCE_SECONDS,
+        failover_cooldown_seconds: float = WS_DEFAULT_FAILOVER_COOLDOWN_SECONDS,
+        drain_timeout_seconds: float = HANDOFF_DRAIN_TIMEOUT_SECONDS,
+        flush_timeout_seconds: float = HANDOFF_FLUSH_TIMEOUT_SECONDS,
+        promote_timeout_seconds: float = HANDOFF_PROMOTE_TIMEOUT_SECONDS,
+        transfer_timeout_seconds: float = HANDOFF_TRANSFER_TIMEOUT_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if max_connections < 1:
+            raise ValueError("max_connections must be at least 1.")
+        if max_preauth_per_ip < 1:
+            raise ValueError("max_preauth_per_ip must be at least 1.")
+        if max_postauth_per_ip < 1:
+            raise ValueError("max_postauth_per_ip must be at least 1.")
+        if auth_timeout_seconds <= 0:
+            raise ValueError("auth_timeout_seconds must be positive.")
+        if max_frame_bytes < 256:
+            raise ValueError("max_frame_bytes must be at least 256.")
+        if inbound_rate_limit < 1 or inbound_rate_window_seconds <= 0:
+            raise ValueError("inbound rate limit settings must be positive.")
+        if outbound_queue_size < 1:
+            raise ValueError("outbound_queue_size must be at least 1.")
+        if ping_interval_seconds <= 0 or suspect_seconds <= 0 or dead_seconds <= suspect_seconds:
+            raise ValueError("Must satisfy 0 < ping_interval, 0 < suspect_seconds < dead_seconds.")
+        if disconnect_debounce_seconds < 0:
+            raise ValueError("disconnect_debounce_seconds must be non-negative.")
+
+        self._session_store = session_store
+        self._election = election
+        self._proxy: ProxyPort = (
+            proxy if proxy is not None else NullProxyAdapter(limbo_server=limbo_server)
+        )
+        self._event_bus = event_bus
+        self._slot_allocator = slot_allocator if slot_allocator is not None else SlotAllocator()
+        self._api_key = api_key
+        self._require_api_key = require_api_key
+        self._auth_failure_limiter = auth_failure_limiter
+        self._get_head_rev_cb = get_head_rev
+        self._limbo_server = validate_safe_identifier(limbo_server, name="limbo_server")
+
+        self._max_connections = max_connections
+        self._max_preauth_global = max(4, max_connections // 2)
+        self._max_preauth_per_ip = max_preauth_per_ip
+        self._max_postauth_per_ip = max_postauth_per_ip
+        self._auth_timeout_seconds = auth_timeout_seconds
+        self._max_frame_bytes = max_frame_bytes
+        self._inbound_rate_limit = inbound_rate_limit
+        self._inbound_rate_window_seconds = inbound_rate_window_seconds
+        self._outbound_queue_size = outbound_queue_size
+        self._console_log_rate_limit = console_log_rate_limit
+        self._ping_interval_seconds = ping_interval_seconds
+        self._suspect_seconds = suspect_seconds
+        self._dead_seconds = dead_seconds
+        self._disconnect_debounce_seconds = disconnect_debounce_seconds
+        self._failover_cooldown_seconds = failover_cooldown_seconds
+        self._drain_timeout_seconds = drain_timeout_seconds
+        self._flush_timeout_seconds = flush_timeout_seconds
+        self._promote_timeout_seconds = promote_timeout_seconds
+        self._transfer_timeout_seconds = transfer_timeout_seconds
+        self._clock = clock if clock is not None else time.monotonic
+
+        self._connections: dict[str, _PeerConnection] = {}
+        self._total_connections: int = 0
+        self._preauth_by_ip: dict[str, int] = {}
+        self._postauth_by_ip: dict[str, int] = {}
+        self._disconnect_timers: dict[str, asyncio.Task[None]] = {}
+        self._close_tasks: set[asyncio.Task[None]] = set()
+        self._pending_console: dict[
+            str, tuple[str, int, asyncio.Future[WsConsoleResultMessage]]
+        ] = {}
+        self._pending_handoff_ack: _PendingHandoffAck | None = None
+        self._auth_lock = asyncio.Lock()
+        self._handoff_lock = asyncio.Lock()
+        self._failover_lock = asyncio.Lock()
+        self._handoff_state = HandoffStateResponse(phase="IDLE")
+        self._monitor_task: asyncio.Task[None] | None = None
+
+    @property
+    def is_running(self) -> bool:
+        """Whether the background heartbeat monitor task is currently active."""
+        return self._monitor_task is not None and not self._monitor_task.done()
+
+    @property
+    def active_connection_count(self) -> int:
+        """Total number of live (pre-auth plus authenticated) WebSocket connections."""
+        return self._total_connections
+
+    @property
+    def handoff_state(self) -> HandoffStateResponse:
+        """Return a copy of the latest ``/handoff`` finite-state-machine snapshot."""
+        return self._handoff_state.model_copy()
+
+    @property
+    def slot_allocator(self) -> SlotAllocator:
+        """Dedicated loopback backend slot allocator."""
+        return self._slot_allocator
+
+    @property
+    def election(self) -> StandbyElection:
+        """Bound deterministic Standby election instance."""
+        return self._election
+
+    def connected_peer_ids(self) -> list[str]:
+        """Return authenticated peer ``host_id`` values in sorted order."""
+        return sorted(self._connections)
+
+    def is_connected(self, host_id: str) -> bool:
+        """Return ``True`` if ``host_id`` currently holds an active authenticated WS socket."""
+        return host_id in self._connections
+
+    def demote_host(
+        self,
+        host_id: str | None = None,
+        *,
+        expected_epoch: int | None = None,
+    ) -> None:
+        """Clear host privileges (``is_host``, ``host_epoch``, ``session_jti``) on WS sockets."""
+        if host_id is not None:
+            conn = self._connections.get(host_id)
+            if conn is not None and (expected_epoch is None or conn.host_epoch == expected_epoch):
+                conn.is_host = False
+                conn.host_epoch = None
+                conn.session_jti = None
+                conn.suspect = False
+            timer = self._disconnect_timers.pop(host_id, None)
+            if timer is not None and not timer.done():
+                timer.cancel()
+            return
+
+        for peer_id, conn in list(self._connections.items()):
+            if conn.is_host and (expected_epoch is None or conn.host_epoch == expected_epoch):
+                conn.is_host = False
+                conn.host_epoch = None
+                conn.session_jti = None
+                conn.suspect = False
+                timer = self._disconnect_timers.pop(peer_id, None)
+                if timer is not None and not timer.done():
+                    timer.cancel()
+        if expected_epoch is None:
+            for timer in list(self._disconnect_timers.values()):
+                if not timer.done():
+                    timer.cancel()
+            self._disconnect_timers.clear()
+
+    def _get_head_rev(self) -> int:
+        if self._get_head_rev_cb is None:
+            return 0
+        raw = self._get_head_rev_cb()
+        return max(0, int(raw))
+
+    def _publish(
+        self,
+        event: str,
+        data: Mapping[str, Any],
+        *,
+        channel: Literal["world", "admin"] = "world",
+        priority_peer_id: str | None = None,
+    ) -> int:
+        if self._event_bus is None:
+            return 0
+        return self._event_bus.publish(
+            event,
+            data,
+            channel=channel,
+            priority_peer_id=priority_peer_id,
+        )
+
+    def record_synced_rev(self, host_id: str, rev: int) -> None:
+        """Record a server-verified snapshot revision synced by ``host_id``."""
+        self._election.record_synced_rev(host_id, rev)
+
+    def rank_peers(
+        self,
+        *,
+        active_host_id: str | None = None,
+        head_rev: int | None = None,
+    ) -> list[PeerRankEntry]:
+        """Return deterministic peer rankings using current election state."""
+        resolved_head = self._get_head_rev() if head_rev is None else head_rev
+        return self._election.rank(active_host_id, resolved_head, now=self._clock())
+
+    async def register_host_slot(self, host_id: str, epoch: int) -> AllocatedSlot:
+        """Allocate and register a loopback proxy slot for ``(host_id, epoch)``."""
+        slot = self._slot_allocator.allocate(host_id, epoch)
+        try:
+            await self._proxy.register_server(slot.slot_name, slot.address)
+        except Exception:
+            self._slot_allocator.release(slot.slot_name)
+            raise
+        return slot
+
+    async def release_host_slot(self, host_id: str, epoch: int) -> None:
+        """Unregister the Gate proxy slot for ``(host_id, epoch)`` and free it in the pool."""
+        try:
+            slot_name = format_slot_name(host_id, epoch)
+        except ValueError as exc:
+            logger.warning("Unable to derive slot name for (%r, %d): %s", host_id, epoch, exc)
+            return
+        try:
+            await self._proxy.unregister_server(slot_name)
+        except ProxyError as exc:
+            logger.warning("Proxy unregister_server(%r) failed: %s", slot_name, exc)
+        self._slot_allocator.release(slot_name)
+
+    async def start(self) -> None:
+        """Start the periodic 1s heartbeat and suspect/dead failover monitor."""
+        if self.is_running:
+            return
+        self._monitor_task = asyncio.create_task(
+            self._monitor_loop(),
+            name="peerhost-ws-heartbeat",
+        )
+
+    async def stop(self) -> None:
+        """Stop the monitor loop, cancel debounce timers, and close all connected sockets."""
+        monitor = self._monitor_task
+        self._monitor_task = None
+        if monitor is not None and not monitor.done():
+            monitor.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await monitor
+
+        for timer in list(self._disconnect_timers.values()):
+            timer.cancel()
+        self._disconnect_timers.clear()
+
+        for _, _, future in list(self._pending_console.values()):
+            if not future.done():
+                future.set_exception(ConsoleNoActiveHostError("WebSocket hub shutting down."))
+        self._pending_console.clear()
+
+        if self._pending_handoff_ack is not None and not self._pending_handoff_ack.future.done():
+            self._pending_handoff_ack.future.set_result(
+                WsHandoffAckMessage(
+                    phase=self._pending_handoff_ack.expected_phase,
+                    ok=False,
+                    error="WebSocket hub shutting down.",
+                )
+            )
+
+        for conn in list(self._connections.values()):
+            conn.closing = True
+            conn.replaced = True
+            if conn.writer_task is not None and not conn.writer_task.done():
+                conn.writer_task.cancel()
+            await _safe_close(conn.websocket, code=1001, reason="Server shutting down.")
+
+        if self._close_tasks:
+            await asyncio.gather(*list(self._close_tasks), return_exceptions=True)
+            self._close_tasks.clear()
+
+    async def _monitor_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._ping_interval_seconds)
+            try:
+                await self.run_heartbeat_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error in WebSocket heartbeat monitor tick.")
+
+    def _schedule_close(self, conn: _PeerConnection, *, code: int, reason: str) -> None:
+        if conn.closing:
+            return
+        conn.closing = True
+        if conn.writer_task is not None and not conn.writer_task.done():
+            conn.writer_task.cancel()
+        if conn.reader_task is not None and not conn.reader_task.done():
+            conn.reader_task.cancel()
+
+        task = asyncio.create_task(_safe_close(conn.websocket, code=code, reason=reason))
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
+
+    def _enqueue(self, conn: _PeerConnection, payload: dict[str, Any]) -> bool:
+        if conn.closing:
+            return False
+        try:
+            conn.queue.put_nowait(payload)
+            return True
+        except asyncio.QueueFull:
+            logger.warning(
+                "Disconnecting slow WebSocket consumer %r (outbound queue full at %d).",
+                conn.host_id,
+                self._outbound_queue_size,
+            )
+            self._schedule_close(
+                conn,
+                code=WS_CLOSE_SLOW_CONSUMER,
+                reason="Outbound queue full (slow consumer).",
+            )
+            return False
+
+    def send_to_peer(self, host_id: str, payload: dict[str, Any]) -> bool:
+        """Enqueue a JSON frame for ``host_id`` without blocking; closes slow consumers."""
+        conn = self._connections.get(host_id)
+        if conn is None:
+            return False
+        return self._enqueue(conn, payload)
+
+    def broadcast(self, payload: dict[str, Any], *, exclude: str | None = None) -> int:
+        """Enqueue ``payload`` to every connected peer except ``exclude``."""
+        sent = 0
+        for host_id, conn in list(self._connections.items()):
+            if exclude is not None and host_id == exclude:
+                continue
+            if self._enqueue(conn, payload):
+                sent += 1
+        return sent
+
+    def _publish_ranking(self, active_host_id: str | None, head_rev: int) -> None:
+        ranked = self._election.rank(active_host_id, head_rev, now=self._clock())
+        standby_id = next((item.host_id for item in ranked if item.role == "standby"), None)
+        self._publish(
+            "standby_ranked",
+            {
+                "active_host_id": active_host_id,
+                "standby_host_id": standby_id,
+                "head_rev": head_rev,
+                "peers": [item.model_dump() for item in ranked],
+            },
+            channel="world",
+            priority_peer_id=standby_id,
+        )
+
+    @staticmethod
+    def _extract_client_ip(websocket: WebSocket, override: str | None) -> str:
+        if override and override.strip():
+            return override.strip()[:128]
+        client = getattr(websocket, "client", None)
+        host = getattr(client, "host", None)
+        if isinstance(host, str) and host.strip():
+            return host.strip()[:128]
+        return "unknown"
+
+    def _record_auth_failure(self, client_ip: str, *, revoked_jti: str | None = None) -> None:
+        if self._auth_failure_limiter is None:
+            return
+        if revoked_jti:
+            self._auth_failure_limiter.allow(f"revoked_jti:{revoked_jti}")
+        self._auth_failure_limiter.allow(f"auth_failure:{client_ip}")
+
+    async def handle_connection(
+        self,
+        websocket: WebSocket,
+        *,
+        client_ip: str | None = None,
+    ) -> None:
+        """Serve the full lifecycle of a single ``WS /world/ws/control`` connection."""
+        # Pre-accept guard 1: reject any browser Origin header (CSWSH prevention).
+        if "origin" in websocket.headers:
+            await _reject_before_accept(
+                websocket,
+                status_code=403,
+                close_code=WS_CLOSE_POLICY,
+                reason="Origin header is forbidden.",
+            )
+            return
+
+        # Pre-accept guard 2: reject ALL query-string parameters before accepting upgrade (SEC-30).
+        scope = getattr(websocket, "scope", None)
+        raw_query = scope.get("query_string", b"") if isinstance(scope, Mapping) else b""
+        if websocket.query_params or bool(raw_query):
+            await _reject_before_accept(
+                websocket,
+                status_code=403,
+                close_code=WS_CLOSE_POLICY,
+                reason="Query string parameters are forbidden.",
+            )
+            return
+
+        resolved_ip = self._extract_client_ip(websocket, client_ip)
+
+        # Pre-accept guard 3: global, global pre-auth, and per-IP pre-auth connection caps (SEC-03).
+        if self._total_connections >= self._max_connections:
+            await _reject_before_accept(
+                websocket,
+                status_code=503,
+                close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                reason="Server connection cap reached.",
+            )
+            return
+        total_preauth = sum(self._preauth_by_ip.values())
+        if total_preauth >= self._max_preauth_global:
+            await _reject_before_accept(
+                websocket,
+                status_code=503,
+                close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                reason="Server pre-auth connection cap reached.",
+            )
+            return
+        current_preauth = self._preauth_by_ip.get(resolved_ip, 0)
+        if current_preauth >= self._max_preauth_per_ip:
+            await _reject_before_accept(
+                websocket,
+                status_code=429,
+                close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                reason="Too many pending connections from IP.",
+            )
+            return
+
+        if self._auth_failure_limiter is not None:
+            allowed, _ = self._auth_failure_limiter.check(f"auth_failure:{resolved_ip}")
+            if not allowed:
+                await _reject_before_accept(
+                    websocket,
+                    status_code=429,
+                    close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                    reason="Too many authentication failures.",
+                )
+                return
+
+        self._total_connections += 1
+        self._preauth_by_ip[resolved_ip] = current_preauth + 1
+        preauth_active = True
+        conn: _PeerConnection | None = None
+
+        try:
+            await websocket.accept()
+            conn = await self._authenticate_first_frame(websocket, resolved_ip)
+            self._decrement_preauth(resolved_ip)
+            preauth_active = False
+
+            if conn is None:
+                return
+
+            conn.reader_task = asyncio.current_task()
+            conn.writer_task = asyncio.create_task(
+                self._writer_loop(conn),
+                name=f"peerhost-ws-write-{conn.host_id}",
+            )
+            await self._reader_loop(conn)
+        except (WebSocketDisconnect, asyncio.CancelledError):
+            pass
+        finally:
+            if preauth_active:
+                self._decrement_preauth(resolved_ip)
+            self._total_connections = max(0, self._total_connections - 1)
+            if conn is not None:
+                await self._cleanup_connection(conn)
+
+    def _decrement_preauth(self, client_ip: str) -> None:
+        remaining = self._preauth_by_ip.get(client_ip, 0) - 1
+        if remaining <= 0:
+            self._preauth_by_ip.pop(client_ip, None)
+        else:
+            self._preauth_by_ip[client_ip] = remaining
+
+    def _decrement_postauth(self, client_ip: str) -> None:
+        remaining = self._postauth_by_ip.get(client_ip, 0) - 1
+        if remaining <= 0:
+            self._postauth_by_ip.pop(client_ip, None)
+        else:
+            self._postauth_by_ip[client_ip] = remaining
+
+    def _is_jti_rate_limited(self, jti: str) -> bool:
+        if self._auth_failure_limiter is None:
+            return False
+        allowed, _ = self._auth_failure_limiter.check(f"revoked_jti:{jti}")
+        return not allowed
+
+    async def _authenticate_first_frame(
+        self,
+        websocket: WebSocket,
+        client_ip: str,
+    ) -> _PeerConnection | None:
+        try:
+            message = await asyncio.wait_for(
+                websocket.receive(),
+                timeout=self._auth_timeout_seconds,
+            )
+        except TimeoutError:
+            self._record_auth_failure(client_ip)
+            await _safe_close(
+                websocket,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Authentication frame timeout.",
+            )
+            return None
+        except WebSocketDisconnect:
+            self._record_auth_failure(client_ip)
+            return None
+
+        if message.get("type") == "websocket.disconnect":
+            self._record_auth_failure(client_ip)
+            return None
+
+        raw_text = message.get("text")
+        if not isinstance(raw_text, str):
+            self._record_auth_failure(client_ip)
+            await _safe_close(
+                websocket,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Expected UTF-8 JSON auth text frame.",
+            )
+            return None
+
+        # SEC-03: Check char length strictly BEFORE .encode("utf-8") to avoid amplification.
+        if len(raw_text) > self._max_frame_bytes:
+            self._record_auth_failure(client_ip)
+            await _safe_close(
+                websocket,
+                code=WS_CLOSE_MESSAGE_TOO_BIG,
+                reason="Auth frame exceeds maximum size.",
+            )
+            return None
+
+        try:
+            frame_bytes = len(raw_text.encode("utf-8"))
+        except UnicodeEncodeError:
+            self._record_auth_failure(client_ip)
+            await _safe_close(websocket, code=WS_CLOSE_AUTH_FAILED, reason="Invalid UTF-8.")
+            return None
+
+        if frame_bytes > self._max_frame_bytes:
+            self._record_auth_failure(client_ip)
+            await _safe_close(
+                websocket,
+                code=WS_CLOSE_MESSAGE_TOO_BIG,
+                reason="Auth frame exceeds maximum size.",
+            )
+            return None
+
+        try:
+            payload = _parse_strict_json_object(raw_text)
+            auth_msg = WsAuthMessage.model_validate(payload)
+        except (ValueError, ValidationError):
+            self._record_auth_failure(client_ip)
+            await _safe_close(
+                websocket,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Malformed authentication payload.",
+            )
+            return None
+
+        # Verify shared API key via constant-time comparison when required/configured.
+        if self._require_api_key or self._api_key:
+            header_key = websocket.headers.get(API_KEY_HEADER.lower()) or websocket.headers.get(
+                API_KEY_HEADER
+            )
+            supplied_key = auth_msg.api_key if auth_msg.api_key is not None else header_key
+            if not TokenService.verify_api_key(supplied_key, self._api_key):
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Invalid API key.",
+                )
+                return None
+
+        # Decode and pre-check revoked_jti before acquiring _auth_lock / SessionStore lock (SEC-30).
+        decoded_token: VerifiedToken | None = None
+        if auth_msg.session_token is not None:
+            try:
+                decoded_token = self._session_store.decode_token(auth_msg.session_token)
+            except SessionUnauthorizedError:
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Invalid session token.",
+                )
+                return None
+
+            if self._is_jti_rate_limited(decoded_token.jti):
+                await _safe_close(
+                    websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Session token is rate limited.",
+                )
+                return None
+
+            if not hmac.compare_digest(
+                decoded_token.subject.encode("utf-8"),
+                auth_msg.host_id.encode("utf-8"),
+            ):
+                self._record_auth_failure(client_ip, revoked_jti=decoded_token.jti)
+                await _safe_close(
+                    websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Session token subject does not match host_id.",
+                )
+                return None
+
+        reject_code: int | None = None
+        reject_reason: str = ""
+        conn: _PeerConnection | None = None
+        active_locked = False
+        active_host_id: Any = None
+        current_epoch = 0
+
+        # Serialize active lease verification and _connections swap to eliminate TOCTOU (SEC-12).
+        async with self._auth_lock:
+            is_verified_host = False
+            host_epoch: int | None = None
+            session_jti: str | None = None
+
+            if auth_msg.session_token is not None and decoded_token is not None:
+                try:
+                    verified = await self._session_store.verify_active_host_claims(
+                        auth_msg.session_token,
+                        verified=decoded_token,
+                    )
+                except (SessionUnauthorizedError, EpochStaleError):
+                    self._record_auth_failure(client_ip, revoked_jti=decoded_token.jti)
+                    reject_code = WS_CLOSE_AUTH_FAILED
+                    reject_reason = "Session token does not own active lease."
+                else:
+                    is_verified_host = True
+                    session_jti = verified.jti
+                    host_epoch = verified.epoch
+
+            if reject_code is None:
+                session_detail = await self._session_store.get_active_session_detail()
+                active_locked = bool(session_detail["is_locked"])
+                active_host_id = session_detail["host_id"]
+                current_epoch = int(session_detail["host_epoch"])
+                existing = self._connections.get(auth_msg.host_id)
+
+                if is_verified_host:
+                    resolved_epoch = host_epoch if host_epoch is not None else current_epoch
+                    # Reject stale auth if lease rolled over between verify and registration.
+                    if (
+                        not active_locked
+                        or active_host_id != auth_msg.host_id
+                        or resolved_epoch != current_epoch
+                        or session_jti is None
+                        or (
+                            existing is not None
+                            and existing.is_host
+                            and existing.host_epoch is not None
+                            and existing.host_epoch > resolved_epoch
+                        )
+                    ):
+                        self._record_auth_failure(client_ip, revoked_jti=session_jti)
+                        reject_code = WS_CLOSE_AUTH_FAILED
+                        reject_reason = "Session token epoch is stale."
+                    else:
+                        host_epoch = resolved_epoch
+                else:
+                    # Amendment #6 anti-eviction: never allow an unprivileged Participant claiming
+                    # an occupied or currently leased host_id to evict or hijack the socket.
+                    if existing is not None:
+                        reject_code = WS_CLOSE_DUPLICATE_HOST
+                        reject_reason = (
+                            "Duplicate host_id rejected without active session ownership."
+                        )
+                    elif active_locked and active_host_id == auth_msg.host_id:
+                        reject_code = WS_CLOSE_DUPLICATE_HOST
+                        reject_reason = "Active host_id requires valid session_token."
+
+                if reject_code is None:
+                    # SEC-03: Per-IP post-auth cap (do not penalize verified Host self-replace).
+                    replacing_same_ip = (
+                        existing is not None
+                        and existing.postauth_counted
+                        and existing.client_ip == client_ip
+                    )
+                    current_postauth = self._postauth_by_ip.get(client_ip, 0) - (
+                        1 if replacing_same_ip else 0
+                    )
+                    if current_postauth >= self._max_postauth_per_ip:
+                        reject_code = WS_CLOSE_TRY_AGAIN_LATER
+                        reject_reason = "Too many authenticated connections from IP."
+
+                if reject_code is None:
+                    # Cancel any pending disconnect debounce timer once the legitimate Host returns.
+                    pending_timer = self._disconnect_timers.pop(auth_msg.host_id, None)
+                    if pending_timer is not None and not pending_timer.done():
+                        pending_timer.cancel()
+
+                    # Verified active Host may seamlessly replace its own prior socket without
+                    # triggering host-dead failover or aborting in-flight handoff/console state.
+                    if existing is not None:
+                        existing.replaced = True
+                        self._connections.pop(auth_msg.host_id, None)
+                        self._schedule_close(
+                            existing,
+                            code=WS_CLOSE_REPLACED,
+                            reason="Replaced by authenticated host reconnect.",
+                        )
+
+                    if is_verified_host:
+                        # Ensure at most one is_host=True socket exists across the hub.
+                        for other_id, other_conn in list(self._connections.items()):
+                            if other_id != auth_msg.host_id and other_conn.is_host:
+                                other_conn.is_host = False
+                                other_conn.host_epoch = None
+                                other_conn.session_jti = None
+                                other_conn.suspect = False
+
+                    now = self._clock()
+                    conn = _PeerConnection(
+                        host_id=auth_msg.host_id,
+                        client_ip=client_ip,
+                        websocket=websocket,
+                        is_host=is_verified_host,
+                        host_epoch=host_epoch if is_verified_host else None,
+                        session_jti=session_jti if is_verified_host else None,
+                        last_pong_at=now,
+                        queue=asyncio.Queue(maxsize=self._outbound_queue_size),
+                        postauth_counted=True,
+                    )
+                    self._connections[conn.host_id] = conn
+                    self._postauth_by_ip[client_ip] = self._postauth_by_ip.get(client_ip, 0) + 1
+                    self._election.register_peer(
+                        conn.host_id,
+                        opt_in_host=auth_msg.opt_in_host,
+                        java_ready=auth_msg.java_ready,
+                        standby_mode=(
+                            auth_msg.standby_mode if auth_msg.standby_mode is not None else "off"
+                        ),
+                    )
+
+        if reject_code is not None or conn is None:
+            await _safe_close(
+                websocket,
+                code=reject_code if reject_code is not None else WS_CLOSE_AUTH_FAILED,
+                reason=reject_reason or "Authentication failed.",
+            )
+            return None
+
+        head_rev = self._get_head_rev()
+        self._enqueue(
+            conn,
+            {
+                "type": "auth_ok",
+                "host_id": conn.host_id,
+                "role": "host" if conn.is_host else "participant",
+                "epoch": current_epoch,
+                "head_rev": head_rev,
+                "heartbeat_interval": self._ping_interval_seconds,
+                "suspect_seconds": self._suspect_seconds,
+                "dead_seconds": self._dead_seconds,
+            },
+        )
+        self._publish_ranking(active_host_id if active_locked else None, head_rev)
+        return conn
+
+    async def _writer_loop(self, conn: _PeerConnection) -> None:
+        try:
+            while not conn.closing:
+                payload = await conn.queue.get()
+                encoded = json.dumps(payload, separators=(",", ":"))
+                await asyncio.wait_for(
+                    conn.websocket.send_text(encoded),
+                    timeout=WS_SEND_TIMEOUT_SECONDS,
+                )
+        except (asyncio.CancelledError, WebSocketDisconnect, TimeoutError):
+            pass
+        except Exception:
+            logger.debug("WebSocket writer error for %r; closing socket.", conn.host_id)
+        finally:
+            if not conn.closing:
+                self._schedule_close(conn, code=1011, reason="Outbound send failed.")
+
+    async def _reader_loop(self, conn: _PeerConnection) -> None:
+        while not conn.closing:
+            message = await conn.websocket.receive()
+            msg_type = message.get("type")
+            if msg_type == "websocket.disconnect":
+                break
+
+            now = self._clock()
+            if not _check_sliding_window(
+                conn.inbound_timestamps,
+                now=now,
+                limit=self._inbound_rate_limit,
+                window_seconds=self._inbound_rate_window_seconds,
+            ):
+                logger.warning(
+                    "Closing WebSocket peer %r: inbound rate limit exceeded.", conn.host_id
+                )
+                await _safe_close(
+                    conn.websocket,
+                    code=WS_CLOSE_RATE_LIMITED,
+                    reason="Inbound message rate limit exceeded.",
+                )
+                conn.closing = True
+                break
+
+            raw_text = message.get("text")
+            if not isinstance(raw_text, str):
+                raw_bytes = message.get("bytes")
+                if (
+                    isinstance(raw_bytes, (bytes, bytearray))
+                    and len(raw_bytes) > self._max_frame_bytes
+                ):
+                    await _safe_close(
+                        conn.websocket,
+                        code=WS_CLOSE_MESSAGE_TOO_BIG,
+                        reason="Frame exceeds 64 KiB limit.",
+                    )
+                    conn.closing = True
+                    break
+                self._enqueue(
+                    conn,
+                    {"type": "error", "code": "INVALID_FRAME", "detail": "Text JSON required."},
+                )
+                continue
+
+            # SEC-03: Check char length strictly BEFORE .encode("utf-8").
+            if len(raw_text) > self._max_frame_bytes:
+                await _safe_close(
+                    conn.websocket,
+                    code=WS_CLOSE_MESSAGE_TOO_BIG,
+                    reason="Frame exceeds 64 KiB limit.",
+                )
+                conn.closing = True
+                break
+
+            try:
+                byte_len = len(raw_text.encode("utf-8"))
+            except UnicodeEncodeError:
+                self._enqueue(
+                    conn,
+                    {"type": "error", "code": "INVALID_UTF8", "detail": "Invalid UTF-8 payload."},
+                )
+                continue
+
+            if byte_len > self._max_frame_bytes:
+                await _safe_close(
+                    conn.websocket,
+                    code=WS_CLOSE_MESSAGE_TOO_BIG,
+                    reason="Frame exceeds 64 KiB limit.",
+                )
+                conn.closing = True
+                break
+
+            try:
+                data = _parse_strict_json_object(raw_text)
+            except ValueError:
+                self._enqueue(
+                    conn,
+                    {"type": "error", "code": "INVALID_JSON", "detail": "Malformed JSON frame."},
+                )
+                continue
+
+            await self._dispatch_frame(conn, data, now)
+
+    async def _handle_reauth(self, conn: _PeerConnection, msg: WsReauthMessage) -> None:
+        """Upgrade an existing authenticated peer socket to active Host upon JWT proof."""
+        if self._auth_failure_limiter is not None:
+            ip_allowed, _ = self._auth_failure_limiter.check(f"auth_failure:{conn.client_ip}")
+            if not ip_allowed:
+                conn.closing = True
+                await _safe_close(
+                    conn.websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Too many authentication failures.",
+                )
+                return
+
+        try:
+            decoded = self._session_store.decode_token(msg.session_token)
+        except SessionUnauthorizedError:
+            self._record_auth_failure(conn.client_ip)
+            conn.closing = True
+            await _safe_close(
+                conn.websocket,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Invalid session token.",
+            )
+            return
+
+        if self._is_jti_rate_limited(decoded.jti):
+            conn.closing = True
+            await _safe_close(
+                conn.websocket,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Session token is rate limited.",
+            )
+            return
+
+        if not hmac.compare_digest(
+            decoded.subject.encode("utf-8"),
+            conn.host_id.encode("utf-8"),
+        ):
+            self._record_auth_failure(conn.client_ip, revoked_jti=decoded.jti)
+            conn.closing = True
+            await _safe_close(
+                conn.websocket,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason="Session token subject does not match host_id.",
+            )
+            return
+
+        reject_reason: str | None = None
+        resolved_epoch = 0
+
+        async with self._auth_lock:
+            try:
+                verified = await self._session_store.verify_active_host_claims(
+                    msg.session_token,
+                    verified=decoded,
+                )
+            except (SessionUnauthorizedError, EpochStaleError):
+                self._record_auth_failure(conn.client_ip, revoked_jti=decoded.jti)
+                reject_reason = "Session token does not own active lease."
+            else:
+                session_detail = await self._session_store.get_active_session_detail()
+                active_locked = bool(session_detail["is_locked"])
+                active_host_id = session_detail["host_id"]
+                current_epoch = int(session_detail["host_epoch"])
+                candidate_epoch = (
+                    verified.epoch if verified.epoch is not None else current_epoch
+                )
+                if (
+                    conn.closing
+                    or self._connections.get(conn.host_id) is not conn
+                    or not active_locked
+                    or active_host_id != conn.host_id
+                    or candidate_epoch != current_epoch
+                ):
+                    self._record_auth_failure(conn.client_ip, revoked_jti=decoded.jti)
+                    reject_reason = "Session token epoch is stale."
+                else:
+                    for other_conn in list(self._connections.values()):
+                        if other_conn is not conn and other_conn.is_host:
+                            other_conn.is_host = False
+                            other_conn.host_epoch = None
+                            other_conn.session_jti = None
+                            other_conn.suspect = False
+                    conn.is_host = True
+                    conn.host_epoch = candidate_epoch
+                    conn.session_jti = verified.jti
+                    conn.suspect = False
+                    resolved_epoch = candidate_epoch
+                    pending_timer = self._disconnect_timers.pop(conn.host_id, None)
+                    if pending_timer is not None and not pending_timer.done():
+                        pending_timer.cancel()
+
+        if reject_reason is not None:
+            conn.closing = True
+            await _safe_close(
+                conn.websocket,
+                code=WS_CLOSE_AUTH_FAILED,
+                reason=reject_reason,
+            )
+            return
+
+        self._enqueue(conn, {"type": "reauth_ok", "epoch": resolved_epoch})
+
+    async def _dispatch_frame(
+        self,
+        conn: _PeerConnection,
+        data: dict[str, Any],
+        now: float,
+    ) -> None:
+        frame_type = data.get("type")
+        if frame_type == "reauth":
+            try:
+                reauth_msg = WsReauthMessage.model_validate(data)
+            except (ValidationError, ValueError):
+                self._record_auth_failure(conn.client_ip)
+                conn.closing = True
+                await _safe_close(
+                    conn.websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Malformed reauth payload.",
+                )
+                return
+            await self._handle_reauth(conn, reauth_msg)
+            return
+
+        try:
+            if frame_type == "pong":
+                pong = WsPongMessage.model_validate(data)
+                self._handle_pong(conn, pong, now)
+            elif frame_type == "metrics":
+                metrics_msg = WsMetricsMessage.model_validate(data)
+                self._election.update_peer_metrics(
+                    conn.host_id,
+                    metrics_msg.metrics,
+                    standby_mode=metrics_msg.metrics.standby_mode,
+                )
+                status = await self._session_store.status()
+                self._publish_ranking(
+                    status.host_id if status.is_locked else None,
+                    self._get_head_rev(),
+                )
+            elif frame_type == "console_log":
+                log_msg = WsConsoleLogMessage.model_validate(data)
+                await self._handle_console_log(conn, log_msg, now)
+            elif frame_type == "console_result":
+                res_msg = WsConsoleResultMessage.model_validate(data)
+                self._handle_console_result(conn, res_msg)
+            elif frame_type == "handoff_ack":
+                ack_msg = WsHandoffAckMessage.model_validate(data)
+                self._handle_handoff_ack(conn, ack_msg)
+            else:
+                self._enqueue(
+                    conn,
+                    {"type": "error", "code": "UNKNOWN_TYPE", "detail": "Unsupported frame type."},
+                )
+        except (ValidationError, ValueError):
+            self._enqueue(
+                conn,
+                {"type": "error", "code": "INVALID_FRAME", "detail": "Frame validation failed."},
+            )
+
+    def _handle_pong(self, conn: _PeerConnection, pong: WsPongMessage, now: float) -> None:
+        sent_ts = conn.pending_pings.pop(pong.seq, None)
+        if sent_ts is None:
+            # SEC-24: Ignore unsolicited or replayed pong frames; do not refresh liveness.
+            return
+        rtt_ms = max(0.0, (now - sent_ts) * 1000.0)
+        self._election.record_rtt(conn.host_id, rtt_ms)
+        # Intentionally ignore client-reported pong.last_synced_rev (anti-spoofing).
+        conn.last_pong_at = now
+        conn.suspect = False
+
+    async def _handle_console_log(
+        self,
+        conn: _PeerConnection,
+        msg: WsConsoleLogMessage,
+        now: float,
+    ) -> None:
+        if not conn.is_host:
+            return
+        detail = await self._session_store.get_active_session_detail()
+        if (
+            not detail["is_locked"]
+            or detail["host_id"] != conn.host_id
+            or conn.host_epoch != detail["host_epoch"]
+        ):
+            return
+        if not _check_sliding_window(
+            conn.console_log_timestamps,
+            now=now,
+            limit=self._console_log_rate_limit,
+            window_seconds=1.0,
+        ):
+            return
+        clean_line = sanitize_terminal_text(msg.line, allow_newlines=False)[
+            :WS_CONSOLE_LOG_MAX_CHARS
+        ]
+        # Console logs are strictly isolated to the admin SSE channel.
+        self._publish(
+            "console_line",
+            {
+                "host_id": conn.host_id,
+                "epoch": conn.host_epoch,
+                "stream": msg.stream,
+                "line": clean_line,
+                "ts": _utc_iso(),
+            },
+            channel="admin",
+        )
+
+    def _handle_console_result(self, conn: _PeerConnection, msg: WsConsoleResultMessage) -> None:
+        if not conn.is_host:
+            return
+        pending = self._pending_console.get(msg.req_id)
+        if pending is None:
+            return
+        expected_host, expected_epoch, future = pending
+        if conn.host_id != expected_host or conn.host_epoch != expected_epoch:
+            return
+        self._pending_console.pop(msg.req_id, None)
+        if not future.done():
+            future.set_result(msg)
+
+    def _handle_handoff_ack(self, conn: _PeerConnection, msg: WsHandoffAckMessage) -> None:
+        pending = self._pending_handoff_ack
+        if pending is None:
+            return
+        if conn.host_id != pending.expected_host_id or msg.phase != pending.expected_phase:
+            return
+        if pending.require_host_epoch is not None and (
+            not conn.is_host or conn.host_epoch != pending.require_host_epoch
+        ):
+            return
+        if not pending.future.done():
+            pending.future.set_result(msg)
+
+    def _fail_pending_futures_for_peer(self, host_id: str, *, reason: str) -> None:
+        """Fail all pending console commands and handoff acks awaiting ``host_id``."""
+        for req_id, (pending_host, _, future) in list(self._pending_console.items()):
+            if pending_host == host_id:
+                self._pending_console.pop(req_id, None)
+                if not future.done():
+                    future.set_exception(ConsoleNoActiveHostError(reason))
+
+        pending_ack = self._pending_handoff_ack
+        if (
+            pending_ack is not None
+            and pending_ack.expected_host_id == host_id
+            and not pending_ack.future.done()
+        ):
+            pending_ack.future.set_result(
+                WsHandoffAckMessage(
+                    phase=pending_ack.expected_phase,
+                    ok=False,
+                    error=f"Peer {host_id} disconnected during {pending_ack.expected_phase}.",
+                )
+            )
+
+    async def _cleanup_connection(self, conn: _PeerConnection) -> None:
+        conn.closing = True
+        if conn.writer_task is not None and not conn.writer_task.done():
+            conn.writer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await conn.writer_task
+
+        if self._connections.get(conn.host_id) is conn:
+            self._connections.pop(conn.host_id, None)
+
+        if conn.postauth_counted:
+            conn.postauth_counted = False
+            self._decrement_postauth(conn.client_ip)
+
+        if conn.replaced:
+            return
+
+        self._election.remove_peer(conn.host_id)
+        self._fail_pending_futures_for_peer(
+            conn.host_id,
+            reason="Active host disconnected before reply.",
+        )
+
+        if conn.is_host and conn.host_epoch is not None:
+            self._schedule_disconnect_debounce(conn.host_id, conn.host_epoch)
+
+    def _schedule_disconnect_debounce(self, host_id: str, epoch: int) -> None:
+        existing = self._disconnect_timers.pop(host_id, None)
+        if existing is not None and not existing.done():
+            existing.cancel()
+
+        async def _debounced() -> None:
+            try:
+                if self._disconnect_debounce_seconds > 0:
+                    await asyncio.sleep(self._disconnect_debounce_seconds)
+                if host_id in self._connections:
+                    return
+                await self._handle_host_dead(host_id, epoch, reason="ws_disconnect")
+            except asyncio.CancelledError:
+                pass
+            finally:
+                if self._disconnect_timers.get(host_id) is asyncio.current_task():
+                    self._disconnect_timers.pop(host_id, None)
+
+        self._disconnect_timers[host_id] = asyncio.create_task(
+            _debounced(),
+            name=f"peerhost-ws-debounce-{host_id}",
+        )
+
+    async def run_heartbeat_tick(self) -> None:
+        """Send periodic pings to all peers and evaluate suspect/dead host thresholds."""
+        now = self._clock()
+        detail = await self._session_store.get_active_session_detail()
+        active_locked = bool(detail["is_locked"])
+        active_host_id = detail["host_id"] if active_locked else None
+        current_epoch = int(detail["host_epoch"])
+        head_rev = self._get_head_rev()
+        prune_cutoff = now - max(self._dead_seconds * 2.0, 10.0)
+
+        dead_hosts: list[tuple[str, int, _PeerConnection]] = []
+        stale_peers: list[_PeerConnection] = []
+
+        for conn in list(self._connections.values()):
+            if conn.closing:
+                continue
+
+            elapsed = now - conn.last_pong_at
+            # SEC-12: Require exact epoch equality to identify the live active Host socket.
+            is_active_host = (
+                conn.is_host
+                and active_host_id is not None
+                and conn.host_id == active_host_id
+                and conn.host_epoch == current_epoch
+            )
+
+            if is_active_host and elapsed >= self._dead_seconds:
+                dead_hosts.append((conn.host_id, current_epoch, conn))
+                continue
+
+            if not is_active_host and elapsed >= self._dead_seconds:
+                stale_peers.append(conn)
+                continue
+
+            if is_active_host and elapsed >= self._suspect_seconds and not conn.suspect:
+                conn.suspect = True
+                standby_id = self._election.designated_standby(conn.host_id, head_rev, now=now)
+                self._publish(
+                    "peer_suspect",
+                    {
+                        "host_id": conn.host_id,
+                        "epoch": current_epoch,
+                        "elapsed_seconds": round(elapsed, 3),
+                        "standby_host_id": standby_id,
+                    },
+                    channel="world",
+                    priority_peer_id=standby_id,
+                )
+                if standby_id is not None:
+                    self.send_to_peer(
+                        standby_id,
+                        {
+                            "type": "prepare_standby",
+                            "host_id": conn.host_id,
+                            "epoch": current_epoch,
+                            "target_rev": head_rev,
+                            "reason": "host_suspect",
+                        },
+                    )
+
+            # Prune expired unanswered pings so pending_pings stays small.
+            expired_seqs = [seq for seq, ts in conn.pending_pings.items() if ts <= prune_cutoff]
+            for seq in expired_seqs:
+                conn.pending_pings.pop(seq, None)
+
+            # SEC-24: Unpredictable 53-bit ping sequence to prevent RTT spoofing.
+            seq = secrets.randbits(53)
+            while seq in conn.pending_pings:
+                seq = secrets.randbits(53)
+            conn.ping_seq = seq
+            conn.pending_pings[seq] = now
+            self._enqueue(
+                conn,
+                {
+                    "type": "ping",
+                    "seq": seq,
+                    "ping_ts": now,
+                    "ts_ms": int(now * 1000),
+                    "epoch": current_epoch,
+                    "head_rev": head_rev,
+                },
+            )
+
+        for peer_conn in stale_peers:
+            self._schedule_close(peer_conn, code=1001, reason="Heartbeat timeout.")
+
+        for host_id, host_epoch, host_conn in dead_hosts:
+            # Mark replaced so reader cleanup does not schedule a redundant debounce timer,
+            # while still failing pending console/handoff futures immediately (SEC-30).
+            host_conn.replaced = True
+            self._connections.pop(host_id, None)
+            self._election.remove_peer(host_id)
+            self._fail_pending_futures_for_peer(
+                host_id,
+                reason="Active host heartbeat timed out before reply.",
+            )
+            self._schedule_close(host_conn, code=1001, reason="Host heartbeat timeout.")
+            await self._handle_host_dead(host_id, host_epoch, reason="ws_timeout")
+
+    async def _handle_host_dead(
+        self,
+        host_id: str,
+        epoch: int,
+        *,
+        reason: str = "ws_timeout",
+    ) -> bool:
+        """Execute serialized dead-host failover moving players to Limbo and promoting ``#2``."""
+        async with self._handoff_lock, self._failover_lock:
+            detail = await self._session_store.get_active_session_detail()
+            if (
+                not detail["is_locked"]
+                or detail["host_id"] != host_id
+                or int(detail["host_epoch"]) != epoch
+            ):
+                return False
+
+            try:
+                with anyio.fail_after(WS_DEAD_HOST_LIMBO_MOVE_TIMEOUT_SECONDS):
+                    await self._proxy.move_all_to_server(self._limbo_server)
+            except (ProxyError, TimeoutError) as exc:
+                logger.warning(
+                    "Proxy move_all_to_server(%r) failed during failover: %s",
+                    self._limbo_server,
+                    exc,
+                )
+
+            await self.release_host_slot(host_id, epoch)
+
+            # SEC-15: Conditional release guards against dropping a newly claimed lease.
+            recheck = await self._session_store.get_active_session_detail()
+            if (
+                not recheck["is_locked"]
+                or recheck["host_id"] != host_id
+                or int(recheck["host_epoch"]) != epoch
+            ):
+                return False
+
+            released_epoch = await self._session_store.force_release(
+                reason,
+                expected_epoch=epoch,
+                expected_host_id=host_id,
+            )
+            if released_epoch != epoch:
+                return False
+
+            self.demote_host(host_id, expected_epoch=epoch)
+            now = self._clock()
+            self._election.record_cooldown(host_id, self._failover_cooldown_seconds, now=now)
+
+            head_rev = self._get_head_rev()
+            promoted_id = self._pick_connected_candidate(
+                exclude_host_id=host_id, head_rev=head_rev, now=now
+            )
+            if promoted_id is not None:
+                self.send_to_peer(
+                    promoted_id,
+                    {
+                        "type": "promote",
+                        "reason": "failover",
+                        "previous_host_id": host_id,
+                        "previous_epoch": released_epoch,
+                        "target_rev": head_rev,
+                    },
+                )
+
+            self._publish(
+                "session_expired",
+                {
+                    "host_id": host_id,
+                    "epoch": released_epoch,
+                    "reason": reason,
+                    "promoted_host_id": promoted_id,
+                    "target_rev": head_rev,
+                },
+                channel="world",
+                priority_peer_id=promoted_id,
+            )
+            self._publish_ranking(None, head_rev)
+            return True
+
+    def _pick_connected_candidate(
+        self,
+        *,
+        exclude_host_id: str | None,
+        head_rev: int,
+        now: float,
+    ) -> str | None:
+        for entry in self._election.rank(exclude_host_id, head_rev, now=now):
+            if not entry.eligible or entry.role == "active":
+                continue
+            if entry.host_id != exclude_host_id and entry.host_id in self._connections:
+                return entry.host_id
+        return None
+
+    def _set_handoff_phase(
+        self,
+        phase: HandoffPhase,
+        *,
+        source_host_id: str | None = None,
+        target_host_id: str | None = None,
+        source_epoch: int | None = None,
+        target_epoch: int | None = None,
+        target_rev: int | None = None,
+        reason: str | None = None,
+        error: str | None = None,
+        reset_started: bool = False,
+        clear_optional: bool = False,
+    ) -> HandoffStateResponse:
+        now_iso = _utc_iso()
+        prev = self._handoff_state
+        state = HandoffStateResponse(
+            phase=phase,
+            source_host_id=source_host_id if source_host_id is not None else prev.source_host_id,
+            target_host_id=target_host_id if target_host_id is not None else prev.target_host_id,
+            source_epoch=source_epoch if source_epoch is not None else prev.source_epoch,
+            target_epoch=target_epoch
+            if (target_epoch is not None or clear_optional)
+            else prev.target_epoch,
+            target_rev=target_rev
+            if (target_rev is not None or clear_optional)
+            else prev.target_rev,
+            reason=reason if reason is not None else prev.reason,
+            error=error if (error is not None or clear_optional) else prev.error,
+            started_at=now_iso if reset_started else prev.started_at,
+            updated_at=now_iso,
+        )
+        self._handoff_state = state
+        self._publish(
+            "handoff_state",
+            state.model_dump(),
+            channel="world",
+            priority_peer_id=state.target_host_id,
+        )
+        return state
+
+    async def _await_handoff_ack(
+        self,
+        host_id: str,
+        phase: HandoffPhase,
+        timeout: float,
+        *,
+        require_host_epoch: int | None = None,
+    ) -> WsHandoffAckMessage:
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[WsHandoffAckMessage] = loop.create_future()
+        pending = _PendingHandoffAck(
+            expected_host_id=host_id,
+            expected_phase=phase,
+            future=future,
+            require_host_epoch=require_host_epoch,
+        )
+        self._pending_handoff_ack = pending
+        try:
+            return await asyncio.wait_for(future, timeout=timeout)
+        finally:
+            if self._pending_handoff_ack is pending:
+                self._pending_handoff_ack = None
+
+    def cancel_handoff(self, reason: str = "cancelled") -> bool:
+        """Signal an active waiting ``/handoff`` phase to abort cleanly."""
+        pending = self._pending_handoff_ack
+        if pending is None or pending.future.done():
+            return False
+        safe_reason = sanitize_terminal_text(reason, allow_newlines=False)[:256] or "cancelled"
+        pending.future.set_result(
+            WsHandoffAckMessage(phase=pending.expected_phase, ok=False, error=safe_reason)
+        )
+        return True
+
+    async def _abort_handoff_and_fence(
+        self,
+        error_msg: str,
+        *,
+        source_host_id: str,
+        target_host_id: str,
+        target_slot_name: str | None,
+        cooldown_target: bool,
+    ) -> HandoffStateResponse:
+        if target_slot_name is not None:
+            try:
+                await self._proxy.unregister_server(target_slot_name)
+            except ProxyError as exc:
+                logger.warning(
+                    "Proxy unregister_server(%r) failed during handoff abort: %s",
+                    target_slot_name,
+                    exc,
+                )
+            self._slot_allocator.release(target_slot_name)
+
+        if cooldown_target:
+            self._election.record_cooldown(
+                target_host_id,
+                self._failover_cooldown_seconds,
+                now=self._clock(),
+            )
+
+        # Amendment #7: atomically release any lease held by A or B AND increment
+        # host_epoch in a single locked operation to fence late-starting Host B.
+        fenced_epoch = await self._session_store.force_release_and_bump_epoch("handoff_abort")
+        # SEC-12: Clear host privileges on all WS sockets after force-releasing and fencing.
+        self.demote_host()
+
+        abort_payload = {
+            "type": "handoff_abort",
+            "reason": error_msg,
+            "current_epoch": fenced_epoch,
+            "source_host_id": source_host_id,
+            "target_host_id": target_host_id,
+        }
+        self.send_to_peer(source_host_id, abort_payload)
+        self.send_to_peer(target_host_id, abort_payload)
+
+        return self._set_handoff_phase(
+            "ABORT",
+            target_epoch=fenced_epoch,
+            error=error_msg,
+        )
+
+    async def initiate_handoff(
+        self,
+        *,
+        target_host_id: str | None = None,
+        reason: str = "",
+        expected_epoch: int | None = None,
+        caller_is_admin: bool = False,
+        caller_token: str | None = None,
+        caller_verified: VerifiedToken | None = None,
+        require_target_claim: bool = True,
+    ) -> HandoffStateResponse:
+        """Run a serialized zero-data-loss ``/handoff`` FSM (active Host or Admin only).
+
+        Phases: ``IDLE -> DRAINING -> FLUSHING -> PROMOTING -> TRANSFERRING -> COMPLETE``
+        (or ``ABORT`` with atomic :meth:`SessionStore.force_release_and_bump_epoch`).
+
+        During ``PROMOTING``, when ``require_target_claim=True`` (default), the target
+        Host must claim the Lease Lock before sending ``handoff_ack(phase="PROMOTING", ok=True)``
+        so players are never routed to an unowned backend.
+        """
+        safe_reason = sanitize_terminal_text(reason, allow_newlines=False).strip()[:256]
+
+        # Authorize strictly before entering FSM serialization.
+        if not caller_is_admin:
+            if not caller_token:
+                raise HandoffUnauthorizedError(
+                    "Only the active Host or VPS Admin may initiate a handoff."
+                )
+            try:
+                await self._session_store.verify_active_host_claims(
+                    caller_token,
+                    expected_epoch=expected_epoch,
+                    verified=caller_verified,
+                )
+            except SessionUnauthorizedError as exc:
+                raise HandoffUnauthorizedError(
+                    "Only the active Host or VPS Admin may initiate a handoff."
+                ) from exc
+        elif expected_epoch is not None:
+            current_epoch = await self._session_store.get_epoch()
+            if expected_epoch != current_epoch:
+                raise EpochStaleError(expected_epoch, current_epoch)
+
+        if self._handoff_lock.locked():
+            raise HandoffInProgressError("HANDOFF_IN_PROGRESS: A handoff is already active.")
+
+        async with self._handoff_lock:
+            detail = await self._session_store.get_active_session_detail()
+            if not detail["is_locked"] or not isinstance(detail["host_id"], str):
+                raise HandoffConflictError("No active Host session to hand off.")
+
+            source_host_id: str = detail["host_id"]
+            source_epoch = int(detail["host_epoch"])
+            if expected_epoch is not None and expected_epoch != source_epoch:
+                raise EpochStaleError(expected_epoch, source_epoch)
+
+            # SEC-01: Require verified active Host socket at matching epoch at handoff entry.
+            source_conn = self._connections.get(source_host_id)
+            if (
+                source_conn is None
+                or source_conn.closing
+                or not source_conn.is_host
+                or source_conn.host_epoch != source_epoch
+            ):
+                raise HandoffConflictError(
+                    f"Active Host {source_host_id!r} is not connected on control WebSocket."
+                )
+
+            head_rev = self._get_head_rev()
+            if target_host_id is not None:
+                resolved_target = validate_safe_identifier(target_host_id, name="target_host_id")
+                if resolved_target == source_host_id:
+                    raise HandoffConflictError("Target host cannot be the active Host.")
+                if resolved_target not in self._connections:
+                    raise HandoffConflictError(
+                        f"Target host {resolved_target!r} is not connected on control WebSocket."
+                    )
+                # SEC-30: Refuse explicit handoff to a peer with opt_in_host=False.
+                ranked_entries = self._election.rank(
+                    source_host_id, head_rev, now=self._clock()
+                )
+                target_entry = next(
+                    (item for item in ranked_entries if item.host_id == resolved_target),
+                    None,
+                )
+                if target_entry is not None and target_entry.ineligible_reason == "opt_out":
+                    raise HandoffConflictError(
+                        f"Target host {resolved_target!r} has opted out of hosting."
+                    )
+            else:
+                picked = self._pick_connected_candidate(
+                    exclude_host_id=source_host_id,
+                    head_rev=head_rev,
+                    now=self._clock(),
+                )
+                if picked is None:
+                    raise HandoffConflictError(
+                        "No eligible connected Standby peer is available for handoff."
+                    )
+                resolved_target = picked
+
+            # Phase 1: DRAINING
+            self._set_handoff_phase(
+                "DRAINING",
+                source_host_id=source_host_id,
+                target_host_id=resolved_target,
+                source_epoch=source_epoch,
+                target_epoch=None,
+                target_rev=None,
+                reason=safe_reason,
+                error=None,
+                reset_started=True,
+                clear_optional=True,
+            )
+            try:
+                await self._proxy.move_all_to_server(self._limbo_server)
+            except ProxyError as exc:
+                logger.warning("Proxy drain to limbo failed during handoff: %s", exc)
+
+            if not self.send_to_peer(
+                source_host_id,
+                {
+                    "type": "handoff_drain",
+                    "target_host_id": resolved_target,
+                    "epoch": source_epoch,
+                    "reason": safe_reason,
+                },
+            ):
+                return await self._abort_handoff_and_fence(
+                    "Failed to dispatch handoff_drain to source Host.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                )
+
+            try:
+                drain_ack = await self._await_handoff_ack(
+                    source_host_id,
+                    "DRAINING",
+                    self._drain_timeout_seconds,
+                    require_host_epoch=source_epoch,
+                )
+            except TimeoutError:
+                return await self._abort_handoff_and_fence(
+                    "Timed out waiting for source Host DRAINING ack.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                )
+            if not drain_ack.ok:
+                return await self._abort_handoff_and_fence(
+                    sanitize_terminal_text(drain_ack.error or "Source Host rejected DRAINING.")[
+                        :256
+                    ],
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                )
+
+            # Phase 2: FLUSHING
+            self._set_handoff_phase("FLUSHING")
+            if not self.send_to_peer(
+                source_host_id,
+                {
+                    "type": "handoff_flush",
+                    "target_host_id": resolved_target,
+                    "epoch": source_epoch,
+                },
+            ):
+                return await self._abort_handoff_and_fence(
+                    "Failed to dispatch handoff_flush to source Host.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                )
+
+            try:
+                flush_ack = await self._await_handoff_ack(
+                    source_host_id,
+                    "FLUSHING",
+                    self._flush_timeout_seconds,
+                    require_host_epoch=source_epoch,
+                )
+            except TimeoutError:
+                return await self._abort_handoff_and_fence(
+                    "Timed out waiting for source Host FLUSHING ack.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                )
+            if not flush_ack.ok:
+                return await self._abort_handoff_and_fence(
+                    sanitize_terminal_text(flush_ack.error or "Source Host failed FLUSHING.")[:256],
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                )
+
+            # SEC-01: Derive target_rev strictly from server head_rev, never client flush_ack.rev.
+            target_rev = self._get_head_rev()
+
+            # Demote source Host BEFORE promoting target Host (prevents dual-active Hosts).
+            await self.release_host_slot(source_host_id, source_epoch)
+            await self._session_store.force_release(
+                "handoff_flush_complete",
+                expected_epoch=source_epoch,
+                expected_host_id=source_host_id,
+            )
+            self.demote_host(source_host_id, expected_epoch=source_epoch)
+
+            # Phase 3: PROMOTING
+            next_epoch_hint = (await self._session_store.get_epoch()) + 1
+            try:
+                target_slot = self._slot_allocator.allocate(resolved_target, next_epoch_hint)
+            except (ProxyError, ValueError) as exc:
+                return await self._abort_handoff_and_fence(
+                    f"Slot allocation failed: {exc}",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                )
+
+            self._set_handoff_phase(
+                "PROMOTING",
+                target_rev=target_rev,
+                target_epoch=next_epoch_hint,
+            )
+            if not self.send_to_peer(
+                resolved_target,
+                {
+                    "type": "promote",
+                    "reason": "handoff",
+                    "phase": "PROMOTING",
+                    "source_host_id": source_host_id,
+                    "target_rev": target_rev,
+                    "expected_epoch": next_epoch_hint,
+                    "slot_name": target_slot.slot_name,
+                    "slot_port": target_slot.port,
+                },
+            ):
+                return await self._abort_handoff_and_fence(
+                    "Failed to dispatch promote to target Host.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=True,
+                )
+
+            try:
+                promote_ack = await self._await_handoff_ack(
+                    resolved_target,
+                    "PROMOTING",
+                    self._promote_timeout_seconds,
+                )
+            except TimeoutError:
+                return await self._abort_handoff_and_fence(
+                    "Timed out waiting for target Host PROMOTING ack.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=True,
+                )
+            if not promote_ack.ok:
+                return await self._abort_handoff_and_fence(
+                    sanitize_terminal_text(promote_ack.error or "Target Host failed PROMOTING.")[
+                        :256
+                    ],
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=True,
+                )
+
+            post_detail = await self._session_store.get_active_session_detail()
+            post_locked = bool(post_detail["is_locked"])
+            post_host = post_detail["host_id"]
+            actual_epoch = int(post_detail["host_epoch"])
+            if post_locked and post_host != resolved_target:
+                return await self._abort_handoff_and_fence(
+                    f"Unexpected lease owner {post_host!r} detected during PROMOTING.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=False,
+                )
+            if require_target_claim and (not post_locked or post_host != resolved_target):
+                return await self._abort_handoff_and_fence(
+                    "Target Host acknowledged PROMOTING without claiming the session lease.",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=True,
+                )
+
+            try:
+                await self._proxy.register_server(target_slot.slot_name, target_slot.address)
+            except ProxyError as exc:
+                return await self._abort_handoff_and_fence(
+                    f"Failed to register target backend slot: {exc}",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=False,
+                )
+
+            # Phase 4: TRANSFERRING
+            self._set_handoff_phase("TRANSFERRING", target_epoch=actual_epoch)
+            try:
+                await asyncio.wait_for(
+                    self._proxy.move_all_to_server(target_slot.slot_name),
+                    timeout=self._transfer_timeout_seconds,
+                )
+            except (TimeoutError, ProxyError) as exc:
+                with contextlib.suppress(ProxyError):
+                    await self._proxy.move_all_to_server(self._limbo_server)
+                return await self._abort_handoff_and_fence(
+                    f"Player transfer to target Host failed: {exc}",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=False,
+                )
+
+            # Phase 5: COMPLETE (SEC-01: re-query active session; NEVER promote session_jti=None).
+            final_detail = await self._session_store.get_active_session_detail()
+            final_locked = bool(final_detail["is_locked"])
+            final_host = final_detail["host_id"]
+            final_epoch = int(final_detail["host_epoch"])
+            effective_epoch = (
+                final_epoch if (final_locked and final_host == resolved_target) else actual_epoch
+            )
+            target_conn = self._connections.get(resolved_target)
+            if (
+                final_locked
+                and final_host == resolved_target
+                and target_conn is not None
+                and not target_conn.closing
+                and target_conn.session_jti is not None
+                and await self._session_store.matches_active_jti(
+                    resolved_target,
+                    target_conn.session_jti,
+                    expected_epoch=final_epoch,
+                )
+            ):
+                for other_conn in list(self._connections.values()):
+                    if other_conn is not target_conn and other_conn.is_host:
+                        other_conn.is_host = False
+                        other_conn.host_epoch = None
+                        other_conn.session_jti = None
+                        other_conn.suspect = False
+                target_conn.is_host = True
+                target_conn.host_epoch = final_epoch
+            elif target_conn is not None:
+                target_conn.is_host = False
+                target_conn.host_epoch = None
+                target_conn.session_jti = None
+
+            complete_state = self._set_handoff_phase(
+                "COMPLETE",
+                target_epoch=effective_epoch,
+                target_rev=target_rev,
+                error=None,
+            )
+            complete_payload = {
+                "type": "handoff_complete",
+                "source_host_id": source_host_id,
+                "target_host_id": resolved_target,
+                "target_epoch": effective_epoch,
+                "target_rev": target_rev,
+                "slot_name": target_slot.slot_name,
+            }
+            self.send_to_peer(source_host_id, complete_payload)
+            self.send_to_peer(resolved_target, complete_payload)
+            return complete_state
+
+    async def send_console_command(
+        self,
+        command: str,
+        *,
+        actor: str = "admin",
+        timeout: float = 10.0,
+    ) -> str:
+        """Relay a validated single-line console command to the active Host socket.
+
+        Verifies active session ownership and exact ``host_epoch`` match, waits up to
+        ``timeout`` seconds for :class:`WsConsoleResultMessage`, and caps output to
+        64 KiB UTF-8 bytes.
+        """
+        clean_command = validate_console_command(command, max_bytes=512)
+        if timeout <= 0:
+            raise ValueError("timeout must be positive.")
+        safe_actor = sanitize_terminal_text(actor, allow_newlines=False).strip()[:64] or "admin"
+
+        detail = await self._session_store.get_active_session_detail()
+        if not detail["is_locked"] or not isinstance(detail["host_id"], str):
+            raise ConsoleNoActiveHostError("No active Host session.")
+        host_id: str = detail["host_id"]
+        current_epoch = int(detail["host_epoch"])
+
+        conn = self._connections.get(host_id)
+        if conn is None or not conn.is_host or conn.closing:
+            raise ConsoleNoActiveHostError(
+                f"Active Host {host_id!r} is not connected on control WebSocket."
+            )
+        if conn.host_epoch != current_epoch:
+            raise ConsoleNoActiveHostError(
+                f"Active Host socket epoch {conn.host_epoch} does not match "
+                f"current epoch {current_epoch}."
+            )
+
+        req_id = secrets.token_hex(12)
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[WsConsoleResultMessage] = loop.create_future()
+        self._pending_console[req_id] = (host_id, current_epoch, future)
+
+        if not self._enqueue(
+            conn,
+            {
+                "type": "console_exec",
+                "req_id": req_id,
+                "command": clean_command,
+                "epoch": current_epoch,
+                "actor": safe_actor,
+            },
+        ):
+            self._pending_console.pop(req_id, None)
+            raise ConsoleNoActiveHostError("Active Host outbound queue is full.")
+
+        try:
+            result = await asyncio.wait_for(future, timeout=timeout)
+        except TimeoutError as exc:
+            raise ConsoleTimeoutError(f"Console command timed out after {timeout:.1f}s.") from exc
+        finally:
+            self._pending_console.pop(req_id, None)
+
+        if len(result.output.encode("utf-8")) > WS_CONSOLE_OUTPUT_MAX_BYTES:
+            raise ConsoleRelayError("Console command output exceeds 64 KiB limit.")
+        if not result.ok:
+            err_text = sanitize_terminal_text(
+                result.error or "Console command failed.",
+                allow_newlines=False,
+            )[:512]
+            raise ConsoleRelayError(err_text)
+        return sanitize_terminal_text(result.output, allow_newlines=True)
+
+
+__all__ = [
+    "ConsoleNoActiveHostError",
+    "ConsoleRelayError",
+    "ConsoleTimeoutError",
+    "EventPublisher",
+    "HANDOFF_DRAIN_TIMEOUT_SECONDS",
+    "HANDOFF_FLUSH_TIMEOUT_SECONDS",
+    "HANDOFF_PROMOTE_TIMEOUT_SECONDS",
+    "HANDOFF_TRANSFER_TIMEOUT_SECONDS",
+    "HandoffConflictError",
+    "HandoffError",
+    "HandoffInProgressError",
+    "HandoffUnauthorizedError",
+    "WS_AUTH_TIMEOUT_SECONDS",
+    "WS_CLOSE_AUTH_FAILED",
+    "WS_CLOSE_DUPLICATE_HOST",
+    "WS_CLOSE_MESSAGE_TOO_BIG",
+    "WS_CLOSE_POLICY",
+    "WS_CLOSE_RATE_LIMITED",
+    "WS_CLOSE_REPLACED",
+    "WS_CLOSE_SLOW_CONSUMER",
+    "WS_CLOSE_TRY_AGAIN_LATER",
+    "WS_CONSOLE_LOG_MAX_CHARS",
+    "WS_CONSOLE_LOG_RATE_LIMIT",
+    "WS_CONSOLE_OUTPUT_MAX_BYTES",
+    "WS_DEFAULT_DEAD_SECONDS",
+    "WS_DEFAULT_DISCONNECT_DEBOUNCE_SECONDS",
+    "WS_DEFAULT_FAILOVER_COOLDOWN_SECONDS",
+    "WS_DEFAULT_PING_INTERVAL_SECONDS",
+    "WS_DEFAULT_SUSPECT_SECONDS",
+    "WS_INBOUND_RATE_LIMIT",
+    "WS_INBOUND_RATE_WINDOW_SECONDS",
+    "WS_MAX_CONNECTIONS",
+    "WS_MAX_FRAME_BYTES",
+    "WS_MAX_POSTAUTH_PER_IP",
+    "WS_MAX_PREAUTH_PER_IP",
+    "WS_OUTBOUND_QUEUE_SIZE",
+    "WS_QUERY_SECRET_PARAMS",
+    "WsHub",
+    "WsHubError",
+]

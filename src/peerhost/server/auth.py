@@ -12,13 +12,17 @@ import hmac
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal, TypeAlias
 
 import jwt
 
 from peerhost.shared.files import verify_sha256
 
 _REQUIRED_CLAIMS: list[str] = ["exp", "iat", "sub", "jti"]
+
+
+def _is_valid_epoch(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 class TokenValidationError(Exception):
@@ -34,6 +38,7 @@ class MintedToken:
     jti: str
     issued_at: datetime
     expires_at: datetime
+    epoch: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +49,10 @@ class VerifiedToken:
     jti: str
     issued_at: int
     expires_at: int
+    epoch: int | None = None
+
+
+TokenClaims: TypeAlias = VerifiedToken
 
 
 class TokenService:
@@ -83,24 +92,29 @@ class TokenService:
         *,
         ttl_seconds: int | None = None,
         now: datetime | None = None,
+        epoch: int | None = None,
     ) -> MintedToken:
-        """Mint a signed HS256 JWT with ``sub``, ``iat``, ``exp``, and unique ``jti``."""
+        """Mint a signed HS256 JWT with ``sub``, ``iat``, ``exp``, ``jti``, and optional epoch."""
         if not host_id:
             raise ValueError("host_id must not be empty.")
         ttl = self._default_ttl_seconds if ttl_seconds is None else ttl_seconds
-        if ttl < 1:
+        if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
             raise ValueError("ttl_seconds must be at least 1.")
+        if epoch is not None and not _is_valid_epoch(epoch):
+            raise ValueError("epoch must be a non-negative integer.")
 
         issued_at = (now if now is not None else datetime.now(UTC)).astimezone(UTC)
         expires_at = issued_at + timedelta(seconds=ttl)
         jti = secrets.token_urlsafe(24)
 
-        payload = {
+        payload: dict[str, Any] = {
             "sub": host_id,
             "iat": int(issued_at.timestamp()),
             "exp": int(expires_at.timestamp()),
             "jti": jti,
         }
+        if epoch is not None:
+            payload["epoch"] = epoch
         encoded = jwt.encode(payload, self._secret_key, algorithm=self._algorithm)
         token_str = encoded if isinstance(encoded, str) else encoded.decode("ascii")
 
@@ -110,10 +124,14 @@ class TokenService:
             jti=jti,
             issued_at=issued_at,
             expires_at=expires_at,
+            epoch=epoch,
         )
 
     def decode_token(self, token: str) -> VerifiedToken:
         """Decode and strictly verify an HS256 session JWT.
+
+        Legacy tokens omitting the optional ``epoch`` claim decode cleanly with
+        ``epoch=None``. When present, ``epoch`` must be a non-boolean integer ``>= 0``.
 
         Raises:
             TokenValidationError: On any signature, expiry, algorithm, or claim failure.
@@ -156,7 +174,20 @@ class TokenService:
         ):
             raise TokenValidationError("Token claims are invalid.")
 
-        return VerifiedToken(subject=subject, jti=jti, issued_at=iat, expires_at=exp)
+        epoch: int | None = None
+        if "epoch" in payload:
+            raw_epoch = payload["epoch"]
+            if not _is_valid_epoch(raw_epoch):
+                raise TokenValidationError("Token epoch claim is invalid.")
+            epoch = raw_epoch
+
+        return VerifiedToken(
+            subject=subject,
+            jti=jti,
+            issued_at=iat,
+            expires_at=exp,
+            epoch=epoch,
+        )
 
     @staticmethod
     def hash_token(token: str) -> str:
@@ -190,6 +221,7 @@ class TokenService:
 
 __all__ = [
     "MintedToken",
+    "TokenClaims",
     "TokenService",
     "TokenValidationError",
     "VerifiedToken",

@@ -11,18 +11,22 @@ import ipaddress
 import json
 import logging
 import os
+import re
+import shlex
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
-from peerhost.shared.files import read_json
+from peerhost.shared.files import atomic_write_json, read_json
 from peerhost.shared.paths import (
     default_repo_root,
     validate_hostname,
     validate_java_version,
     validate_jvm_memory,
+    validate_loopback_url,
     validate_safe_identifier,
     validate_server_jar,
 )
@@ -42,7 +46,41 @@ DEFAULT_TRUSTED_PROXY_IPS: tuple[str, ...] = ("127.0.0.1", "::1")
 # Configurable server bind address default (overridable via PEERHOST_HOST / PEERHOST_SERVER_HOST).
 DEFAULT_BIND_HOST: str = "0.0.0.0"  # noqa: S104  # nosec B104
 
+DEFAULT_RETAIN_SNAPSHOTS: int = 5
+DEFAULT_MAX_ORPHAN_BLOB_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_MAX_BATCH_WIRE_BYTES: int = 64 * 1024 * 1024  # 64 MiB
+DEFAULT_MAX_BATCH_RAW_BYTES: int = 128 * 1024 * 1024  # 128 MiB
+DEFAULT_SNAPSHOT_INTERVAL_SECONDS: int = 60
+DEFAULT_WS_HEARTBEAT_INTERVAL: float = 1.0
+DEFAULT_WS_LEASE_TIMEOUT: float = 5.0
+DEFAULT_SLOT_PORT_START: int = 25600
+DEFAULT_SLOT_PORT_COUNT: int = 32
+DEFAULT_ADMIN_SESSION_TTL_SECONDS: int = 28_800  # 8 hours
+DEFAULT_ADMIN_AUDIT_MAX_ROWS: int = 10_000
+DEFAULT_LIMBO_SERVER: str = "limbo"
+
+ADMIN_SETTINGS_FILENAME: str = "admin_settings.json"
+ADMIN_MUTABLE_SETTING_KEYS: tuple[str, ...] = (
+    "mirror_sync",
+    "heartbeat_interval",
+    "lock_timeout",
+    "max_upload_bytes",
+    "max_world_bytes",
+    "max_world_files",
+    "jvm_min_memory",
+    "jvm_max_memory",
+    "java_version",
+    "server_jar",
+    "game_hostname",
+    "game_local_port",
+    "tunnel_provider",
+    "snapshot_interval_seconds",
+)
+_ADMIN_MUTABLE_KEY_SET: frozenset[str] = frozenset(ADMIN_MUTABLE_SETTING_KEYS)
+_CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
 ProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+TunnelProvider = Literal["cloudflared", "rathole", "frp", "none"]
 
 _PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
     "change_this_to_a_secure_key",
@@ -84,6 +122,47 @@ def _is_placeholder_secret(value: str) -> bool:
     return any(marker in folded for marker in _PLACEHOLDER_SECRET_MARKERS)
 
 
+def jvm_memory_to_mib(spec: str) -> int:
+    """Convert a validated JVM memory specifier (e.g. ``'4G'``, ``'2048M'``) into MiB."""
+    normalized = validate_jvm_memory(spec, field_name="JVM memory")
+    amount = int(normalized[:-1])
+    return amount * 1024 if normalized.endswith("G") else amount
+
+
+def _extract_start_command_jars(start_command: str | None) -> list[str]:
+    """Extract ``-jar <target>`` values from a legacy ``start_command`` when parseable."""
+    if not start_command or not start_command.strip():
+        return []
+    try:
+        parsed_args = shlex.split(start_command, posix=True)
+    except ValueError:
+        logger.warning("Unable to parse start_command while extracting -jar targets.")
+        return []
+
+    targets: list[str] = []
+    for idx, arg in enumerate(parsed_args[:-1]):
+        if arg == "-jar":
+            candidate = parsed_args[idx + 1].strip()
+            if candidate and not candidate.startswith("-"):
+                targets.append(candidate)
+    return targets
+
+
+def build_world_sync_policy(settings: ServerSettings) -> SyncPolicy:
+    """Derive the active ``WorldStore`` :class:`SyncPolicy` with dynamic JAR restrictions."""
+    extra_restricted: list[str] = []
+    if settings.server_jar and settings.server_jar.strip():
+        extra_restricted.append(settings.server_jar.strip())
+    extra_restricted.extend(_extract_start_command_jars(settings.start_command))
+    if not extra_restricted:
+        return DEFAULT_SYNC_POLICY
+    return DEFAULT_SYNC_POLICY.with_extra_restricted(extra_restricted)
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return left == right or left.is_relative_to(right) or right.is_relative_to(left)
+
+
 class ServerSettings(BaseSettings):
     """Typed Coordinator Server settings backed by env vars and optional JSON file."""
 
@@ -99,10 +178,13 @@ class ServerSettings(BaseSettings):
     # --- Security & Authentication ---
     secret_key: str = Field(default="", repr=False)
     api_key: str = Field(default="", repr=False)
+    admin_key: str = Field(default="", repr=False)
     require_api_key: bool = Field(default=True)
     allow_anonymous_read: bool = Field(default=False)
     algorithm: Literal["HS256"] = Field(default="HS256")
     token_ttl_seconds: int = Field(default=DEFAULT_TOKEN_TTL_SECONDS, ge=1)
+    admin_session_ttl_seconds: int = Field(default=DEFAULT_ADMIN_SESSION_TTL_SECONDS, ge=1)
+    admin_audit_max_rows: int = Field(default=DEFAULT_ADMIN_AUDIT_MAX_ROWS, ge=1)
 
     # --- Session Lease & Limits ---
     heartbeat_interval: int = Field(default=10, ge=1)
@@ -118,6 +200,30 @@ class ServerSettings(BaseSettings):
     max_world_files: int | None = Field(default=None, ge=1)
     rate_limit_requests: int = Field(default=120, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1)
+
+    # --- v3 Delta Sync, Snapshots, WS Failover & Game Proxy ---
+    retain_snapshots: int = Field(default=DEFAULT_RETAIN_SNAPSHOTS, ge=1)
+    max_orphan_blob_bytes: int = Field(default=DEFAULT_MAX_ORPHAN_BLOB_BYTES, ge=0)
+    max_batch_wire_bytes: int = Field(default=DEFAULT_MAX_BATCH_WIRE_BYTES, ge=8)
+    max_batch_raw_bytes: int = Field(default=DEFAULT_MAX_BATCH_RAW_BYTES, ge=1)
+    snapshot_interval_seconds: int = Field(default=DEFAULT_SNAPSHOT_INTERVAL_SECONDS, ge=1)
+    ws_heartbeat_interval: float = Field(
+        default=DEFAULT_WS_HEARTBEAT_INTERVAL,
+        gt=0.0,
+        allow_inf_nan=False,
+    )
+    ws_lease_timeout: float = Field(
+        default=DEFAULT_WS_LEASE_TIMEOUT,
+        gt=0.0,
+        allow_inf_nan=False,
+    )
+    gate_api_url: str = Field(default="")
+    allow_remote_gate_api: bool = Field(default=False)
+    tunnel_provider: TunnelProvider = Field(default="cloudflared")
+    proxy_enabled: bool = Field(default=False)
+    limbo_server: str = Field(default=DEFAULT_LIMBO_SERVER)
+    slot_port_start: int = Field(default=DEFAULT_SLOT_PORT_START, ge=1024, le=65535)
+    slot_port_count: int = Field(default=DEFAULT_SLOT_PORT_COUNT, ge=1, le=1024)
 
     # --- World Launch & Sync Metadata ---
     start_command: str | None = Field(default=None)
@@ -138,6 +244,7 @@ class ServerSettings(BaseSettings):
     storage_dir: Path = Field(default_factory=_default_storage_dir)
     world_dir: Path | None = Field(default=None)
     meta_dir: Path | None = Field(default=None)
+    blobs_dir: Path | None = Field(default=None)
     tunnel_dir: Path | None = Field(default=None)
 
     # --- HTTP Server & Features ---
@@ -160,6 +267,13 @@ class ServerSettings(BaseSettings):
     def _strip_secrets(cls, value: str) -> str:
         return value.strip()
 
+    @field_validator("admin_key")
+    @classmethod
+    def _clean_admin_key(cls, value: str) -> str:
+        if _CONTROL_CHAR_RE.search(value):
+            raise ValueError("PEERHOST_ADMIN_KEY must not contain control characters.")
+        return value.strip()
+
     @field_validator("tunnel_name")
     @classmethod
     def _validate_tunnel_name(cls, value: str) -> str:
@@ -169,6 +283,11 @@ class ServerSettings(BaseSettings):
     @classmethod
     def _validate_api_tunnel_name(cls, value: str) -> str:
         return validate_safe_identifier(value, name="api_tunnel_name")
+
+    @field_validator("limbo_server")
+    @classmethod
+    def _validate_limbo_server(cls, value: str) -> str:
+        return validate_safe_identifier(value, name="limbo_server")
 
     @field_validator("game_hostname")
     @classmethod
@@ -248,6 +367,31 @@ class ServerSettings(BaseSettings):
                 f"lock_timeout ({self.lock_timeout}) must be greater than "
                 f"heartbeat_interval ({self.heartbeat_interval})."
             )
+        if jvm_memory_to_mib(self.jvm_min_memory) > jvm_memory_to_mib(self.jvm_max_memory):
+            raise ValueError(
+                f"jvm_min_memory ({self.jvm_min_memory}) must be less than or equal to "
+                f"jvm_max_memory ({self.jvm_max_memory})."
+            )
+        if self.ws_lease_timeout <= self.ws_heartbeat_interval:
+            raise ValueError(
+                f"ws_lease_timeout ({self.ws_lease_timeout}) must be greater than "
+                f"ws_heartbeat_interval ({self.ws_heartbeat_interval})."
+            )
+        if self.slot_port_start + self.slot_port_count - 1 > 65535:
+            raise ValueError(
+                f"Slot port pool {self.slot_port_start}.."
+                f"{self.slot_port_start + self.slot_port_count - 1} exceeds 65535."
+            )
+
+        cleaned_gate_url = self.gate_api_url.strip()
+        if cleaned_gate_url:
+            self.gate_api_url = validate_loopback_url(
+                cleaned_gate_url,
+                allow_remote=self.allow_remote_gate_api,
+                name="gate_api_url",
+            )
+        else:
+            self.gate_api_url = ""
 
         self._trusted_proxy_networks = tuple(
             ipaddress.ip_network(entry, strict=False) for entry in self.trusted_proxy_ips
@@ -266,7 +410,7 @@ class ServerSettings(BaseSettings):
                 else (resolved_root / raw_storage).resolve()
             )
 
-        for attr in ("world_dir", "meta_dir", "tunnel_dir"):
+        for attr in ("world_dir", "meta_dir", "blobs_dir", "tunnel_dir"):
             raw_path: Path | None = getattr(self, attr)
             if raw_path is not None:
                 expanded = raw_path.expanduser()
@@ -279,14 +423,26 @@ class ServerSettings(BaseSettings):
 
         world = self.resolved_world_dir.resolve()
         meta = self.resolved_meta_dir.resolve()
+        blobs = self.resolved_blobs_dir.resolve()
         tunnel = self.resolved_tunnel_dir.resolve()
 
-        if meta == world or meta.is_relative_to(world) or world.is_relative_to(meta):
+        if _paths_overlap(meta, world):
             raise ValueError("meta_dir and world_dir must be disjoint directories.")
-        if tunnel == world or tunnel.is_relative_to(world) or world.is_relative_to(tunnel):
+        if _paths_overlap(tunnel, world):
             raise ValueError("tunnel_dir and world_dir must be disjoint directories.")
         if resolved_root == world or resolved_root.is_relative_to(world):
             raise ValueError("world_dir must not equal or contain repo_root.")
+
+        # Threat model T4: CAS blobs_dir must be strictly disjoint from world, meta, tunnel,
+        # and must not equal or contain repo_root.
+        if _paths_overlap(blobs, world):
+            raise ValueError("blobs_dir and world_dir must be disjoint directories.")
+        if _paths_overlap(blobs, meta):
+            raise ValueError("blobs_dir and meta_dir must be disjoint directories.")
+        if _paths_overlap(blobs, tunnel):
+            raise ValueError("blobs_dir and tunnel_dir must be disjoint directories.")
+        if resolved_root == blobs or resolved_root.is_relative_to(blobs):
+            raise ValueError("blobs_dir must not equal or contain repo_root.")
 
         return self
 
@@ -304,6 +460,11 @@ class ServerSettings(BaseSettings):
     def resolved_meta_dir(self) -> Path:
         """Concrete path to the server metadata directory (holds ``session.json``)."""
         return self.meta_dir if self.meta_dir is not None else self.storage_dir / "meta"
+
+    @property
+    def resolved_blobs_dir(self) -> Path:
+        """Concrete path to the sharded BLAKE3 CAS blob storage directory."""
+        return self.blobs_dir if self.blobs_dir is not None else self.storage_dir / "blobs"
 
     @property
     def resolved_tunnel_dir(self) -> Path:
@@ -350,6 +511,22 @@ class ServerSettings(BaseSettings):
                     f"PEERHOST_API_KEY must be at least {MIN_API_KEY_LENGTH} characters long "
                     f"(got {len(api_key)})."
                 )
+
+        admin_key = self.admin_key.strip()
+        if admin_key:
+            from peerhost.server.admin_auth import validate_admin_key
+
+            validate_admin_key(
+                admin_key,
+                api_key=api_key,
+                secret_key=secret,
+            )
+
+        if self.proxy_enabled and not self.gate_api_url:
+            raise ValueError(
+                "PEERHOST_GATE_API_URL is required when PEERHOST_PROXY_ENABLED is true."
+            )
+
         if not self.require_api_key:
             logger.warning(
                 "SECURITY WARNING: PEERHOST_REQUIRE_API_KEY is disabled (require_api_key=False). "
@@ -375,7 +552,18 @@ class ServerSettings(BaseSettings):
             jvm_min_memory=self.jvm_min_memory,
             jvm_max_memory=self.jvm_max_memory,
             server_jar=self.server_jar,
+            protocol_version=3,
+            delta_sync_enabled=True,
+            tunnel_provider=self.tunnel_provider,
+            proxy_enabled=self.proxy_enabled,
+            snapshot_interval_seconds=self.snapshot_interval_seconds,
+            ws_heartbeat_interval=self.ws_heartbeat_interval,
+            ws_lease_timeout=self.ws_lease_timeout,
         )
+
+    def to_mutable_admin_dict(self) -> dict[str, Any]:
+        """Return the exact 14 safe operator-mutable settings (zero secrets or paths)."""
+        return {key: getattr(self, key) for key in ADMIN_MUTABLE_SETTING_KEYS}
 
     @classmethod
     def load(
@@ -446,16 +634,77 @@ class ServerSettings(BaseSettings):
         return cls(**merged)
 
 
+def apply_admin_settings_overrides(
+    settings: ServerSettings,
+    overrides: Mapping[str, Any],
+) -> ServerSettings:
+    """Return a validated copy of ``settings`` with strictly allowlisted mutable keys applied."""
+    unknown = sorted(set(overrides) - _ADMIN_MUTABLE_KEY_SET)
+    if unknown:
+        raise ValueError(f"Unsupported mutable setting key(s): {', '.join(unknown)}.")
+    base_data = settings.model_dump()
+    base_data.update({key: overrides[key] for key in overrides})
+    return ServerSettings(**base_data)
+
+
+def load_admin_settings_overrides(meta_dir: Path) -> dict[str, Any]:
+    """Safely read persisted allowlisted admin overrides from ``meta_dir/admin_settings.json``."""
+    target = meta_dir / ADMIN_SETTINGS_FILENAME
+    try:
+        if target.is_symlink() or not target.is_file():
+            if target.is_symlink():
+                logger.warning("Ignoring symlinked admin settings file at %s.", target)
+            return {}
+        loaded = read_json(target, default=None)
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring unreadable admin settings override file %s: %s", target, exc)
+        return {}
+    if not isinstance(loaded, dict):
+        logger.warning("Ignoring malformed admin settings file %s (expected JSON object).", target)
+        return {}
+    return {key: value for key, value in loaded.items() if key in _ADMIN_MUTABLE_KEY_SET}
+
+
+def save_admin_settings_overrides(meta_dir: Path, overrides: Mapping[str, Any]) -> Path:
+    """Atomically persist strictly allowlisted admin overrides with mode ``0o600``."""
+    target = meta_dir / ADMIN_SETTINGS_FILENAME
+    if target.is_symlink():
+        raise ValueError("Refusing to write to symlinked admin_settings.json.")
+    filtered = {key: overrides[key] for key in ADMIN_MUTABLE_SETTING_KEYS if key in overrides}
+    atomic_write_json(target, filtered, mode=0o600)
+    return target
+
+
 __all__ = [
+    "ADMIN_MUTABLE_SETTING_KEYS",
+    "ADMIN_SETTINGS_FILENAME",
+    "DEFAULT_ADMIN_AUDIT_MAX_ROWS",
+    "DEFAULT_ADMIN_SESSION_TTL_SECONDS",
     "DEFAULT_BIND_HOST",
+    "DEFAULT_LIMBO_SERVER",
+    "DEFAULT_MAX_BATCH_RAW_BYTES",
+    "DEFAULT_MAX_BATCH_WIRE_BYTES",
     "DEFAULT_MAX_CONCURRENT_CONNECTIONS",
     "DEFAULT_MAX_CONCURRENT_UPLOADS",
+    "DEFAULT_MAX_ORPHAN_BLOB_BYTES",
     "DEFAULT_MAX_UPLOAD_BYTES",
+    "DEFAULT_RETAIN_SNAPSHOTS",
+    "DEFAULT_SLOT_PORT_COUNT",
+    "DEFAULT_SLOT_PORT_START",
+    "DEFAULT_SNAPSHOT_INTERVAL_SECONDS",
     "DEFAULT_TOKEN_TTL_SECONDS",
     "DEFAULT_TRUSTED_PROXY_IPS",
     "DEFAULT_UPLOAD_CHUNK_TIMEOUT_SECONDS",
+    "DEFAULT_WS_HEARTBEAT_INTERVAL",
+    "DEFAULT_WS_LEASE_TIMEOUT",
     "MIN_API_KEY_LENGTH",
     "MIN_SECRET_KEY_LENGTH",
     "ProxyNetwork",
     "ServerSettings",
+    "TunnelProvider",
+    "apply_admin_settings_overrides",
+    "build_world_sync_policy",
+    "jvm_memory_to_mib",
+    "load_admin_settings_overrides",
+    "save_admin_settings_overrides",
 ]

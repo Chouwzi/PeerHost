@@ -1,7 +1,7 @@
 <h1 align="center">PeerHost</h1>
 
 <p align="center">
-  <strong>Hybrid P2P &amp; Distributed Cloud Infrastructure for Decentralized Game Server Hosting</strong>
+  <strong>Hybrid P2P &amp; Distributed Cloud Infrastructure for Shared Minecraft Server Hosting</strong>
 </p>
 
 <p align="center">
@@ -9,12 +9,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-blue?style=flat-square" alt="Version" /></a>
+  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-blue?style=flat-square" alt="Version 2.0.0" /></a>
   <img src="https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/framework-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
-  <img src="https://img.shields.io/badge/tunnels-Cloudflare-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Tunnels" />
+  <img src="https://img.shields.io/badge/admin%20ui-Preact%20SPA-673AB8?style=flat-square" alt="Preact SPA" />
+  <img src="https://img.shields.io/badge/tunnels-cloudflared%20%7C%20rathole%20%7C%20frp-F38020?style=flat-square" alt="Pluggable Tunnels" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4?style=flat-square" alt="Platform" />
-  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-ruff%20%7C%20mypy%20%7C%20bandit%20%7C%20pytest-2EA44F?style=flat-square" alt="CI Checks" /></a>
+  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-python%20%7C%20frontend%20%7C%20java21-2EA44F?style=flat-square" alt="CI Checks" /></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-MIT-red?style=flat-square" alt="License: MIT" /></a>
 </p>
 
@@ -22,45 +23,67 @@
 
 ## Overview
 
-**PeerHost** is a distributed, hybrid peer-to-peer (P2P) hosting infrastructure engineered to eliminate the high cost of dedicated 24/7 game servers. By decoupling session coordination from heavy game server execution, PeerHost allows any authorized player in a community to dynamically claim the **Host** role, synchronize **World** state in real time, and route player traffic securely via **Cloudflare Tunnels** without port forwarding or public IP exposure.
+**PeerHost** lets a group of players share hosting duty for a single Minecraft **World** without paying for an always-on, high-RAM game server VPS. A lightweight FastAPI **Coordinator Server** handles authentication, lease locking, atomic **Snapshot** storage, **Standby** election, and an optional web **Admin Console** (`/admin`), while the active **Host** runs Minecraft locally and publishes gameplay through a pluggable outbound **Tunnel** — with optional Minekube Gate + PicoLimbo **Game Proxy** integration so players stay connected during failover or **Handoff**.
 
-Core domain terminology is maintained in [GLOSSARY.md](GLOSSARY.md), architectural decisions are recorded in [`docs/adr/`](docs/adr/0001-src-deep-module-architecture.md), and release history (including the `v1.0.0` → `v2.0.0` migration guide) is tracked in [CHANGELOG.md](CHANGELOG.md).
+> [!NOTE]
+> **Release status:** The package version currently remains `2.0.0` while the v3 realtime delta sync, instant failover, Paper hot-standby plugin, and VPS Admin Console capabilities undergo integration testing. SemVer `v3.0.0` release tagging is planned after `develop` validation completes.
+
+Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decisions are documented in [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md)), and release history is tracked in [CHANGELOG.md](CHANGELOG.md).
+
+---
+
+## What Is New in v3
+
+1. **Real-Time Anvil Delta Sync & Atomic Snapshots (Phase 1)**
+   - Lossless Minecraft Anvil `.mca` chunk-slot chunking (`BLAKE3` 64-hex digests, 4 KiB sector boundaries, no NBT decompression) plus fixed 4 KiB blocks for large non-`.mca` files.
+   - `PHB1` batched blob transfers with selective `zstd` compression (only uncompressed type `3`, LZ4 type `4`, and compressible text/JSON; never recompresses already-compressed GZIP/ZLIB chunks or `.dat` files).
+   - Immutable, monotonic **Snapshot** revisions (`rev`) committed atomically in SQLite WAL (`snapshots.db`), sharded CAS **Blob** storage (`app/storage/blobs/`), and optional local Source RCON quiescing (`save-off` / `save-all flush` / `save-on`).
+   - Streaming Server-Sent Events (`GET /world/events`, `Last-Event-ID` resume) via FastAPI native `EventSourceResponse` plus optional HTTP/2 client multiplexing (`h2`).
+   - Fast single-frame `zstd` tar cold-clone archives (`GET /world/snapshots/{rev}/archive`) with strict archive extraction safety checks.
+   - Full backward compatibility: v2 HTTP routes stay intact and v3 clients degrade cleanly against v2 servers.
+2. **Fast Failover, Epoch Fencing & Pluggable Tunnels (Phase 2)**
+   - Persistent WebSocket control channel (`WS /world/ws/control`, first-frame auth, browser `Origin` rejected) with asymmetric lease timing (`T_local = 4.0s < T_coord = 5.0s`) so a partitioned **Host** self-demotes before the Coordinator promotes a **Standby**.
+   - 4-layer **Host Epoch** fencing: monotonic `host_epoch` seeded from SQLite `MAX(epoch)`, `X-PeerHost-Epoch` / `expected_epoch` (`409 EPOCH_STALE`), serialized `run_if_active_host` lock validation, and per-epoch proxy backend slot routing.
+   - Weighted anti-spoof **Standby** election (`0.35` freshness, `0.20` measured RTT, `0.20` upload capped at 100 Mbps, `0.15` RAM headroom, `0.10` stability) with deterministic claim delays (`#2`: `0.0s`, `#3`: `0.4s`, others: `1.0–1.8s` `blake2b` jitter).
+   - Coordinated `/handoff [target_peer_id]` and `/snapshot [note]` CLI commands.
+   - Pluggable reverse **Tunnel** providers: `cloudflared`, `rathole` (Noise NK, ~8 MB RSS), `frp` (forced TLS, dynamic per-epoch ports), or `none`, with optional SHA-256 binary pinning (`PEERHOST_TUNNEL_BIN_SHA256`).
+   - Ready-to-run VPS **Game Proxy** stack under [`deploy/`](deploy/README.md) (`minekube/gate` + `Quozul/PicoLimbo`), removing the need for players to run `cloudflared access tcp`.
+3. **Paper 1.21+ Hot-Standby Plugin (Phase 3)**
+   - Optional `standby_mode = "hot_paper"` companion plugin under [`plugins/peerhost-standby/`](plugins/peerhost-standby/README.md) keeps a Paper JVM warm on an empty void dummy world and loads the synced survival world in ~2–5s over an HMAC-SHA256 authenticated loopback control endpoint (`127.0.0.1:25590`).
+4. **Fail-Closed VPS Admin Console (`/admin`)**
+   - Prebuilt Preact 10 + TypeScript + Vite SPA (~51.6 KiB gzipped JS+CSS, committed under `src/peerhost/server/static/` — zero Node.js required on the VPS).
+   - 8 bilingual (**EN / VI**) views (`Overview`, `Failover`, `Snapshots`, `Files`, `Addons`, `Players`, `Console`, `Settings`) plus `Ctrl/Cmd+K` jump palette, Light/Dark/System flat WCAG 2.1 AA/AAA palette, strict CSP (zero inline `style=` or `<script>`), and zero emojis.
+   - Completely hidden (**HTTP 404** on all `/admin` and `/admin/api/*` routes) whenever `PEERHOST_ADMIN_KEY` is unset.
 
 ---
 
 ## System Requirements
 
-Hardware and runtime requirements are determined by PeerHost's architecture, which separates the lightweight FastAPI **Coordinator Server** from the Java-based Minecraft server process.
-
 ### 1. Central Coordinator Server (VPS / Cloud Node)
 
-The coordinator server handles session lease locks, REST API routes, and streaming world delta backups. It does **not** execute game logic or render chunks, making low-cost cloud instances sufficient.
+The Coordinator Server does not run Minecraft game logic or chunk ticking.
 
-| Hardware Component | Minimum Requirement | Recommended Specification |
+| Hardware Component | Minimum (Coordinator only) | Minimum (Full v3 VPS stack with `deploy/`) | Recommended |
+| :--- | :--- | :--- | :--- |
+| **CPU Architecture** | 1 vCPU (x86_64 / ARM64) | 1 vCPU (x86_64 / ARM64) | 2 vCPUs |
+| **System Memory (RAM)** | 512 MB | 512 MB (~95–170 MB RSS w/ `rathole` + Gate + PicoLimbo) | 1 GB to 2 GB |
+| **Storage Capacity** | 5 GB SSD | 10 GB SSD | 20 GB+ SSD (depends on world & snapshot retention) |
+| **Network Bandwidth** | 20 Mbps | 50 Mbps | 100 Mbps+ unmetered |
+| **Operating System** | Linux (Ubuntu 22.04/24.04, Debian 12) or Windows | Linux (Ubuntu 24.04 / Debian 12 for Docker host-loopback) | Ubuntu 24.04 LTS |
+| **Runtime** | Python 3.11+ | Python 3.12 + Docker Compose v2 | Python 3.12 + Caddy/Nginx TLS |
+
+### 2. Client / Host Player PC
+
+| Hardware Component | Minimum | Recommended |
 | :--- | :--- | :--- |
-| **CPU Architecture** | 1 vCPU (x86_64 / ARM64) | 2 vCPUs |
-| **System Memory (RAM)** | 512 MB | 1 GB to 2 GB |
-| **Storage Capacity** | 5 GB (SSD) | 20 GB+ (SSD, depending on world size) |
-| **Network Upload/Download** | 20 Mbps bandwidth | 100 Mbps+ unmetered |
-| **Operating System** | Linux (Ubuntu 22.04 LTS / Debian 12) or Windows | Linux (Ubuntu 22.04 LTS / 24.04 LTS) |
-| **Runtime Environment** | Python 3.11+ | Python 3.12 with `uvicorn[standard]`, `FastAPI` &amp; `PyJWT` |
-
----
-
-### 2. Client Host Player (Game Server Execution Node)
-
-When a player claims the active host role, their local machine runs the Minecraft server engine (`server.jar`), the `cloudflared` TCP tunnel daemon, and the PeerHost sync engine.
-
-| Hardware Component | Minimum Requirement | Recommended Specification |
-| :--- | :--- | :--- |
-| **Processor (CPU)** | Quad-Core 3.0 GHz (e.g., Intel i5 8th Gen / Ryzen 5 2600) | Hexa-Core 3.5 GHz+ (e.g., Intel i5 12th Gen / Ryzen 5 5600X) |
-| **System Memory (RAM)** | **8 GB RAM** (4 GB allocated to Java heap `-Xmx4G`) | **16 GB RAM** (8 GB allocated to Java heap `-Xmx8G`) |
-| **Java Runtime Engine** | **JDK 17** (Required for Minecraft 1.20+) | **JDK 21 LTS** |
-| **Storage Media** | 10 GB High-Speed NVMe / SSD | 30 GB+ High-Speed NVMe |
-| **Network Upload Speed** | **10 Mbps** Upload (For 2–4 connected players) | **50 Mbps+** Upload (For 8+ connected players) |
+| **Processor (CPU)** | Quad-Core 3.0 GHz | Hexa-Core 3.5 GHz+ |
+| **System Memory (RAM)** | **8 GB RAM** (4 GB Java heap `-Xmx4G`) | **16 GB RAM** (8 GB Java heap `-Xmx8G`; +400–700 MB idle if `hot_paper`) |
+| **Java Runtime** | **JDK 17** (Minecraft 1.20+) | **JDK 21 LTS** (required for Minecraft 1.20.5+/1.21+ & `PeerHostStandby`) |
+| **Storage Media** | 10 GB SSD / NVMe | 30 GB+ NVMe |
+| **Upload Speed** | **10 Mbps** (2–4 players) | **50 Mbps+** (8+ players) |
 | **Operating System** | Windows 10/11 64-bit or Linux | Windows 11 64-bit or Ubuntu Linux |
 
-> **Note on Memory Allocation**: Java heap memory is configured safely via structured settings (`jvm_min_memory`, `jvm_max_memory`, `server_jar`) rather than arbitrary shell strings (legacy `start_command` is disabled by default unless explicitly opted in). Ensure the host machine has sufficient physical RAM for both the Java heap and the operating system.
+> **Memory note:** Java heap sizing uses validated structured settings (`jvm_min_memory`, `jvm_max_memory`, `server_jar`) rather than arbitrary shell strings (`start_command` is disabled by default unless explicitly opted in).
 
 ---
 
@@ -69,50 +92,38 @@ When a player claims the active host role, their local machine runs the Minecraf
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Player as Participant (Client)
-    actor Host as Active Host
-    participant Coord as Coordinator Server (FastAPI)
-    participant CF as Cloudflare Tunnel
+    actor Player as Minecraft Player
+    participant Gate as Game Proxy (Gate + PicoLimbo)
+    participant Coord as Coordinator Server (FastAPI + SQLite WAL)
+    actor Host as Active Host (Epoch N)
+    actor Standby as Ranked Standby (#2)
 
-    Player->>Coord: GET /world/session (X-API-Key)
-    alt No Active Host
-        Host->>Coord: POST /world/session (X-API-Key) — Claim Lease Lock
-        Coord-->>Host: Signed HS256 JWT + Heartbeat / Lock Timing
-        Host->>Coord: GET /world/manifest & Stream Changed Files (SHA-256 verified)
-        Host->>Host: Launch Local Minecraft Server & Scoped Cloudflare Tunnel
-        Host->>Coord: POST /world/session/heartbeat (Bearer JWT)
-    end
-    Player->>CF: Connect via local TCP listener (127.0.0.1:2812)
-    CF->>Host: Route TCP traffic to local Minecraft server
-    Host->>Coord: POST /world/files/{path} (Bearer JWT + X-File-Hash)
+    Host->>Coord: POST /world/session (X-API-Key) - Claim Lease Lock
+    Coord-->>Host: HS256 JWT + host_epoch N
+    Host->>Coord: WS /world/ws/control (first-frame auth, T_local=4s < T_coord=5s)
+    Host->>Host: Start Minecraft + Outbound Tunnel (rathole / frp / cloudflared)
+    Coord->>Gate: ConnectRPC RegisterServer (127.0.0.1:25600+slot)
+    Player->>Gate: Connect to mc.example.com:25565 (stock client)
+    Gate->>Host: Route traffic via loopback tunnel slot
+
+    Host->>Coord: POST /world/blobs/missing & /batch (BLAKE3, PHB1, zstd)
+    Host->>Coord: POST /world/snapshots (expected_epoch=N)
+    Coord-->>Standby: SSE GET /world/events (snapshot_committed rev=R)
+    Standby->>Coord: POST /world/blobs/fetch (changed chunks only)
+
+    Note over Gate,Standby: Graceful /handoff or sudden Host disconnect
+    Coord->>Gate: Move players temporarily to PicoLimbo
+    Standby->>Coord: Claim host_epoch N+1 & load world (cold / hot_paper)
+    Coord->>Gate: Register new slot & reconnect players
 ```
 
-### Key Runtime & Stack Highlights
-
-- **Single `src/peerhost` package (`pyproject.toml`, `hatchling`)** organized around deep modules (`shared`, `server`, `client`, `launcher`) with zero import-time side effects and full static typing.
-- **Authentication & JWT (`PyJWT`)**: Replaces unmaintained `python-jose` with `PyJWT` (pinned `HS256`, standard `exp` / `iat` / `jti` claims). Active tokens are persisted only as SHA-256 digests (`0o600`), never as plaintext JWTs.
-- **Unified HTTP stack (`httpx`)**: Replaces the legacy `requests` + `aiohttp` split in the client with a single pooled async `httpx.AsyncClient` behind the `CoordinatorPort` seam (shared with in-process FastAPI testing). Standalone `bootstrap.py` / `launcher.py` keep minimal `requests` compatibility for PyInstaller distribution.
-- **Trimmed footprint**: Unused legacy `sqlmodel`, `python_nbt`, `python-multipart`, and dead `worlds` / `file_index` modules have been removed.
-- **Backward-compatible shims**: `app/main.py` (`uvicorn app.main:app`) and `client/client.py` (`python client/client.py`) remain working thin shims delegating into `src/peerhost`.
-
----
-
-## Feature Comparison
-
-| Capability | Traditional VPS | Pure P2P (Hamachi/VPN) | PeerHost |
-| :--- | :--- | :--- | :--- |
-| **Coordinator Cost** | High ($15–$50/mo) | Free | Ultra Low-spec VPS ($3/mo) |
-| **Server Execution** | Always-on VPS RAM/CPU | Host PC | Host PC (Shared Duty) |
-| **24/7 Availability** | Always Online | Requires Host Online | Dynamic (Any authorized peer can Host) |
-| **World Persistence** | Centralized | Host-dependent | Automatic SHA-256 Verified Cloud Sync |
-| **Port Forwarding** | Mandatory | Requires VPN App | None (Cloudflare Tunnel) |
-| **DDoS Protection** | Paid Extra | None | Built-in Cloudflare Protection |
+*(When `PEERHOST_PROXY_ENABLED=false` and `PEERHOST_TUNNEL_PROVIDER=cloudflared`, classic v2 mode continues to work via `cloudflared access tcp` on `127.0.0.1:2812`.)*
 
 ---
 
 ## Quick Start & Installation
 
-Requires **Python 3.11+** (CI targets **Python 3.12**). Create an isolated virtual environment first:
+Requires **Python 3.11+** (CI targets **Python 3.12**). Create an isolated virtual environment:
 
 ```bash
 git clone https://github.com/Chouwzi/PeerHost.git
@@ -121,32 +132,30 @@ python3 -m venv .venv
 source .venv/bin/activate  # Windows PowerShell: .venv\Scripts\Activate.ps1
 ```
 
-Install the package extras for your role via `pip` or `uv`:
+Install the package extras for your role with `pip` or `uv`:
 
 ```bash
-# Coordinator Server only
+# Coordinator Server (FastAPI >=0.135, uvicorn, PyJWT, httpx, blake3, zstandard, pyyaml)
 pip install -e ".[server]"
 
-# Client only
+# Client (httpx, h2, websockets, blake3, zstandard, rich, watchfiles, psutil)
 pip install -e ".[client]"
 
-# Launcher only
+# Launcher only (minimal requests extra; zero v3 native/binary deps)
 pip install -e ".[launcher]"
 
 # Full stack (server + client + launcher)
 pip install -e ".[all]"
 
-# Full stack + dev/QA tools (pytest, ruff, mypy, bandit)
-pip install -e ".[dev]"
-# Or faster with uv:
+# Full stack + QA/typing tools (pytest, ruff, mypy, bandit, types-PyYAML)
 uv pip install -e ".[dev]"
 ```
 
-*(Synced flat dependency files `requirements.txt` and `client/requirements.txt` are also provided for minimal container or client bundle installs.)*
+Synced flat requirement files (`requirements.txt` for server, `client/requirements.txt` for client bundles) are maintained alongside `pyproject.toml`.
 
-### Console Scripts & Preserved Shims
+### Console Scripts & Compatibility Shims
 
-| Role | Installed Console Script | Preserved Compatibility Shim |
+| Role | Console Script | Preserved Compatibility Shim |
 | :--- | :--- | :--- |
 | **Coordinator Server** | `peerhost-server` | `uvicorn app.main:app --host 0.0.0.0 --port 8000` |
 | **Client** | `peerhost-client` | `python client/client.py` |
@@ -154,19 +163,20 @@ uv pip install -e ".[dev]"
 
 ### End-User Release (Windows Players)
 
-1. Download `PeerHost.exe` from the latest **[GitHub Releases](https://github.com/Chouwzi/PeerHost/releases/latest)**.
-2. Place `PeerHost.exe` in a dedicated local folder and configure `PEERHOST_SERVER_URL` (e.g., `https://your-peerhost-server.example.com`) and `PEERHOST_API_KEY` (via environment or `launcher.json`).
-3. Launch `PeerHost.exe` and enter your player username (`host_id`).
-4. Wait for automatic SHA-256 verified world synchronization.
-5. Launch Minecraft and connect to `127.0.0.1:2812`.
+1. Download `PeerHost.exe` from **[GitHub Releases](https://github.com/Chouwzi/PeerHost/releases/latest)**.
+2. Place it in a dedicated folder and configure `PEERHOST_SERVER_URL` and `PEERHOST_API_KEY` (via environment variables or `launcher.json`).
+3. Run `PeerHost.exe`, enter your player identifier (`host_id`), and wait for verified synchronization.
+4. Connect in Minecraft:
+   - **With v3 VPS Game Proxy (`deploy/`):** connect directly to `mc.example.com:25565` (no `cloudflared` needed on player PCs).
+   - **With classic Cloudflare Tunnel:** connect to `127.0.0.1:2812`.
 
 ---
 
-## Coordinator Server Setup (For Admins)
+## Coordinator Server Setup
 
 ### 1. Copy Templates & Generate Secrets
 
-Runtime files (`.env`, `app/settings.json`, `client/settings.json`, `app/storage/meta/session.json`) are **gitignored**. Start from the committed templates:
+Runtime files (`.env`, `app/settings.json`, `client/settings.json`, `app/storage/meta/*`, `app/storage/blobs/`) are gitignored. Start from templates:
 
 ```bash
 cp .env.example .env
@@ -174,148 +184,161 @@ cp app/settings.example.json app/settings.json
 cp client/settings.example.json client/settings.json
 ```
 
-Generate cryptographically strong values for `PEERHOST_SECRET_KEY` (minimum **32 characters**) and `PEERHOST_API_KEY` (minimum **24 characters**); the server fails fast on startup if either is missing, too short, or matches a placeholder value (whenever `PEERHOST_REQUIRE_API_KEY=true` or `PEERHOST_API_KEY` is non-empty):
+Generate independent random secrets (`PEERHOST_SECRET_KEY` min **32 chars**, `PEERHOST_API_KEY` min **24 chars**, optional `PEERHOST_ADMIN_KEY` min **24 chars** and distinct from the first two):
 
 ```bash
-openssl rand -hex 32
-openssl rand -hex 32
+openssl rand -hex 32  # PEERHOST_SECRET_KEY
+openssl rand -hex 32  # PEERHOST_API_KEY
+openssl rand -hex 32  # PEERHOST_ADMIN_KEY (optional; leave blank to keep /admin returning 404)
 ```
 
-Populate `.env`:
-
-```dotenv
-PEERHOST_SECRET_KEY=<output-of-first-openssl-rand-hex-32>
-PEERHOST_API_KEY=<output-of-second-openssl-rand-hex-32>
-PEERHOST_ALGORITHM=HS256
-PEERHOST_SERVER_URL=https://your-peerhost-server.example.com
-PEERHOST_GAME_HOSTNAME=mc.example.com
-PEERHOST_GAME_LOCAL_PORT=2812
-PEERHOST_JAVA_VERSION=21
-```
-
-`app/settings.example.json` keeps `"secret_key": ""` intentionally — always supply secrets via environment variables or `.env`, never commit them to git.
-
-> [!CAUTION]
-> **Security Notice — Rotate Previously Deployed Secrets:** Historical commit `f3adfc0` recorded a signed session JWT in `app/storage/meta/session.json` prior to standard JWT `exp` claim enforcement. If you previously deployed a Coordinator Server using an older `secret_key`, **rotate `PEERHOST_SECRET_KEY` immediately**.
-
-### 2. Configure Client (`client/settings.json` or `.env`)
-
-```json
-{
-  "server_url": "https://your-peerhost-server.example.com",
-  "host_id": "",
-  "watch_dir": "./world",
-  "debug": false
-}
-```
-
-- `server_url` enforces **`https://`** by default (`http://localhost`, `http://127.0.0.1`, and `http://[::1]` are permitted for local development).
-- Set `PEERHOST_API_KEY` on clients and launchers; requests authenticate using the `X-API-Key` header (and active host mutations additionally send `Authorization: Bearer <jwt>`).
-
-### 3. Setup Cloudflare Tunnels (Hardened Credential Isolation)
-
-PeerHost uses two distinct Cloudflare Tunnels:
-- **API Tunnel (HTTP)**: Exposes the FastAPI Coordinator Server endpoint.
-- **Game Tunnel (TCP)**: Routes raw Minecraft TCP traffic to the active **Host**.
-
-Download `cloudflared` for your OS from [Cloudflare Releases](https://github.com/cloudflare/cloudflared/releases).
-
-**Client `cloudflared` resolution priority** (symlinks are rejected; optionally pin a 64-hex SHA-256 digest via `PEERHOST_CLOUDFLARED_SHA256`):
-1. Explicit `cloudflared_path` override (constructor argument)
-2. Local `runtime_dir` (`PEERHOST_RUNTIME_DIR`, default `./runtime`)
-3. System `PATH` (binaries inside `world_dir` are ignored unless opted in)
-4. World-synced `world_dir/cloudflared-tunnel/` — **disabled by default** (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`, including POSIX `chmod +x` gating)
-
-> [!IMPORTANT]
-> **Do NOT place `cert.pem`, `config.yaml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*`, or `<tunnel-uuid>.json` inside `app/storage/world_data/`.**
-> The server's `SyncPolicy` blocks host credential files from manifests and downloads so anonymous callers and **Participants** can never retrieve tunnel credentials.
-> - **Active Hosts**: Provision a narrow-scoped per-tunnel token and supply it only to authorized Hosts via **`PEERHOST_TUNNEL_TOKEN`** (passed to `cloudflared` via environment variable, never leaked in process args) or store a local tunnel config **outside** `world_dir`.
-> - **Participants**: Only need the `cloudflared` binary to run a local TCP access listener — no origin certificate or host credentials required.
-> - **API Tunnel (Server)**: Keep server tunnel credentials exclusively in `app/storage/server_tunnel/` (gitignored and outside `world_data`).
+Populate `.env` and start the server:
 
 ```bash
-# Example: create & route tunnels outside world_data
-cloudflared tunnel login
-cloudflared tunnel create peerhost-api
-cloudflared tunnel route dns peerhost-api your-peerhost-server.example.com
-
-cloudflared tunnel create peerhost-game
-cloudflared tunnel route dns peerhost-game mc.example.com
-# Obtain a scoped run token for authorized Host machines:
-cloudflared tunnel token peerhost-game
-```
-
-### 4. Launch Coordinator Server & Verify Health
-
-```bash
-# Console script (recommended)
 peerhost-server
-
-# Or preserved uvicorn shim
-uvicorn app.main:app --host 0.0.0.0 --port 8000
-```
-
-Verify the anonymous health probe:
-
-```bash
 curl -fsS http://127.0.0.1:8000/health
 # {"status":"ok"}
 ```
 
-### HTTP API Overview
+> [!CAUTION]
+> **Security Notice — Rotate Previously Deployed Secrets:** Historical commit `f3adfc0` recorded a signed session JWT in `app/storage/meta/session.json` prior to standard JWT `exp` claim enforcement. If you previously deployed a Coordinator Server using an older `secret_key`, **rotate `PEERHOST_SECRET_KEY` (and any previously reused keys) immediately**.
 
-| Method &amp; Path | Auth | Purpose |
-| :--- | :--- | :--- |
-| `GET /health` | None | Anonymous health check probe (`{"status": "ok"}`) |
-| `POST /world/session` | `X-API-Key` | Claim exclusive hosting **Lease Lock** and mint HS256 JWT |
-| `POST /world/session/heartbeat` | `Bearer <jwt>` | Renew active **Session** lease lock |
-| `GET /world/session` | `X-API-Key` or `Bearer` | Query active lock status (clears expired lock safely) |
-| `DELETE /world/session` | `Bearer <jwt>` | Release active hosting **Session** |
-| `POST /world/files/{path}` | `Bearer <jwt>` + `X-File-Hash` | Streamed upload with size cap, policy check &amp; SHA-256 verification |
-| `GET /world/files/{path}` | `X-API-Key` or `Bearer` | Streamed download (traversal &amp; credential paths blocked) |
-| `GET /world/config` | `X-API-Key` or `Bearer` | Fetch **Sync Policy**, tunnel &amp; runtime configuration |
-| `GET /world/manifest` | `X-API-Key` or `Bearer` | Fetch cached **World** file manifest (`path`, `hash`, `size`) |
-| `GET /client/manifest` | `X-API-Key` or `Bearer` | Fetch **Client Distribution** manifest (`peerhost/` + `client.py` + `requirements.txt`) |
-| `GET /client/files/{path}` | `X-API-Key` or `Bearer` | Stream allowed client distribution file |
-| `GET /launcher/source` | `X-API-Key` or `Bearer` | Fetch standalone `client_launcher/launcher.py` source |
+### 2. VPS Game Proxy & Tunnel Stack (`deploy/`)
+
+To enable direct player connections (`mc.example.com:25565`) and seamless failover with **PicoLimbo**, deploy the Compose stack in [`deploy/`](deploy/README.md):
+
+- **`minekube/gate`**: Minecraft Java proxy (`0.0.0.0:25565` public; ConnectRPC strictly on `127.0.0.1:8080`).
+- **`Quozul/PicoLimbo`**: Rust void fallback lobby (`127.0.0.1:25570`).
+- **Reverse tunnel profile** (choose one):
+  - `--profile rathole` *(recommended for 512 MB VPS)*: Noise NK encrypted tunnel (`:2333`, ~8 MB RSS).
+  - `--profile frp`: TLS-enforced `frps` with dynamic per-epoch ports (`:7000`, `127.0.0.1:25600-25631`, dashboard disabled).
+- Uses `network_mode: host` so internal sockets stay strictly on Linux loopback (`127.0.0.1`) without Docker bridge firewall bypasses.
+
+Set `PEERHOST_PROXY_ENABLED=true`, `PEERHOST_GATE_API_URL=http://127.0.0.1:8080`, and `PEERHOST_TUNNEL_PROVIDER=rathole` (or `frp`) on the Coordinator. See [`deploy/README.md`](deploy/README.md) for secret generation, `envsubst` rendering, `systemd`, Caddy TLS, and `ufw` rules.
+
+### 3. Pluggable Client Tunnel Setup (Credential Isolation)
+
+Active **Host** clients support `PEERHOST_TUNNEL_PROVIDER=cloudflared | rathole | frp | none`:
+
+- **`cloudflared`** (default): supply a narrow-scoped run token via `PEERHOST_TUNNEL_TOKEN` (passed via env var, never CLI argv) or external config files strictly outside `PEERHOST_WATCH_DIR`. Optionally pin a binary hash with `PEERHOST_CLOUDFLARED_SHA256`. Synced `watch_dir/cloudflared-tunnel/` binaries are disabled by default (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`).
+- **`rathole` / `frp`**: configure `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, and (for `rathole`) `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY`. Optionally pin the binary digest via `PEERHOST_TUNNEL_BIN_SHA256`.
+- **`none`**: skips spawning a tunnel process (e.g., LAN or externally managed overlay network).
+
+> [!IMPORTANT]
+> Never place `cert.pem`, `config.yaml`, `forwarding.secret`, `paper-global.yml`, `rathole*.toml`, `frp*.toml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*`, or `<tunnel-uuid>.json` inside `app/storage/world_data/` or `watch_dir`. `SyncPolicy` blocks host credentials from manifests and downloads.
+
+### 4. Paper 1.21+ Hot-Standby Plugin (`plugins/peerhost-standby/`)
+
+For ~2–5s world promotion on Paper 1.21+ standby machines (~400–700 MB idle RAM):
+
+1. Build `plugins/peerhost-standby` with Java 21 + Maven (`mvn -B clean package` -> `target/peerhost-standby-3.0.0.jar`) and copy the JAR into the standby Paper server's `plugins/` folder.
+2. Configure the empty void generator (`generator: PeerHostStandby`) for the dummy primary world in `bukkit.yml`, keep Velocity forwarding secrets outside `world_dir`, and set `PEERHOST_STANDBY_MODE=hot_paper` on the standby client.
+3. On startup, `ClientApp` automatically injects an ephemeral 32-byte random `PEERHOST_STANDBY_SECRET` into the Paper child process environment for HMAC-SHA256 loopback authentication (`127.0.0.1:25590`).
+
+For Fabric, NeoForge, Forge, Vanilla, or zero idle RAM, use `PEERHOST_STANDBY_MODE=warm` (or `off`). See [`plugins/peerhost-standby/README.md`](plugins/peerhost-standby/README.md) for the full wire contract and security tests.
+
+### 5. VPS Admin Console (`/admin`)
+
+The Admin Console is **disabled by default (fail-closed HTTP `404`)**. To enable it:
+
+1. Generate a unique key (`>= 24` chars, distinct from `PEERHOST_SECRET_KEY` and `PEERHOST_API_KEY`):
+   ```bash
+   openssl rand -hex 32
+   ```
+2. Set `PEERHOST_ADMIN_KEY=<key>` in the Coordinator's environment (always behind HTTPS via Caddy/Nginx in production).
+3. Open `https://your-peerhost-server.example.com/admin` and sign in with `PEERHOST_ADMIN_KEY`.
+
+**Security model:**
+- Uses an `HttpOnly`, same-origin `ph_admin` session cookie (`PEERHOST_ADMIN_SESSION_TTL_SECONDS`, default 8h) and `jti`-bound `X-CSRF-Token` on all mutating requests. Peer `X-API-Key` and Host JWTs are rejected (`401`).
+- Enforces exact scheme+host+port `Origin` checks (rejecting `Origin: null` and `Sec-Fetch-Site: cross-site`), strict Content-Security-Policy with zero inline styles/scripts, and `Cache-Control: no-store` on `/admin/api/*` and `index.html`.
+- `PATCH /admin/api/settings` accepts strictly 14 allowlisted non-secret keys persisted with mode `0o600` to `meta/admin_settings.json`.
+- Remote Host console relay (`POST /admin/api/console/command`, rate-limited `15/60s`) requires explicit client opt-in (`PEERHOST_ALLOW_REMOTE_CONSOLE=true`, default `false`).
+- Every admin mutation is recorded in an append-only SQLite WAL audit log (`meta/audit.db`).
+
+**Rebuilding the frontend (developers only; prebuilt assets are already committed in `src/peerhost/server/static/`):**
+
+```bash
+cd frontend
+npm ci
+npm run check  # tsc --noEmit && vite build && node scripts/verify-design.mjs
+```
 
 ---
 
-## Configuration Reference
+## API & Protocol Overview
 
-Environment variables use the `PEERHOST_` prefix and override JSON template defaults. See [`.env.example`](.env.example), [`app/settings.example.json`](app/settings.example.json), and [`client/settings.example.json`](client/settings.example.json).
+### Peer, Delta Sync & Failover Endpoints
 
-| Variable / Key | Scope | Description | Example / Default |
+| Method &amp; Path | Auth | Purpose |
+| :--- | :--- | :--- |
+| `GET /health` | None | Anonymous health probe (`{"status": "ok"}`) |
+| `POST /world/session` | `X-API-Key` | Claim **Lease Lock**, advance `host_epoch`, mint HS256 JWT |
+| `GET /world/session` | `X-API-Key` / `Bearer` | Query lock status (`{"is_locked", "host_id"}` + `X-PeerHost-Epoch`) |
+| `POST /world/session/heartbeat` | `Bearer <jwt>` | Renew **Lease Lock** (epoch-checked) |
+| `DELETE /world/session` | `Bearer <jwt>` | Release active **Session** |
+| `POST /world/session/handoff` | `Bearer <jwt>` | Initiate graceful **Handoff** to ranked or named **Standby** |
+| `GET /world/session/peers` | `X-API-Key` / `Bearer` | List connected peers &amp; election rankings |
+| `GET /world/config` | `X-API-Key` / `Bearer` | Fetch **Sync Policy**, `protocol_version`, tunnel &amp; runtime config |
+| `GET /world/manifest` | `X-API-Key` / `Bearer` | Fetch v2 cached **World** manifest (`ETag` / `304`) |
+| `POST /world/files/{path}` | `Bearer <jwt>` + `X-File-Hash` | Streamed whole-file upload (epoch-fenced, policy &amp; SHA-256 checked) |
+| `GET /world/files/{path}` | `X-API-Key` / `Bearer` | `O_NOFOLLOW` streamed download |
+| `DELETE /world/files/{path}` | `Bearer <jwt>` | Delete mutable managed world file (`204`, epoch-fenced) |
+| `POST /world/blobs/missing` | `Bearer <jwt>` | Query missing `BLAKE3` blob digests before uploading |
+| `POST /world/blobs/batch` | `Bearer <jwt>` | Upload `PHB1` blob batch (selective `zstd`, `run_if_active_host`) |
+| `POST /world/blobs/fetch` | `X-API-Key` / `Bearer` | Fetch `PHB1` blob batch for snapshot delta sync |
+| `GET /world/blobs/{hash}` | `X-API-Key` / `Bearer` | Fetch immutable single blob (`Cache-Control: immutable`, `304`) |
+| `GET /world/snapshots` | `X-API-Key` / `Bearer` | List committed **Snapshot** revisions |
+| `POST /world/snapshots` | `Bearer <jwt>` | Commit atomic **Snapshot** (`expected_epoch` fenced, returns `201`) |
+| `GET /world/snapshots/latest` | `X-API-Key` / `Bearer` | Fetch latest **Snapshot** detail (`ETag` / `304`) |
+| `GET /world/snapshots/{rev}` | `X-API-Key` / `Bearer` | Fetch specific **Snapshot** revision |
+| `GET /world/snapshots/{a}/diff/{b}` | `X-API-Key` / `Bearer` | Compute file/blob diff between two revisions |
+| `GET /world/snapshots/{rev\|latest}/archive` | `X-API-Key` / `Bearer` | Stream single-frame `application/zstd` tar cold-clone archive |
+| `GET /world/events` | `X-API-Key` / `Bearer` | Native SSE event stream (`Last-Event-ID` resumable) |
+| `WS /world/ws/control` | First-frame JSON auth | Real-time heartbeat, metrics, handoff &amp; optional console channel |
+| `GET /client/manifest`, `/client/files/{path}`, `/launcher/source` | `X-API-Key` / `Bearer` | **Client Distribution** &amp; standalone **Launcher** delivery |
+
+### Admin Console Endpoints (`/admin`, `/admin/api/*`)
+
+All routes fail closed with HTTP `404` when `PEERHOST_ADMIN_KEY` is unset. Authenticated via `ph_admin` cookie (`X-CSRF-Token` required on mutations except `/auth/login`):
+
+- **Auth:** `POST /admin/api/auth/login`, `POST /admin/api/auth/logout`, `GET /admin/api/auth/me`
+- **Telemetry &amp; Failover:** `GET /admin/api/telemetry`, `GET /admin/api/failover`, `POST /admin/api/failover/handoff`, `POST /admin/api/failover/release-lock`
+- **Snapshots:** `GET /admin/api/snapshots`, `POST /admin/api/snapshots/trigger`, `POST /admin/api/snapshots/gc`, `GET /admin/api/snapshots/latest/archive`, rollback &amp; diff endpoints
+- **Files &amp; Addons:** `/admin/api/files*` (browse, text edit, mkdir, rename, move, delete, download, chunked 4 MiB upload), `/admin/api/addons/{kind}*` (list, JAR upload w/ YAML `plugin.yml` inspection, toggle, delete)
+- **Players:** `GET /admin/api/players/live`, move-to-limbo / kick actions, `GET/POST/DELETE /admin/api/players/{list_name}` (CIDR-safe query target)
+- **Settings, Console &amp; Audit:** `GET/PATCH /admin/api/settings` (14 allowlisted keys), `POST /admin/api/console/command`, `GET /admin/api/audit` (append-only), admin SSE stream
+
+---
+
+## Key Configuration Reference
+
+All settings use the `PEERHOST_` prefix and override JSON templates. See [`.env.example`](.env.example) for the complete, verified list with defaults and comments.
+
+| Variable | Scope | Description | Default |
 | :--- | :--- | :--- | :--- |
-| `PEERHOST_SECRET_KEY` | Server | **Required.** JWT HS256 signing secret (min 32 chars; fail-fast if empty/placeholder). | `openssl rand -hex 32` |
-| `PEERHOST_API_KEY` | Server / Client / Launcher | Shared API key sent in `X-API-Key` (required on server by default; min **24 chars** + placeholder rejection). | `openssl rand -hex 32` |
-| `PEERHOST_ALGORITHM` (`algorithm`) | Server | JWT signing algorithm (pinned to `HS256`). | `HS256` |
-| `heartbeat_interval` | Server | Active host heartbeat interval (seconds). | `2` (template) / `10` (model default) |
-| `lock_timeout` | Server | Session lease lock expiration window (seconds; must exceed `heartbeat_interval`). | `7` (template) / `60` (model default) |
-| `mirror_sync` | Server | Mirror cloud world state (prune stale local files outside `user_safe`). | `true` (template) / `false` (model default) |
-| `PEERHOST_MAX_UPLOAD_BYTES` | Server | Maximum single-file streaming upload size (bytes; HTTP 413 if exceeded). | `536870912` (512 MiB) |
-| `PEERHOST_MAX_CONCURRENT_CONNECTIONS` | Server | Maximum concurrent HTTP connections passed to Uvicorn (`limit_concurrency`). | `256` |
-| `PEERHOST_MAX_CONCURRENT_UPLOADS` | Server | Semaphore cap on simultaneous in-flight file upload streams. | `16` |
-| `PEERHOST_UPLOAD_CHUNK_TIMEOUT_SECONDS` | Server | Per-chunk idle timeout for streaming uploads (seconds; HTTP 408 on stall). | `60.0` |
-| `PEERHOST_MAX_WORLD_BYTES` | Server | Optional aggregate world storage quota in bytes (HTTP 507 when exceeded). | Unset (unlimited) |
-| `PEERHOST_MAX_WORLD_FILES` | Server | Optional aggregate world file-count quota (HTTP 507 when exceeded). | Unset (unlimited) |
-| `PEERHOST_TRUSTED_PROXY_IPS` | Server | Comma-separated or JSON list of trusted proxy IPs/CIDRs allowed to supply `X-Forwarded-For` when `PEERHOST_TRUSTED_PROXY_HEADERS=true`. | `127.0.0.1,::1` |
-| `PEERHOST_TRUST_CF_CONNECTING_IP` | Server | Opt-in trust for `CF-Connecting-IP` headers arriving from a trusted proxy. | `false` |
-| `jvm_min_memory` / `jvm_max_memory` / `server_jar` | Server | Structured Java memory &amp; jar settings validated against safe patterns (`--disable-@files` applied). | `4G` / `4G` / `server.jar` |
-| `tunnel_name` | Server | Validated Cloudflare tunnel name (flags / leading `-` rejected). | `PeerHost` |
-| `game_hostname` | Server | Public hostname for Minecraft connection routing. | `mc.example.com` |
-| `game_local_port` | Server | Client local loopback port (`1–65535`) for Minecraft TCP access. | `2812` |
-| `java_version` | Server | Allowlisted Adoptium JDK major version (`17` or `21`). | `21` |
-| `PEERHOST_SERVER_URL` (`server_url`) | Client / Launcher | Base HTTPS URL of the Coordinator Server (no trailing slash). | `https://your-peerhost-server.example.com` |
-| `PEERHOST_HOST_ID` (`host_id`) | Client | Safe peer identifier (`[A-Za-z0-9._-]`). | `""` (prompt / hostname) |
-| `PEERHOST_WATCH_DIR` (`watch_dir`) | Client | Local world directory synchronized with the server. | `./world` |
-| `PEERHOST_ALLOW_WORLD_CLOUDFLARED` | Client | Opt-in allowance to execute (and `chmod +x`) a `cloudflared` binary synced under `watch_dir/cloudflared-tunnel/`. | `false` |
-| `PEERHOST_CLOUDFLARED_SHA256` | Client | Optional 64-hex SHA-256 digest verified before spawning `cloudflared`. | `""` (unset) |
-| `PEERHOST_MAX_DOWNLOAD_BYTES` | Client | Maximum single-file mid-stream download size cap (bytes). | `536870912` (512 MiB) |
-| `PEERHOST_MAX_MANIFEST_ENTRIES` | Client | Maximum number of file entries accepted in a world manifest. | `100000` |
-| `PEERHOST_MAX_MANIFEST_BYTES` | Client | Maximum JSON payload size accepted for a world manifest (bytes). | `16777216` (16 MiB) |
-| `PEERHOST_TUNNEL_TOKEN` | Client (Host only) | Scoped Cloudflare tunnel run token for authorized Hosts. | `""` (unset) |
-| `PEERHOST_DEBUG` (`debug`) | Client | Enable verbose debug logging (never logs raw tokens). | `false` |
+| `PEERHOST_SECRET_KEY` | Server | **Required.** JWT HS256 signing secret (min 32 chars). | *(blank)* |
+| `PEERHOST_API_KEY` | Server / Client / Launcher | Shared peer API key (`X-API-Key`, min 24 chars when enabled). | *(blank)* |
+| `PEERHOST_ADMIN_KEY` | Server | Optional Admin Console key (min 24 chars, distinct from above). Blank = `/admin` returns `404`. | *(blank)* |
+| `PEERHOST_BLOBS_DIR` | Server | Disjoint sharded `BLAKE3` CAS blob storage directory. | `app/storage/blobs` |
+| `PEERHOST_RETAIN_SNAPSHOTS` | Server | Number of recent snapshots preserved by garbage collection. | `5` |
+| `PEERHOST_SNAPSHOT_INTERVAL_SECONDS` | Server / Client | Seconds between periodic quiesced Host snapshots. | `60` |
+| `PEERHOST_WS_HEARTBEAT_INTERVAL` | Server / Client | WebSocket control heartbeat interval (seconds). | `1.0` |
+| `PEERHOST_WS_LEASE_TIMEOUT` | Server | Coordinator WS lease expiry window `T_coord` (seconds). | `5.0` |
+| `PEERHOST_WS_LOCAL_LEASE_TIMEOUT` | Client | Asymmetric local Host watchdog `T_local` (must be `< T_coord`). | `4.0` |
+| `PEERHOST_PROXY_ENABLED` | Server | Enable Minekube Gate ConnectRPC integration. | `false` |
+| `PEERHOST_GATE_API_URL` | Server | Loopback Gate ConnectRPC URL (e.g. `http://127.0.0.1:8080`). | `""` |
+| `PEERHOST_TUNNEL_PROVIDER` | Server / Client | Outbound reverse tunnel (`cloudflared` \| `rathole` \| `frp` \| `none`). | `cloudflared` |
+| `PEERHOST_SLOT_PORT_START` / `_COUNT` | Server | Loopback backend port pool registered with Gate. | `25600` / `32` |
+| `PEERHOST_DELTA_SYNC_ENABLED` | Client | Enable v3 Anvil chunk-slot CAS delta sync. | `true` |
+| `PEERHOST_USE_HTTP2` | Client | Enable HTTP/2 multiplexing when `h2` is installed. | `true` |
+| `PEERHOST_RCON_ENABLED` / `_PORT` / `_PASSWORD` | Client | Local loopback Source RCON quiescing before snapshots. | `false` / `25575` / *(blank)* |
+| `PEERHOST_OPT_IN_HOST` / `PEERHOST_REPORTED_UPLOAD_MBPS` | Client | Failover election opt-in and upload Mbps (capped at 100 server-side). | `true` / `20.0` |
+| `PEERHOST_ALLOW_REMOTE_CONSOLE` | Client | Opt-in allowing remote Admin Console commands on active Host. | `false` |
+| `PEERHOST_TUNNEL_SERVER_ADDR` / `_AUTH_TOKEN` | Client | Remote `host:port` and shared token for `rathole` / `frp`. | *(blank)* |
+| `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` | Client | Noise NK X25519 remote public key for `rathole`. | *(blank)* |
+| `PEERHOST_TUNNEL_BIN_SHA256` | Client | Optional 64-hex SHA-256 pin verified before spawning tunnel binary. | *(blank)* |
+| `PEERHOST_STANDBY_MODE` | Client | Standby prewarm mode (`off` \| `warm` \| `hot_paper`). | `off` |
+| `PEERHOST_STANDBY_CONTROL_PORT` / `_DUMMY_WORLD` | Client | Loopback port &amp; protected void world for `PeerHostStandby`. | `25590` / `world` |
 
 ---
 
@@ -323,64 +346,63 @@ Environment variables use the `PEERHOST_` prefix and override JSON template defa
 
 ```text
 PeerHost/
-├── src/
-│   └── peerhost/
-│       ├── __init__.py               # Package metadata (__version__)
-│       ├── shared/                   # Reusable cross-cutting deep modules
-│       │   ├── paths.py              # Safe path resolution, OS exe names, identifier validators
-│       │   ├── files.py              # Streaming SHA-256, StatCache, atomic writes, safe zip extract
-│       │   ├── policy.py             # Case-folded SyncPolicy & segment-based DistributionPolicy
-│       │   ├── protocol.py           # Route/header constants & Pydantic v2 wire schemas
-│       │   └── process.py            # Process-tree termination, stream draining, ProcessTracker
-│       ├── server/                   # Coordinator Server implementation
-│       │   ├── config.py             # ServerSettings (BaseSettings, fail-fast secret/API key checks)
-│       │   ├── auth.py               # PyJWT TokenService (exp/iat/jti, SHA-256 token digests)
-│       │   ├── session_store.py      # Atomic lease-lock store (asyncio.Lock + fcntl.flock)
-│       │   ├── world_store.py        # Policy-enforced streaming upload/download & StatCache manifest
-│       │   ├── distribution.py       # ClientDistributionStore (manifest + serving share one policy)
-│       │   ├── tunnel.py             # ApiTunnelManager
-│       │   ├── rate_limit.py         # Bounded in-memory sliding-window rate limiter
-│       │   ├── app.py                # create_app() factory, managed lifespan, peerhost-server CLI
-│       │   └── api/                  # Thin FastAPI routers (deps, session, world, distribution)
-│       ├── client/                   # Client implementation
-│       │   ├── config.py             # ClientSettings (HTTPS enforcement, timeouts)
-│       │   ├── api_client.py         # CoordinatorPort seam & pooled HttpxCoordinatorAdapter
-│       │   ├── sync.py               # SyncEngine, ProgressSink seam, StatCache, verified downloads
-│       │   ├── game_server.py        # Safe structured JVM launch & dual-stream draining
-│       │   ├── tunnel.py             # ClientTunnelManager (scoped token / participant TCP access)
-│       │   ├── state_machine.py      # ClientState FSM, ERROR backoff, clean hosting teardown
-│       │   ├── ui.py                 # Rich logger (markup-escaped) & RichProgressSink
-│       │   └── app.py                # ClientApp lifecycle & peerhost-client CLI
-│       └── launcher/                 # Launcher package (peerhost-launcher CLI)
-│           ├── config.py             # LauncherConfig (env + optional launcher.json)
-│           ├── runtime.py            # Python embed & Adoptium JDK installer (SHA-256 + safe zip)
-│           ├── updater.py            # ClientUpdater (SHA-256 verification before atomic replace)
-│           └── main.py               # Launcher CLI entrypoint
-├── app/                              # Backward-compatible server shim & templates
-│   ├── main.py                       # Thin shim exposing create_app() for `uvicorn app.main:app`
-│   ├── settings.example.json         # Server config template (app/settings.json gitignored)
-│   └── storage/                      # Runtime storage roots (.gitkeep tracked; data gitignored)
-├── client/                           # Backward-compatible client shim & templates
-│   ├── client.py                     # Thin shim delegating to peerhost.client.app.main()
-│   ├── requirements.txt              # Synced client runtime dependencies
-│   └── settings.example.json         # Client config template (client/settings.json gitignored)
-├── client_launcher/                  # Standalone bootstrapper & PyInstaller build script
-│   ├── bootstrap.py                  # Standalone entry executable source
-│   ├── launcher.py                   # Self-contained launcher served via GET /launcher/source
-│   └── build_peerhost.cmd            # Windows PyInstaller build script
+├── src/peerhost/
+│   ├── __init__.py                   # Package metadata (__version__ = "2.0.0")
+│   ├── shared/                       # Reusable cross-cutting deep modules
+│   │   ├── anvil.py                  # Lossless Anvil .mca chunk-slot & fixed 4 KiB chunker
+│   │   ├── files.py                  # Streaming SHA-256 / BLAKE3, StatCache, atomic writes
+│   │   ├── paths.py                  # Safe path resolution, loopback/hostname/command validators
+│   │   ├── policy.py                 # SyncPolicy & DistributionPolicy (credential isolation)
+│   │   ├── process.py                # Process-tree termination, stream draining, ProcessTracker
+│   │   ├── protocol.py               # Route/header constants, PHB1 codec & Pydantic v2 schemas
+│   │   └── rcon.py                   # Minimal loopback Source RCON client for save quiescing
+│   ├── server/                       # Coordinator Server
+│   │   ├── admin_auth.py             # Fail-closed Admin key check, cookie & CSRF token service
+│   │   ├── admin_files.py            # Sandboxed file manager, chunked uploads & addon YAML check
+│   │   ├── app.py                    # create_app() factory, lifespan, CSP & peerhost-server CLI
+│   │   ├── audit_log.py              # Append-only SQLite WAL admin audit log
+│   │   ├── auth.py                   # PyJWT TokenService (HS256, exp/iat/jti, SHA-256 digests)
+│   │   ├── config.py                 # ServerSettings + allowlisted admin_settings.json overrides
+│   │   ├── distribution.py           # ClientDistributionStore
+│   │   ├── election.py               # Weighted anti-spoof Standby election engine
+│   │   ├── event_bus.py              # Bounded SSE pub/sub broker (world & admin topics)
+│   │   ├── proxy.py                  # ProxyPort & Minekube Gate ConnectRPC adapter
+│   │   ├── rate_limit.py             # Bounded sliding-window rate limiter
+│   │   ├── session_store.py          # Atomic lease lock & monotonic host_epoch store
+│   │   ├── snapshot_store.py         # Sharded BLAKE3 CAS blob store, SQLite WAL snapshots & GC
+│   │   ├── telemetry.py              # System CPU/RAM/disk/RSS collector (optional psutil)
+│   │   ├── tunnel.py                 # Server API tunnel manager
+│   │   ├── world_store.py            # Policy-enforced streaming upload/download & manifest cache
+│   │   ├── ws_hub.py                 # WebSocket control hub, handoff FSM & console relay
+│   │   ├── api/                      # FastAPI routers (admin, deps, distribution, session, world)
+│   │   └── static/                   # Committed prebuilt Preact Admin SPA (shipped in wheels)
+│   ├── client/                       # Client runtime
+│   │   ├── api_client.py             # CoordinatorPort / DeltaCoordinatorPort & httpx adapter
+│   │   ├── app.py                    # ClientApp lifecycle, SSE/WS/Standby wiring & CLI commands
+│   │   ├── config.py                 # ClientSettings (HTTPS enforcement, v3 sync/failover/standby)
+│   │   ├── game_server.py            # Structured JVM launch, dual-stream drain & save flushing
+│   │   ├── snapshot.py               # Quiesced Host snapshot manager
+│   │   ├── standby.py                # Tier 3a warm / Tier 3b hot_paper standby manager
+│   │   ├── state_machine.py          # ClientState FSM, FailoverClientContext & claim jitter
+│   │   ├── sync.py                   # SyncEngine (Anvil delta, PHB1, zstd archive, v2 fallback)
+│   │   ├── tunnel.py                 # Pluggable ClientTunnelManager (cloudflared/rathole/frp)
+│   │   ├── ui.py                     # Rich logger (markup-escaped) & progress sink
+│   │   └── ws_control.py             # Async WS control client & asymmetric T_local watchdog
+│   └── launcher/                     # Minimal launcher package (config, runtime, updater, main)
+├── frontend/                         # Preact 10 + TS + Vite Admin SPA source & verify-design.mjs
+├── deploy/                           # Docker Compose stack (Gate, PicoLimbo, rathole, frps)
+├── plugins/peerhost-standby/         # Paper 1.21+ Hot-Standby Java plugin & SecuritySelfTest
+├── app/                              # Backward-compatible server shim, templates & storage root
+├── client/                           # Backward-compatible client shim, requirements.txt & template
+├── client_launcher/                  # Standalone bootstrapper, launcher.py & PyInstaller script
 ├── tests/                            # Unit & integration test suite (pytest + pytest-asyncio)
-├── docs/
-│   └── adr/
-│       └── 0001-src-deep-module-architecture.md
-├── .agents/
-│   └── skills/                       # 20 vendored MIT agent skills + SOURCES.md
-├── .github/
-│   ├── workflows/ci.yml              # CI: ruff, mypy, bandit, pytest (Python 3.12)
-│   └── PULL_REQUEST_TEMPLATE.md      # Gitflow & security PR checklist
-├── pyproject.toml                    # PEP 621 metadata, extras, scripts, tool configs
-├── .env.example                      # Environment variable template (no real secrets)
-├── requirements.txt                  # Synced server runtime dependencies
-├── CHANGELOG.md                      # Release history & v1.0.0 → v2.0.0 migration guide
+├── docs/adr/                         # Architecture Decision Records (0001, 0002)
+├── .agents/                          # Environment spec & 21 vendored agent skills + SOURCES.md
+├── .github/workflows/ci.yml          # CI: Python, Node 22 frontend, Java 21 standby self-test
+├── pyproject.toml                    # PEP 621 metadata, extras, wheel artifacts & QA configs
+├── .env.example                      # Complete environment variable template (blank secrets)
+├── requirements.txt                  # Synced Coordinator Server dependencies
+├── CHANGELOG.md                      # Release history & migration guide
 ├── CONTRIBUTING.md                   # Gitflow workflow & contributor guide
 ├── GLOSSARY.md                       # Canonical PeerHost domain glossary
 └── LICENSE.md                        # MIT License
@@ -390,36 +412,52 @@ PeerHost/
 
 ## Gitflow Workflow & Quality Gates
 
-PeerHost follows **Gitflow** and **Conventional Commits** — see [CONTRIBUTING.md](CONTRIBUTING.md) for the complete contributor guide.
+PeerHost follows **Gitflow** and **Conventional Commits** — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - **`main`**: Production releases tagged `vX.Y.Z` (never push directly).
-- **`develop`**: Integration branch — **all `feature/*` and `bugfix/*` pull requests target `develop`**.
-- **`release/*` &amp; `hotfix/*`**: Merge into `main` (tagged) **and** back-merge into `develop`.
-- **`support/*`**: Reserved for long-lived maintenance branches if needed.
+- **`develop`**: Integration branch — all `feature/*` and `bugfix/*` pull requests target `develop`.
+- **`release/*` &amp; `hotfix/*`**: Merge into `main` (tagged) and back-merge into `develop`.
 
-Run the same checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) before opening a PR:
+Run the checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml) before opening a PR:
 
 ```bash
+# 1. Python quality, security & tests
 ruff check src tests app/main.py client/client.py client_launcher/launcher.py client_launcher/bootstrap.py
 mypy src app/main.py client/client.py client_launcher/launcher.py client_launcher/bootstrap.py
 bandit -r src app/main.py client/client.py client_launcher/launcher.py client_launcher/bootstrap.py -c pyproject.toml
 pytest -v
+
+# 2. Admin frontend design, typecheck & bundle budget (Node 22)
+(cd frontend && npm ci && node scripts/verify-design.mjs && npx tsc --noEmit && npx vite build --outDir /tmp/ph-admin-ci-dist --emptyOutDir && rm -rf /tmp/ph-admin-ci-dist)
+
+# 3. Paper Standby plugin pure-JDK-21 security self-test (offline-safe, Java 21)
+(
+  cd plugins/peerhost-standby
+  OUT="$(mktemp -d)" && trap 'rm -rf "$OUT"' EXIT
+  javac --release 21 -Xlint:all -Werror -d "$OUT" \
+    src/main/java/io/peerhost/standby/ControlAction.java \
+    src/main/java/io/peerhost/standby/PathGuards.java \
+    src/main/java/io/peerhost/standby/LocalControlServer.java \
+    src/test/java/io/peerhost/standby/SecuritySelfTest.java
+  java -cp "$OUT" io.peerhost.standby.SecuritySelfTest
+)
 ```
 
 ---
 
 ## Installed Agent Skills
 
-This repository vendors **20 MIT-licensed AI agent skills** as real copied files (zero symlinks) under [`.agents/skills/`](.agents/skills/), with pinned upstream commit SHAs and full verbatim MIT licenses documented in [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
+This repository vendors **21 AI agent skills** (20 MIT + 1 Apache-2.0) as real copied files (zero symlinks) under [`.agents/skills/`](.agents/skills/), with pinned upstream commit SHAs and license texts tracked in [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
 
-| Skill / Suite | Count | Upstream Source | Purpose |
-| :--- | :---: | :--- | :--- |
-| **`improve-codebase-architecture`** | 1 | `mattpocock/skills` | Scan codebase for deepening opportunities and render visual HTML reports |
-| **`codebase-design`** | 1 | `mattpocock/skills` | Shared vocabulary for designing deep modules, seams, and adapters |
-| **`domain-modeling`** | 1 | `mattpocock/skills` | Maintain `GLOSSARY.md` and lightweight ADRs under `docs/adr/` |
-| **`grilling`** | 1 | `mattpocock/skills` | Stress-test plans and architectural trade-offs |
-| **`superpowers`** | 15 | `obra/superpowers` | End-to-end engineering workflow (brainstorming, planning, TDD, debugging, review, worktrees, verification) |
-| **`security-audit`** | 1 | `cloudflare/security-audit-skill` | Source-first defensive security audit methodology with JSON schema validators |
+| Skill / Suite | Count | License | Upstream Source | Purpose |
+| :--- | :---: | :--- | :--- | :--- |
+| **`improve-codebase-architecture`** | 1 | MIT | `mattpocock/skills` | Scan codebase for deepening opportunities and render visual HTML reports |
+| **`codebase-design`** | 1 | MIT | `mattpocock/skills` | Shared vocabulary for designing deep modules, seams, and adapters |
+| **`domain-modeling`** | 1 | MIT | `mattpocock/skills` | Maintain `GLOSSARY.md` and lightweight ADRs under `docs/adr/` |
+| **`grilling`** | 1 | MIT | `mattpocock/skills` | Stress-test plans and architectural trade-offs |
+| **`superpowers`** | 15 | MIT | `obra/superpowers` | End-to-end engineering workflow (brainstorming, planning, TDD, debugging, review, worktrees, verification) |
+| **`security-audit`** | 1 | MIT | `cloudflare/security-audit-skill` | Source-first defensive security audit methodology with JSON schema validators |
+| **`frontend-design`** | 1 | Apache-2.0 | `anthropics/skills` | Intentional visual design, typography, layout, and anti-template guidance (`LICENSE.txt` preserved) |
 
 ---
 
@@ -430,5 +468,5 @@ This project is licensed under the [MIT License](LICENSE.md).
 ---
 
 <p align="center">
-  Crafted with ❤️ by <a href="https://github.com/Chouwzi"><strong>@Chouwzi</strong></a> in collaboration with <strong>Antigravity</strong>
+  Built by <a href="https://github.com/Chouwzi"><strong>@Chouwzi</strong></a> in collaboration with <strong>Antigravity</strong>
 </p>

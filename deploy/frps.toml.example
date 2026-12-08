@@ -1,0 +1,60 @@
+# frps (Fast Reverse Proxy server) configuration template for PeerHost v3 (VPS side).
+#
+# Copy to `deploy/frps.toml` (chmod 600). Never commit real tokens.
+# frps natively evaluates Go template `{{ .Envs.VAR }}` expressions from the environment.
+#
+# Advantage over rathole: frps supports dynamic per-epoch proxy names and ports
+# (`host-<id>-e<epoch>` on 25600..25631) without pre-declaring every slot in server TOML.
+# Note: frps rejects duplicate proxy names (`Manager.Add`), so PeerHost uses unique
+# epoch-qualified names for seamless dual-host graceful handoff.
+
+# Public tunnel control listener (TLS enforced below).
+bindAddr = "0.0.0.0"
+# Change to a custom port if setting PEERHOST_FRPS_PORT (default 7000).
+bindPort = 7000
+
+# SECURITY: Bind ALL forwarded Minecraft backend ports strictly to loopback (127.0.0.1).
+# Gate connects locally; external hosts can NEVER bypass Gate to hit backend servers directly.
+proxyBindAddr = "127.0.0.1"
+
+# Restrict frpc clients strictly to the Coordinator's 32-port Minecraft backend slot pool.
+allowPorts = [
+  { start = 25600, end = 25631 },
+]
+
+# Authenticate control connections, heartbeats, and new work streams via shared token.
+auth.method = "token"
+auth.additionalScopes = ["HeartBeats", "NewWorkConns"]
+auth.token = "{{ .Envs.PEERHOST_FRPS_TOKEN }}"
+
+# Enforce TLS on the tunnel control/data channel so Velocity forwarding secrets stay encrypted.
+#
+# SECURITY WARNING: `transport.tls.force = true` alone enables opportunistic TLS with an
+# auto-generated self-signed certificate and NO CA verification. On a public network (`:7000`),
+# an active MITM can intercept post-Gate traffic and the Velocity forwarding secret — unlike
+# `rathole`, which pins the server's Noise X25519 public key (`remote_public_key`).
+#
+# For production `frp` deployments, provision a private CA + server certificate (and client
+# certificates for mTLS), mount `./certs:/etc/frp/certs:ro` in `deploy/docker-compose.yml`,
+# uncomment the lines below, and configure matching `transport.tls.trustedCaFile` (plus
+# `certFile` / `keyFile` for mTLS and `serverName` when connecting by IP) on `frpc` clients.
+# See `deploy/README.md` for certificate generation commands.
+transport.tls.force = true
+# transport.tls.certFile = "/etc/frp/certs/server.crt"
+# transport.tls.keyFile = "/etc/frp/certs/server.key"
+# transport.tls.trustedCaFile = "/etc/frp/certs/ca.crt"
+
+# Fast keepalive / dead-peer detection (2s interval / 5s timeout).
+# When tcpMux is enabled (default), frp relies on yamux keepalives instead of app heartbeats.
+# If you set `transport.tcpMux = false`, uncomment `transport.heartbeatTimeout = 5` and pair
+# with `transport.heartbeatInterval = 2` on frpc clients.
+transport.tcpMux = true
+transport.tcpMuxKeepaliveInterval = 2
+transport.tcpKeepalive = 5
+# transport.heartbeatTimeout = 5
+transport.maxPoolCount = 5
+
+# Avoid leaking internal server state to unauthenticated callers.
+detailedErrorsToClient = false
+
+# Dashboard (`webServer.port`) is intentionally omitted / disabled — NO public dashboard.

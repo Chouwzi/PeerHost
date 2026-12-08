@@ -1,0 +1,54 @@
+# PicoLimbo fallback lobby configuration template for PeerHost v3.
+#
+# Copy to `deploy/picolimbo.toml` (chmod 600). Never commit rendered secrets.
+# PicoLimbo natively expands `${ENV_VAR}` placeholders from the process environment at startup.
+# NOTE: Upstream PicoLimbo uses `#[serde(deny_unknown_fields)]` — do not add unknown keys.
+#
+# Typical footprint: ~1-2 MB idle RSS, <11 MB at 1,000 idle players, 0.0% idle CPU.
+
+# Internal loopback bind ONLY — players connect exclusively through Minekube Gate (:25565).
+bind = "127.0.0.1:25570"
+
+# Clean bilingual Vietnamese / English waiting messages (no emojis).
+welcome_message = "Dang chuyen doi may chu... Vui long cho trong giay lat. | Switching host... Please wait, you will be reconnected automatically."
+action_bar = "PeerHost Limbo - Dang cho may chu moi / Waiting for next host..."
+
+# Spectator in an empty void with flight locked keeps client and server overhead minimal.
+default_game_mode = "spectator"
+hardcore = false
+fetch_player_skins = false
+reduced_debug_info = true
+accept_transfers = false
+
+[forwarding]
+# Match Gate's `config.forwarding.mode`.
+# For pure unmodified Vanilla `server.jar` with Gate `forwarding.mode: none`, change to:
+#   method = "NONE"
+# and remove the `secret` line below.
+method = "MODERN"
+secret = "${PEERHOST_VELOCITY_SECRET}"
+
+[world]
+spawn_position = [0.0, 320.0, 0.0]
+spawn_rotation = [0.0, 0.0]
+dimension = "overworld"
+time = "noon"
+
+[fly]
+allow_flight = true
+flying = true
+flying_speed = 0.0
+
+[title]
+enabled = true
+title = "Dang chuyen may chu / Switching Host"
+subtitle = "Vui long cho... Tu dong ket noi lai / Reconnecting automatically"
+fade_in = 10
+stay = 120
+fade_out = 20
+
+[server_list]
+reply_to_status = true
+max_players = 20
+message_of_the_day = "PeerHost Limbo (Internal)"
+show_online_player_count = false

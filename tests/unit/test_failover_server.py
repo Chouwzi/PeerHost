@@ -2012,3 +2012,314 @@ class TestWave7FailoverHardening:
         ws_p.push_disconnect()
         await asyncio.wait_for(tp, timeout=2.0)
 
+
+class TestDifferentialReviewFailoverRegressions:
+    """Regression tests for DRS-01, DRS-02, DRS-04, DRS-06, DRA-07(c), and DRA-08."""
+
+    async def test_drs01_phase1_and_phase2_abort_release_source_slot(
+        self, tmp_path: Path
+    ) -> None:
+        hub, store, election, proxy, _ = _make_hub(
+            tmp_path,
+            drain_timeout_seconds=1.0,
+            flush_timeout_seconds=1.0,
+        )
+        # Phase 1 (DRAINING) abort releases host-host-a-e1.
+        claim1 = await store.claim("host-a", "127.0.0.1")
+        slot1 = await hub.register_host_slot("host-a", claim1.host_epoch)
+        ws_a, ta, _ = await _connect_peer(hub, "host-a", session_token=claim1.token)
+        ws_b, tb, _ = await _connect_peer(hub, "host-b")
+        election.update_peer_metrics(
+            "host-b", opt_in_host=True, java_ready=True, free_ram_mb=4096, free_disk_mb=4096
+        )
+
+        h1 = asyncio.create_task(
+            hub.initiate_handoff(caller_is_admin=True, target_host_id="host-b")
+        )
+        await ws_a.wait_sent_type("handoff_drain")
+        ws_a.push_json({"type": "handoff_ack", "phase": "DRAINING", "ok": False, "error": "busy"})
+        res1 = await asyncio.wait_for(h1, timeout=2.0)
+        assert res1.phase == "ABORT"
+        assert hub.slot_allocator.get(slot1.slot_name) is None
+        assert ("unregister_server", (slot1.slot_name,)) in proxy.calls
+
+        # Phase 2 (FLUSHING) abort releases host-host-a-e<epoch>.
+        claim2 = await store.claim("host-a", "127.0.0.1")
+        slot2 = await hub.register_host_slot("host-a", claim2.host_epoch)
+        ws_a.push_json({"type": "reauth", "session_token": claim2.token})
+        await ws_a.wait_sent_type("reauth_ok")
+
+        h2 = asyncio.create_task(
+            hub.initiate_handoff(caller_is_admin=True, target_host_id="host-b")
+        )
+        await ws_a.wait_sent_type("handoff_drain")
+        ws_a.push_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+        await ws_a.wait_sent_type("handoff_flush")
+        ws_a.push_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": False, "error": "io"})
+        res2 = await asyncio.wait_for(h2, timeout=2.0)
+        assert res2.phase == "ABORT"
+        assert hub.slot_allocator.get(slot2.slot_name) is None
+        assert ("unregister_server", (slot2.slot_name,)) in proxy.calls
+
+        ws_a.push_disconnect()
+        ws_b.push_disconnect()
+        await asyncio.gather(ta, tb)
+
+    async def test_drs01_phase3_epoch_drift_and_unexpected_owner_release_all_slots(
+        self, tmp_path: Path
+    ) -> None:
+        hub, store, election, proxy, _ = _make_hub(tmp_path)
+        claim_a = await store.claim("host-a", "127.0.0.1")
+        await hub.register_host_slot("host-a", claim_a.host_epoch)
+        ws_a, ta, _ = await _connect_peer(hub, "host-a", session_token=claim_a.token)
+        ws_b, tb, _ = await _connect_peer(hub, "host-b")
+        election.update_peer_metrics(
+            "host-b", opt_in_host=True, java_ready=True, free_ram_mb=4096, free_disk_mb=4096
+        )
+
+        # Case 1: Target claims at drifted epoch (next_epoch_hint=2, actual=3).
+        h1 = asyncio.create_task(
+            hub.initiate_handoff(caller_is_admin=True, target_host_id="host-b")
+        )
+        await ws_a.wait_sent_type("handoff_drain")
+        ws_a.push_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+        await ws_a.wait_sent_type("handoff_flush")
+        ws_a.push_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
+        promote = await ws_b.wait_sent_type("promote")
+        assert promote["expected_epoch"] == 2
+        await store.force_release_and_bump_epoch("intervening")
+        drifted_claim = await store.claim("host-b", "127.0.0.2")
+        assert drifted_claim.host_epoch == 3
+        drifted_slot = await hub.register_host_slot("host-b", drifted_claim.host_epoch)
+        ws_b.push_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
+        res1 = await asyncio.wait_for(h1, timeout=2.0)
+        assert res1.phase == "ABORT"
+        assert hub.slot_allocator.get(promote["slot_name"]) is None
+        assert hub.slot_allocator.get(drifted_slot.slot_name) is None
+        assert ("unregister_server", (drifted_slot.slot_name,)) in proxy.calls
+
+        # Case 2: Unexpected owner claims during Phase 3.
+        claim_a2 = await store.claim("host-a", "127.0.0.1")
+        await hub.register_host_slot("host-a", claim_a2.host_epoch)
+        ws_a.push_json({"type": "reauth", "session_token": claim_a2.token})
+        await ws_a.wait_sent_type("reauth_ok")
+        h2 = asyncio.create_task(
+            hub.initiate_handoff(caller_is_admin=True, target_host_id="host-b")
+        )
+        await ws_a.wait_sent_type("handoff_drain")
+        ws_a.push_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+        await ws_a.wait_sent_type("handoff_flush")
+        ws_a.push_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
+        promote2 = await ws_b.wait_sent_type("promote")
+        intruder_claim = await store.claim("host-c", "127.0.0.3")
+        intruder_slot = await hub.register_host_slot("host-c", intruder_claim.host_epoch)
+        ws_b.push_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
+        res2 = await asyncio.wait_for(h2, timeout=2.0)
+        assert res2.phase == "ABORT"
+        assert hub.slot_allocator.get(promote2["slot_name"]) is None
+        assert hub.slot_allocator.get(intruder_slot.slot_name) is None
+        assert ("unregister_server", (intruder_slot.slot_name,)) in proxy.calls
+
+        ws_a.push_disconnect()
+        ws_b.push_disconnect()
+        await asyncio.gather(ta, tb)
+
+    async def test_drs02_phase4_lease_loss_aborts_and_returns_players_to_limbo(
+        self, tmp_path: Path
+    ) -> None:
+        hub, store, election, proxy, _ = _make_hub(tmp_path)
+        claim_a = await store.claim("host-a", "127.0.0.1")
+        ws_a, ta, _ = await _connect_peer(hub, "host-a", session_token=claim_a.token)
+        ws_b, tb, _ = await _connect_peer(hub, "host-b")
+        election.update_peer_metrics(
+            "host-b", opt_in_host=True, java_ready=True, free_ram_mb=4096, free_disk_mb=4096
+        )
+
+        orig_move = proxy.move_all_to_server
+        released_during_transfer = False
+
+        async def _drop_lease_during_target_move(server_name: str) -> None:
+            nonlocal released_during_transfer
+            await orig_move(server_name)
+            if server_name.startswith("host-host-b-") and not released_during_transfer:
+                released_during_transfer = True
+                await store.force_release("expired_mid_transfer")
+
+        with patch.object(proxy, "move_all_to_server", side_effect=_drop_lease_during_target_move):
+            h_task = asyncio.create_task(
+                hub.initiate_handoff(caller_is_admin=True, target_host_id="host-b")
+            )
+            await ws_a.wait_sent_type("handoff_drain")
+            ws_a.push_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+            await ws_a.wait_sent_type("handoff_flush")
+            ws_a.push_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
+            promote = await ws_b.wait_sent_type("promote")
+            claim_b = await store.claim("host-b", "127.0.0.2")
+            assert claim_b.host_epoch == 2
+            ws_b.push_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
+            res = await asyncio.wait_for(h_task, timeout=2.0)
+
+        assert res.phase == "ABORT"
+        assert hub.slot_allocator.get(promote["slot_name"]) is None
+        move_targets = [args[0] for name, args in proxy.calls if name == "move_all_to_server"]
+        assert move_targets[-1] == "limbo"
+        await ws_b.wait_sent_type("handoff_abort")
+        assert all(m.get("type") != "handoff_complete" for m in ws_b.sent_history)
+
+        ws_a.push_disconnect()
+        ws_b.push_disconnect()
+        await asyncio.gather(ta, tb)
+
+    async def test_drs02_phase5_serializes_with_auth_lock_and_respects_demote(
+        self, tmp_path: Path
+    ) -> None:
+        hub, store, election, _, _ = _make_hub(tmp_path)
+        claim_a = await store.claim("host-a", "127.0.0.1")
+        ws_a, ta, _ = await _connect_peer(hub, "host-a", session_token=claim_a.token)
+        ws_b, tb, _ = await _connect_peer(hub, "host-b")
+        election.update_peer_metrics(
+            "host-b", opt_in_host=True, java_ready=True, free_ram_mb=4096, free_disk_mb=4096
+        )
+
+        orig_matches = store.matches_active_jti
+        auth_lock_held = False
+
+        async def _demote_mid_matches(
+            host_id: str, jti: str, *, expected_epoch: int | None = None
+        ) -> bool:
+            nonlocal auth_lock_held
+            auth_lock_held = hub._auth_lock.locked()
+            ok = await orig_matches(host_id, jti, expected_epoch=expected_epoch)
+            # Simulate synchronous demote_host() firing while matches_active_jti awaited.
+            hub.demote_host(host_id, expected_epoch=expected_epoch)
+            return ok
+
+        with patch.object(store, "matches_active_jti", side_effect=_demote_mid_matches):
+            h_task = asyncio.create_task(
+                hub.initiate_handoff(caller_is_admin=True, target_host_id="host-b")
+            )
+            await ws_a.wait_sent_type("handoff_drain")
+            ws_a.push_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+            await ws_a.wait_sent_type("handoff_flush")
+            ws_a.push_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
+            await ws_b.wait_sent_type("promote")
+            claim_b = await store.claim("host-b", "127.0.0.2")
+            ws_b.push_json({"type": "reauth", "session_token": claim_b.token})
+            await ws_b.wait_sent_type("reauth_ok")
+            ws_b.push_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
+            res = await asyncio.wait_for(h_task, timeout=2.0)
+
+        assert res.phase == "COMPLETE"
+        assert auth_lock_held is True
+        # Phase 5 must NOT resurrect is_host=True after demote_host() cleared session_jti.
+        assert hub._connections["host-b"].is_host is False
+
+        ws_a.push_disconnect()
+        ws_b.push_disconnect()
+        await asyncio.gather(ta, tb)
+
+    async def test_drs04_record_synced_rev_is_monotonic(self) -> None:
+        election = StandbyElection()
+        election.register_peer("peer-a", opt_in_host=True, java_ready=True)
+        election.record_synced_rev("peer-a", 12)
+        election.record_synced_rev("peer-a", 3)
+        ranked = {e.host_id: e for e in election.rank(None, head_rev=12)}
+        assert ranked["peer-a"].last_synced_rev == 12
+        election.record_synced_rev("peer-a", 15)
+        ranked2 = {e.host_id: e for e in election.rank(None, head_rev=15)}
+        assert ranked2["peer-a"].last_synced_rev == 15
+
+    async def test_drs06_assert_token_not_wall_expired_exact_boundary(self) -> None:
+        from datetime import UTC, datetime
+
+        from peerhost.server.auth import VerifiedToken
+
+        fixed_now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+        exact_exp = int(fixed_now.timestamp())
+        claims = VerifiedToken(
+            subject="host-a",
+            jti="jti-boundary",
+            issued_at=exact_exp - 60,
+            expires_at=exact_exp,
+            epoch=1,
+        )
+
+        class _FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz: object = None) -> datetime:
+                return fixed_now
+
+        with (
+            patch("peerhost.server.session_store.datetime", _FrozenDatetime),
+            pytest.raises(SessionUnauthorizedError),
+        ):
+            SessionStore._assert_token_not_wall_expired(claims)
+
+        # Strictly before expiry passes.
+        future_claims = VerifiedToken(
+            subject="host-a",
+            jti="jti-valid",
+            issued_at=exact_exp - 60,
+            expires_at=exact_exp + 1,
+            epoch=1,
+        )
+        with patch("peerhost.server.session_store.datetime", _FrozenDatetime):
+            SessionStore._assert_token_not_wall_expired(future_claims)
+
+    async def test_dra07c_dead_host_promote_slot_hint_and_dra08_metrics_throttle(
+        self, tmp_path: Path
+    ) -> None:
+        clock = [1000.0]
+        hub, store, _, _, bus = _make_hub(
+            tmp_path,
+            clock=clock,
+            dead_seconds=5.0,
+            suspect_seconds=2.5,
+        )
+        ws_b, tb, _ = await _connect_peer(hub, "host-b")
+
+        # DRA-08: Rapid metrics frames update in-memory state but throttle standby_ranked SSE.
+        base_metrics = {
+            "opt_in_host": True,
+            "java_ready": True,
+            "ram_free_mb": 4096,
+            "ram_total_mb": 8192,
+            "disk_free_mb": 8192,
+            "upload_mbps": 50.0,
+            "uptime_seconds": 100.0,
+            "crash_count_recent": 0,
+        }
+        before = sum(1 for e in bus.events if e["event"] == "standby_ranked")
+        ws_b.push_json({"type": "metrics", "metrics": base_metrics})
+        ws_b.push_json({"type": "metrics", "metrics": {**base_metrics, "ram_free_mb": 6144}})
+        ws_b.push_json({"type": "metrics", "metrics": {**base_metrics, "ram_free_mb": 7168}})
+        await asyncio.sleep(0.05)
+        after_burst = sum(1 for e in bus.events if e["event"] == "standby_ranked")
+        assert after_burst - before == 1
+
+        # Advance clock past 1.5s throttle -> next metrics frame publishes again.
+        clock[0] = 1002.0
+        ws_b.push_json({"type": "metrics", "metrics": {**base_metrics, "ram_free_mb": 7500}})
+        await asyncio.sleep(0.05)
+        after_window = sum(1 for e in bus.events if e["event"] == "standby_ranked")
+        assert after_window - after_burst == 1
+
+        # DRA-07(c): Dead-host failover promote includes slot_port & slot_name without leaking slot.
+        claim_a = await store.claim("host-a", "127.0.0.1")
+        ws_a, ta, _ = await _connect_peer(hub, "host-a", session_token=claim_a.token)
+        await hub.run_heartbeat_tick()
+        ping_b = await ws_b.wait_sent_type("ping")
+        clock[0] = 1006.0
+        ws_b.push_json({"type": "pong", "seq": ping_b["seq"], "epoch": 1, "last_synced_rev": 0})
+        await asyncio.sleep(0.02)
+        clock[0] = 1008.0
+        await hub.run_heartbeat_tick()
+        promote = await ws_b.wait_sent_type("promote")
+        assert promote["reason"] == "failover"
+        assert promote["expected_epoch"] == 2
+        assert promote["slot_name"] == "host-host-b-e2"
+        assert promote["slot_port"] == hub.slot_allocator.base_port + 2
+        assert hub.slot_allocator.get("host-host-b-e2") is None
+
+        ws_b.push_disconnect()
+        await asyncio.gather(ta, tb)

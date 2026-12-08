@@ -65,6 +65,7 @@ DEFAULT_CONSOLE_TIMEOUT: float = 10.0
 UNSUPPORTED_WS_STATUS_CODES: frozenset[int] = frozenset({404, 405, 426, 501})
 _OUTBOUND_QUEUE_MAX: int = 64
 _MAX_CONCURRENT_CALLBACK_TASKS: int = 8
+_MAX_CONCURRENT_FENCING_TASKS: int = 8
 
 
 class WsSocketLike(Protocol):
@@ -339,9 +340,12 @@ class WsControlClient:
 
         self._ws_unsupported = False
         self._connected = False
+        self._session_authenticated = False
+        self._last_session_authenticated = False
         self._socket: WsSocketLike | None = None
         self._outbound: asyncio.Queue[str] = asyncio.Queue(maxsize=_OUTBOUND_QUEUE_MAX)
         self._callback_tasks: set[asyncio.Task[None]] = set()
+        self._fencing_tasks: set[asyncio.Task[None]] = set()
         self._stop_event = asyncio.Event()
         self._runner_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -609,12 +613,19 @@ class WsControlClient:
         self,
         msg_type: str,
         factory: Callable[[], Coroutine[Any, Any, None]],
+        *,
+        bypass_limit: bool = False,
     ) -> bool:
         """Run a slow callback on a bounded background task so ``ping``/``pong`` never stall."""
-        if len(self._callback_tasks) >= _MAX_CONCURRENT_CALLBACK_TASKS:
+        task_pool = self._fencing_tasks if bypass_limit else self._callback_tasks
+        pool_limit = (
+            _MAX_CONCURRENT_FENCING_TASKS if bypass_limit else _MAX_CONCURRENT_CALLBACK_TASKS
+        )
+        if len(task_pool) >= pool_limit:
             self._log.warning(
-                "[WS] Background callback limit (%d) reached; dropping %s frame.",
-                _MAX_CONCURRENT_CALLBACK_TASKS,
+                "[WS] Background %s limit (%d) reached; dropping %s frame.",
+                "fencing callback" if bypass_limit else "callback",
+                pool_limit,
                 sanitize_terminal_text(msg_type, allow_newlines=False)[:64],
             )
             return False
@@ -633,9 +644,13 @@ class WsControlClient:
                     type(exc).__name__,
                 )
 
-        task = asyncio.create_task(_guarded(), name=f"peerhost-ws-cb-{msg_type}")
-        self._callback_tasks.add(task)
-        task.add_done_callback(self._callback_tasks.discard)
+        try:
+            task = asyncio.create_task(_guarded(), name=f"peerhost-ws-cb-{msg_type}")
+        except BaseException:
+            coro.close()
+            raise
+        task_pool.add(task)
+        task.add_done_callback(task_pool.discard)
         return True
 
     async def _dispatch_slow(
@@ -644,19 +659,25 @@ class WsControlClient:
         factory: Callable[[], Coroutine[Any, Any, None]],
         *,
         background: bool,
+        bypass_limit: bool = False,
     ) -> bool:
         if background:
-            return self._spawn_callback_task(msg_type, factory)
+            return self._spawn_callback_task(msg_type, factory, bypass_limit=bypass_limit)
         await factory()
         return True
 
     async def _cancel_callback_tasks(self) -> None:
-        pending = [task for task in list(self._callback_tasks) if not task.done()]
+        pending = [
+            task
+            for task in (*list(self._callback_tasks), *list(self._fencing_tasks))
+            if not task.done()
+        ]
         for task in pending:
             task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._callback_tasks.clear()
+        self._fencing_tasks.clear()
 
     async def _handle_epoch_stale_event(
         self,
@@ -668,15 +689,22 @@ class WsControlClient:
         should_fire_lease_lost = (
             (self._is_host or self._role == "host") and not self._lease_lost_fired
         )
-        if should_fire_lease_lost:
-            self._lease_lost_fired = True
 
         async def _run() -> None:
+            if should_fire_lease_lost and not background:
+                self._lease_lost_fired = True
             await _invoke_callback(self._on_epoch_stale, payload)
             if should_fire_lease_lost:
                 await _invoke_callback(self._on_lease_lost, reason)
 
-        await self._dispatch_slow(reason, _run, background=background)
+        dispatched = await self._dispatch_slow(
+            reason,
+            _run,
+            background=background,
+            bypass_limit=True,
+        )
+        if dispatched and background and should_fire_lease_lost:
+            self._lease_lost_fired = True
 
     async def _handle_console_command(
         self,
@@ -820,11 +848,14 @@ class WsControlClient:
             return
 
         if msg_type in ("auth_ok", "ack", "pong"):
-            self.touch_server_activity()
+            if msg_type == "auth_ok":
+                self._mark_session_authenticated()
+            else:
+                self.touch_server_activity()
             return
 
         if msg_type == "reauth_ok":
-            self.touch_server_activity()
+            self._mark_session_authenticated()
             raw_epoch = payload.get("epoch")
             if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) and raw_epoch >= 0:
                 self._epoch = raw_epoch
@@ -861,7 +892,7 @@ class WsControlClient:
                 )
                 return
 
-            self.touch_server_activity()
+            self._mark_session_authenticated()
             raw_seq = payload.get("seq", 0)
             seq = (
                 raw_seq
@@ -973,6 +1004,11 @@ class WsControlClient:
 
         self._log.debug("[WS] Ignoring unknown control message type: %s", msg_type)
 
+    def _mark_session_authenticated(self) -> None:
+        self._session_authenticated = True
+        self._last_session_authenticated = True
+        self.touch_server_activity()
+
     async def _default_connect(self, url: str) -> Any:
         import websockets.asyncio.client as ws_client
 
@@ -998,6 +1034,7 @@ class WsControlClient:
     async def _run_session(self, ws: WsSocketLike) -> None:
         self._socket = ws
         self._connected = True
+        self._session_authenticated = False
         try:
             await ws.send(self.build_auth_frame())
             await self.send_metrics()
@@ -1049,6 +1086,7 @@ class WsControlClient:
                 await asyncio.gather(*all_tasks, return_exceptions=True)
                 raise
         finally:
+            self._session_authenticated = False
             self._connected = False
             self._socket = None
 
@@ -1062,6 +1100,8 @@ class WsControlClient:
         self._watchdog_task = watchdog
         try:
             while not self._stop_event.is_set():
+                self._last_session_authenticated = False
+                disconnect_reason: str | None = None
                 try:
                     connector = (
                         self._connect_fn(self._ws_url)
@@ -1071,12 +1111,16 @@ class WsControlClient:
                     if inspect.isawaitable(connector) and not hasattr(connector, "__aenter__"):
                         connector = await connector
                     async with connector as ws:
-                        delay = self._reconnect_base_delay
-                        self.touch_server_activity()
                         await self._run_session(ws)
+                    if self._last_session_authenticated:
+                        delay = self._reconnect_base_delay
+                    elif not self._stop_event.is_set():
+                        disconnect_reason = "closed_before_auth"
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    if self._last_session_authenticated:
+                        delay = self._reconnect_base_delay
                     status_code = _extract_invalid_status_code(exc)
                     if status_code in UNSUPPORTED_WS_STATUS_CODES:
                         self._ws_unsupported = True
@@ -1086,11 +1130,14 @@ class WsControlClient:
                         )
                         await _invoke_callback(self._on_unsupported_ws, status_code)
                         return
-                    if self._stop_event.is_set():
-                        return
+                    disconnect_reason = type(exc).__name__
+
+                if self._stop_event.is_set():
+                    return
+                if disconnect_reason is not None:
                     self._log.debug(
                         "[WS] Control socket disconnected (%s); reconnecting in %.2fs.",
-                        type(exc).__name__,
+                        disconnect_reason,
                         delay,
                     )
                     try:
@@ -1098,6 +1145,7 @@ class WsControlClient:
                     except TimeoutError:
                         delay = min(self._reconnect_max_delay, delay * 2.0)
         finally:
+            self._session_authenticated = False
             if not watchdog.done():
                 watchdog.cancel()
             await asyncio.gather(watchdog, return_exceptions=True)

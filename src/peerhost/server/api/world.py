@@ -6,9 +6,11 @@ import contextlib
 import functools
 import hashlib
 import os
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Mapping
 from typing import Annotated
 
+import anyio
 from fastapi import (
     APIRouter,
     Depends,
@@ -21,8 +23,11 @@ from fastapi import (
     WebSocket,
     status,
 )
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
+from pydantic import ValidationError
+from starlette.types import Message, Send
 
 from peerhost.server.api.deps import (
     check_download_rate_limit,
@@ -186,6 +191,115 @@ async def _subscribe_world_events(
         ) from exc
 
 
+class BoundedStreamingResponse(StreamingResponse):
+    """``StreamingResponse`` bounding each ASGI ``send()`` and chunk read by idle & total deadlines.
+
+    Ensures stalled TCP readers terminate promptly and shield-close ``body_iterator`` so
+    shared cold-archive concurrency permits and GC revision pins cannot be held indefinitely.
+    """
+
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        *,
+        idle_timeout_seconds: float | None = None,
+        max_duration_seconds: float | None = None,
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        super().__init__(
+            content,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._max_duration_seconds = max_duration_seconds
+
+    def _next_timeout(self, deadline: float | None) -> float | None:
+        rem_deadline: float | None = None
+        if deadline is not None:
+            rem_deadline = deadline - time.monotonic()
+            if rem_deadline <= 0:
+                raise TimeoutError("Cold archive stream maximum duration exceeded.")
+        if self._idle_timeout_seconds is None:
+            return rem_deadline
+        if rem_deadline is None:
+            return self._idle_timeout_seconds
+        return min(self._idle_timeout_seconds, rem_deadline)
+
+    async def stream_response(self, send: Send) -> None:
+        deadline = (
+            time.monotonic() + self._max_duration_seconds
+            if self._max_duration_seconds is not None
+            else None
+        )
+
+        async def _bounded_send(message: Message) -> None:
+            timeout = self._next_timeout(deadline)
+            if timeout is not None:
+                with anyio.fail_after(timeout):
+                    await send(message)
+            else:
+                await send(message)
+
+        body_iter = self.body_iterator.__aiter__()
+        try:
+            await _bounded_send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+            while True:
+                timeout = self._next_timeout(deadline)
+                try:
+                    if timeout is not None:
+                        with anyio.fail_after(timeout):
+                            chunk = await body_iter.__anext__()
+                    else:
+                        chunk = await body_iter.__anext__()
+                except StopAsyncIteration:
+                    break
+                if not isinstance(chunk, (bytes, memoryview)):
+                    chunk = chunk.encode(self.charset)
+                await _bounded_send(
+                    {
+                        "type": "http.response.body",
+                        "body": chunk,
+                        "more_body": True,
+                    }
+                )
+            await _bounded_send(
+                {
+                    "type": "http.response.body",
+                    "body": b"",
+                    "more_body": False,
+                }
+            )
+        finally:
+            aclose = getattr(body_iter, "aclose", None)
+            if callable(aclose):
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                    await aclose()
+
+
+async def _close_async_iter(iterator: AsyncIterator[bytes]) -> None:
+    aclose = getattr(iterator, "aclose", None)
+    if callable(aclose):
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            await aclose()
+
+
+def _is_wildcard_if_none_match(if_none_match: str | None) -> bool:
+    """Return ``True`` when ``If-None-Match`` contains the RFC 9110 ``*`` wildcard token."""
+    if not if_none_match:
+        return False
+    return any(part.strip() == "*" for part in if_none_match.split(","))
+
+
 async def _start_archive_stream(
     snapshot_store: SnapshotStore,
     rev: int | None,
@@ -193,24 +307,52 @@ async def _start_archive_stream(
     filename: str,
 ) -> StreamingResponse:
     """Pre-fetch the first compressed chunk so missing snapshots return clean HTTP 404."""
+    started_at = time.monotonic()
+    idle_timeout = snapshot_store.cold_archive_idle_timeout_seconds
+    max_duration = snapshot_store.cold_archive_max_duration_seconds
     iterator = snapshot_store.stream_cold_archive(rev).__aiter__()
     try:
         first_chunk = await iterator.__anext__()
     except StopAsyncIteration:
         first_chunk = b""
     except SnapshotNotFoundError as exc:
+        await _close_async_iter(iterator)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (BlobNotFoundError, SnapshotValidationError, ValueError) as exc:
+        await _close_async_iter(iterator)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cold archive stream busy or timed out; please retry.",
+            headers={"Retry-After": "5"},
+        ) from exc
+    except BlobHashMismatchError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Snapshot blob integrity verification failed.",
+        ) from exc
     except BaseException:
-        aclose = getattr(iterator, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(Exception):
-                await aclose()
+        await _close_async_iter(iterator)
         raise
 
-    return StreamingResponse(
+    remaining_max: float | None = None
+    if max_duration is not None:
+        remaining_max = max_duration - (time.monotonic() - started_at)
+        if remaining_max <= 0:
+            await _close_async_iter(iterator)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Cold archive stream timed out; please retry.",
+                headers={"Retry-After": "5"},
+            )
+
+    return BoundedStreamingResponse(
         prepend_first_chunk(first_chunk, iterator),
+        idle_timeout_seconds=idle_timeout,
+        max_duration_seconds=remaining_max,
         media_type=_ZSTD_MEDIA_TYPE,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -657,7 +799,6 @@ async def list_world_snapshots(
     response_model=SnapshotSummary,
 )
 async def commit_world_snapshot(
-    payload: SnapshotCommitRequest,
     request: Request,
     response: Response,
     token: Annotated[str, Depends(require_bearer_token)],
@@ -672,10 +813,39 @@ async def commit_world_snapshot(
     header_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> SnapshotSummary | JSONResponse:
     """Atomically commit a new Snapshot inside ``SessionStore.run_if_active_host``."""
+    # DRA-01: Run Bearer auth, revocation, active-host fencing, and JTI rate limit
+    # strictly BEFORE buffering or parsing up to 32 MiB of JSON request body.
     verified = decode_and_check_revoked_bearer(
         token, session_store, auth_failure_limiter, client_ip
     )
     enforce_jti_batch_rate_limit(rate_limiter, settings, "snapshot_commit", verified.jti)
+    try:
+        await session_store.verify_active_host_claims(
+            token,
+            expected_epoch=verified.epoch,
+            verified=verified,
+        )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
+    except SessionUnauthorizedError as exc:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    raw_body = await request.body()
+    try:
+        payload = await anyio.to_thread.run_sync(
+            SnapshotCommitRequest.model_validate_json, raw_body
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=jsonable_encoder(exc.errors(include_url=False)),
+        ) from exc
 
     if header_epoch is not None and header_epoch != payload.expected_epoch:
         raise HTTPException(
@@ -802,16 +972,18 @@ async def get_latest_world_snapshot(
         detail, etag = await snapshot_store.get_snapshot(None)
     except SnapshotNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    await _record_peer_snapshot_sync(
-        node_id=node_id,
-        rev=detail.summary.rev,
-        settings=settings,
-        session_store=session_store,
-        ws_hub=ws_hub,
-        x_api_key=x_api_key,
-        authorization=authorization,
-    )
-    if etag_matches(if_none_match, etag):
+    is_not_modified = etag_matches(if_none_match, etag)
+    if not (is_not_modified and _is_wildcard_if_none_match(if_none_match)):
+        await _record_peer_snapshot_sync(
+            node_id=node_id,
+            rev=detail.summary.rev,
+            settings=settings,
+            session_store=session_store,
+            ws_hub=ws_hub,
+            x_api_key=x_api_key,
+            authorization=authorization,
+        )
+    if is_not_modified:
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
     response.headers["ETag"] = etag
     return detail
@@ -899,16 +1071,18 @@ async def get_world_snapshot(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    await _record_peer_snapshot_sync(
-        node_id=node_id,
-        rev=detail.summary.rev,
-        settings=settings,
-        session_store=session_store,
-        ws_hub=ws_hub,
-        x_api_key=x_api_key,
-        authorization=authorization,
-    )
-    if etag_matches(if_none_match, etag):
+    is_not_modified = etag_matches(if_none_match, etag)
+    if not (is_not_modified and _is_wildcard_if_none_match(if_none_match)):
+        await _record_peer_snapshot_sync(
+            node_id=node_id,
+            rev=detail.summary.rev,
+            settings=settings,
+            session_store=session_store,
+            ws_hub=ws_hub,
+            x_api_key=x_api_key,
+            authorization=authorization,
+        )
+    if is_not_modified:
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
     response.headers["ETag"] = etag
     return detail
@@ -922,7 +1096,10 @@ async def get_world_snapshot(
 @router.get(
     ROUTE_WORLD_EVENTS,
     response_class=EventSourceResponse,
-    dependencies=[Depends(require_read_auth)],
+    dependencies=[
+        Depends(check_rate_limit("world_events")),
+        Depends(require_read_auth),
+    ],
 )
 async def stream_world_events(
     stream: Annotated[AsyncIterator[BusEvent], Depends(_subscribe_world_events)],
@@ -942,4 +1119,4 @@ async def ws_world_control(websocket: WebSocket) -> None:
     await ws_hub.handle_connection(websocket, client_ip=client_ip)
 
 
-__all__ = ["router"]
+__all__ = ["BoundedStreamingResponse", "router"]

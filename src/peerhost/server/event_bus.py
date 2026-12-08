@@ -24,6 +24,8 @@ DEFAULT_HISTORY_SIZE: int = 500
 DEFAULT_SUBSCRIBER_QUEUE_SIZE: int = 128
 DEFAULT_MAX_SUBSCRIBERS: int = 128
 DEFAULT_MAX_SUBSCRIBERS_PER_IP: int = 16
+DEFAULT_MAX_ADMIN_SUBSCRIBERS: int = 32
+DEFAULT_MAX_ADMIN_SUBSCRIBERS_PER_IP: int = 16
 
 _MAX_INT64: int = (1 << 63) - 1
 _EVENT_TOKEN_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", re.ASCII)
@@ -173,11 +175,19 @@ class EventBus:
         queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE,
         max_subscribers: int = DEFAULT_MAX_SUBSCRIBERS,
         max_per_ip: int = DEFAULT_MAX_SUBSCRIBERS_PER_IP,
+        max_admin_subscribers: int = DEFAULT_MAX_ADMIN_SUBSCRIBERS,
+        max_admin_per_ip: int = DEFAULT_MAX_ADMIN_SUBSCRIBERS_PER_IP,
     ) -> None:
         self._history_size = _validate_positive_int(history_size, name="history_size")
         self._queue_size = _validate_positive_int(queue_size, name="queue_size")
         self._max_subscribers = _validate_positive_int(max_subscribers, name="max_subscribers")
         self._max_per_ip = _validate_positive_int(max_per_ip, name="max_per_ip")
+        self._max_admin_subscribers = _validate_positive_int(
+            max_admin_subscribers, name="max_admin_subscribers"
+        )
+        self._max_admin_per_ip = _validate_positive_int(
+            max_admin_per_ip, name="max_admin_per_ip"
+        )
 
         self._lock = threading.Lock()
         self._last_id: int = 0
@@ -188,7 +198,9 @@ class EventBus:
         self._world_evicted_id: int = 0
         self._admin_evicted_id: int = 0
         self._subscribers: list[_Subscriber] = []
+        self._admin_subscriber_count: int = 0
         self._ip_counts: dict[str, int] = {}
+        self._admin_ip_counts: dict[str, int] = {}
 
     @property
     def last_event_id(self) -> int:
@@ -203,14 +215,30 @@ class EventBus:
             return len(self._subscribers)
 
     @property
+    def admin_subscriber_count(self) -> int:
+        """Return the current number of active admin-channel SSE subscribers."""
+        with self._lock:
+            return self._admin_subscriber_count
+
+    @property
     def max_subscribers(self) -> int:
-        """Global concurrent SSE subscriber limit."""
+        """Global concurrent world SSE subscriber limit."""
         return self._max_subscribers
 
     @property
     def max_per_ip(self) -> int:
-        """Per-client-IP concurrent SSE subscriber limit."""
+        """Per-client-IP concurrent world SSE subscriber limit."""
         return self._max_per_ip
+
+    @property
+    def max_admin_subscribers(self) -> int:
+        """Dedicated global concurrent admin SSE subscriber limit."""
+        return self._max_admin_subscribers
+
+    @property
+    def max_admin_per_ip(self) -> int:
+        """Dedicated per-client-IP concurrent admin SSE subscriber limit."""
+        return self._max_admin_per_ip
 
     def publish(
         self,
@@ -325,15 +353,27 @@ class EventBus:
 
         replay_items: list[BusEvent] = []
         with self._lock:
-            if len(self._subscribers) >= self._max_subscribers:
-                raise EventBusCapacityError(
-                    f"Maximum SSE subscribers ({self._max_subscribers}) reached."
-                )
-            ip_count = self._ip_counts.get(normalized_ip, 0)
-            if ip_count >= self._max_per_ip:
-                raise EventBusCapacityError(
-                    f"Maximum SSE subscribers per IP ({self._max_per_ip}) reached."
-                )
+            if safe_channel == "admin":
+                if self._admin_subscriber_count >= self._max_admin_subscribers:
+                    raise EventBusCapacityError(
+                        f"Maximum admin SSE subscribers ({self._max_admin_subscribers}) reached."
+                    )
+                admin_ip_count = self._admin_ip_counts.get(normalized_ip, 0)
+                if admin_ip_count >= self._max_admin_per_ip:
+                    raise EventBusCapacityError(
+                        "Maximum admin SSE subscribers per IP "
+                        f"({self._max_admin_per_ip}) reached."
+                    )
+            else:
+                if len(self._subscribers) >= self._max_subscribers:
+                    raise EventBusCapacityError(
+                        f"Maximum SSE subscribers ({self._max_subscribers}) reached."
+                    )
+                ip_count = self._ip_counts.get(normalized_ip, 0)
+                if ip_count >= self._max_per_ip:
+                    raise EventBusCapacityError(
+                        f"Maximum SSE subscribers per IP ({self._max_per_ip}) reached."
+                    )
 
             if last_event_id is not None:
                 history = self._admin_history if safe_channel == "admin" else self._world_history
@@ -391,7 +431,13 @@ class EventBus:
                     _enqueue_nonblocking(sub, item)
 
             self._subscribers.append(sub)
-            self._ip_counts[normalized_ip] = ip_count + 1
+            if safe_channel == "admin":
+                self._admin_subscriber_count += 1
+                self._admin_ip_counts[normalized_ip] = (
+                    self._admin_ip_counts.get(normalized_ip, 0) + 1
+                )
+            else:
+                self._ip_counts[normalized_ip] = self._ip_counts.get(normalized_ip, 0) + 1
 
         async def _iterate() -> AsyncIterator[BusEvent]:
             while True:
@@ -407,11 +453,19 @@ class EventBus:
             with self._lock:
                 with contextlib.suppress(ValueError):
                     self._subscribers.remove(sub)
-                remaining = self._ip_counts.get(normalized_ip, 0) - 1
-                if remaining <= 0:
-                    self._ip_counts.pop(normalized_ip, None)
+                if safe_channel == "admin":
+                    self._admin_subscriber_count = max(0, self._admin_subscriber_count - 1)
+                    remaining = self._admin_ip_counts.get(normalized_ip, 0) - 1
+                    if remaining <= 0:
+                        self._admin_ip_counts.pop(normalized_ip, None)
+                    else:
+                        self._admin_ip_counts[normalized_ip] = remaining
                 else:
-                    self._ip_counts[normalized_ip] = remaining
+                    remaining = self._ip_counts.get(normalized_ip, 0) - 1
+                    if remaining <= 0:
+                        self._ip_counts.pop(normalized_ip, None)
+                    else:
+                        self._ip_counts[normalized_ip] = remaining
 
     def close_all(self) -> int:
         """Signal all active subscribers to terminate cleanly; return count notified."""
@@ -434,6 +488,8 @@ class EventBus:
 __all__ = [
     "BusEvent",
     "DEFAULT_HISTORY_SIZE",
+    "DEFAULT_MAX_ADMIN_SUBSCRIBERS",
+    "DEFAULT_MAX_ADMIN_SUBSCRIBERS_PER_IP",
     "DEFAULT_MAX_SUBSCRIBERS",
     "DEFAULT_MAX_SUBSCRIBERS_PER_IP",
     "DEFAULT_SUBSCRIBER_QUEUE_SIZE",

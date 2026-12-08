@@ -797,7 +797,7 @@ class TestV3TunnelManager:
         assert parsed_rh["client"]["transport"]["noise"]["remote_public_key"] == (
             "pubKeyBase64Value123456="
         )
-        svc = parsed_rh["client"]["services"]["host-node-1-e4"]
+        svc = parsed_rh["client"]["services"]["slot-4"]
         assert svc["token"] == "tok-secret-abc"
         assert svc["local_addr"] == "127.0.0.1:25565"
 
@@ -812,6 +812,8 @@ class TestV3TunnelManager:
         parsed_frp = tomllib.loads(frp)
         assert parsed_frp["serverAddr"] == "198.51.100.10"
         assert parsed_frp["serverPort"] == 7000
+        assert parsed_frp["auth"]["method"] == "token"
+        assert parsed_frp["auth"]["additionalScopes"] == ["HeartBeats", "NewWorkConns"]
         assert parsed_frp["auth"]["token"] == "frp-secret-xyz"
         assert parsed_frp["transport"]["tls"]["enable"] is True
         assert parsed_frp["transport"]["heartbeatInterval"] == 2
@@ -2392,4 +2394,581 @@ class TestWave7BClientNetHardening:
             assert "1$r0m" not in msg
         assert len(seen_cb) == 3
         assert all("\x1b" not in text for text, _ in seen_cb)
+
+
+class TestDifferentialReviewClientModuleFixes:
+    """Focused regression tests for DRC-02, DRC-05, DRC-07, DRC-08, DRA-07, and DRA-10."""
+
+    @pytest.mark.parametrize("trigger", ["epoch_stale", "handoff_abort", "ping_higher_epoch"])
+    async def test_ws_fencing_bypasses_saturated_callback_pool_with_async_callbacks(
+        self,
+        tmp_path: Path,
+        trigger: str,
+    ) -> None:
+        """DRC-02: 8 blocked slow callbacks must never drop async fencing callbacks."""
+        sock = _FakeWsSocket()
+        gate = asyncio.Event()
+        started = 0
+        fenced_payloads: list[dict[str, Any]] = []
+        lease_lost_reasons: list[str] = []
+        fenced_event = asyncio.Event()
+
+        async def slow_cmd(_cmd: str) -> str:
+            nonlocal started
+            started += 1
+            await gate.wait()
+            return "ok"
+
+        async def on_epoch_stale(payload: dict[str, Any]) -> None:
+            await asyncio.sleep(0)
+            fenced_payloads.append(payload)
+
+        async def on_lease_lost(reason: str) -> None:
+            await asyncio.sleep(0)
+            lease_lost_reasons.append(reason)
+            fenced_event.set()
+
+        client = WsControlClient(
+            "https://coord.example.com",
+            "host-fence",
+            role="host",
+            epoch=5,
+            allow_remote_console=True,
+            console_timeout=30.0,
+            connect_fn=lambda _url: sock,
+            on_console_command=slow_cmd,
+            on_epoch_stale=on_epoch_stale,
+            on_lease_lost=on_lease_lost,
+            watch_dir=tmp_path,
+        )
+        client.start()
+        try:
+            for i in range(8):
+                sock.push(
+                    json.dumps(
+                        {
+                            "type": "console_exec",
+                            "req_id": f"slow-{i}",
+                            "epoch": 5,
+                            "command": "list",
+                        }
+                    )
+                )
+            deadline = time.monotonic() + 2.0
+            while started < 8 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert started == 8
+            assert len(client._callback_tasks) == 8
+
+            if trigger == "ping_higher_epoch":
+                sock.push(json.dumps({"type": "ping", "seq": 99, "epoch": 6}))
+                expected_reason = "epoch_stale"
+            else:
+                sock.push(json.dumps({"type": trigger, "current_epoch": 6}))
+                expected_reason = trigger
+
+            await asyncio.wait_for(fenced_event.wait(), timeout=2.0)
+            assert len(fenced_payloads) == 1
+            assert lease_lost_reasons == [expected_reason]
+            assert client._lease_lost_fired is True
+        finally:
+            await client.stop()
+        assert len(client._callback_tasks) == 0
+        assert len(client._fencing_tasks) == 0
+
+    async def test_ws_lease_lost_not_latched_when_fencing_dispatch_fails(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """DRC-02: Dropped fencing dispatch must leave _lease_lost_fired False for watchdog."""
+        now = [100.0]
+        reasons: list[str] = []
+        client = WsControlClient(
+            "https://coord.example.com",
+            "host-latch",
+            role="host",
+            epoch=5,
+            local_lease_timeout=4.0,
+            on_lease_lost=reasons.append,
+            clock=lambda: now[0],
+        )
+        monkeypatch.setattr(client, "_spawn_callback_task", lambda *_a, **_kw: False)
+
+        await client.handle_server_message(
+            json.dumps({"type": "epoch_stale", "current_epoch": 6}),
+            _dispatch_background=True,
+        )
+        assert client._lease_lost_fired is False
+        assert reasons == []
+
+        now[0] = 105.0
+        assert await client.check_local_lease() is False
+        assert client._lease_lost_fired is True
+        assert reasons == ["local_lease_timeout"]
+
+    async def test_ws_unauthenticated_101_close_does_not_reset_backoff_or_refresh_lease(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """DRC-05: Raw HTTP 101 upgrade before auth_ok/reauth_ok/ping never resets delay/lease."""
+        now = [10.0]
+        lease_lost: list[str] = []
+        observed_timeouts: list[float] = []
+        attempts = {"n": 0}
+
+        class _PreAuthCloseSocket:
+            async def __aenter__(self) -> _PreAuthCloseSocket:
+                return self
+
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+
+            async def send(self, _message: str) -> None:
+                return None
+
+            async def recv(self) -> str:
+                raise ConnectionResetError("4001 auth failed")
+
+            async def close(self, code: int = 1000, reason: str = "") -> None:
+                del code, reason
+
+        def connect_fn(_url: str) -> Any:
+            attempts["n"] += 1
+            now[0] += 2.0
+            if attempts["n"] <= 3:
+                return _PreAuthCloseSocket()
+            if attempts["n"] == 4:
+
+                class _AuthThenCloseSocket:
+                    def __init__(self) -> None:
+                        self._sent_auth_ok = False
+
+                    async def __aenter__(self) -> _AuthThenCloseSocket:
+                        return self
+
+                    async def __aexit__(self, *_a: Any) -> None:
+                        return None
+
+                    async def send(self, _message: str) -> None:
+                        return None
+
+                    async def recv(self) -> str:
+                        if not self._sent_auth_ok:
+                            self._sent_auth_ok = True
+                            return json.dumps({"type": "auth_ok"})
+                        raise ConnectionResetError("post-auth drop")
+
+                    async def close(self, code: int = 1000, reason: str = "") -> None:
+                        del code, reason
+
+                return _AuthThenCloseSocket()
+            sock = _FakeWsSocket()
+            sock.push(json.dumps({"type": "auth_ok"}))
+            return sock
+
+        client = WsControlClient(
+            "https://coord.example.com",
+            "host-101",
+            role="host",
+            epoch=1,
+            local_lease_timeout=4.0,
+            metrics_interval=999.0,
+            reconnect_base_delay=0.5,
+            reconnect_max_delay=4.0,
+            connect_fn=connect_fn,
+            on_lease_lost=lease_lost.append,
+            clock=lambda: now[0],
+            watch_dir=tmp_path,
+        )
+        initial_activity = client._last_server_activity_mono
+        real_wait_for = asyncio.wait_for
+        checked_preauth_lease = {"done": False}
+
+        async def _capture_wait_for(aw: Any, *, timeout: float | None = None) -> Any:
+            if timeout is not None and 0.5 <= timeout <= 4.0:
+                observed_timeouts.append(timeout)
+                if inspect.iscoroutine(aw):
+                    aw.close()
+                if attempts["n"] == 3 and not checked_preauth_lease["done"]:
+                    checked_preauth_lease["done"] = True
+                    # 3 raw HTTP 101 upgrades must NOT have refreshed server activity.
+                    assert client._last_server_activity_mono == initial_activity
+                    assert await client.check_local_lease() is False
+                await asyncio.sleep(0)
+                raise TimeoutError
+            return await real_wait_for(aw, timeout=timeout)
+
+        monkeypatch.setattr(ws_control.asyncio, "wait_for", _capture_wait_for)
+
+        task = client.start()
+        try:
+            deadline = time.monotonic() + 2.0
+            while len(observed_timeouts) < 4 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            while client._last_server_activity_mono < 20.0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            # Pre-auth 101 closes double 0.5 -> 1.0 -> 2.0; post-auth drop resets back to 0.5.
+            assert observed_timeouts[:4] == [0.5, 1.0, 2.0, 0.5]
+            assert client._last_server_activity_mono == 20.0
+            assert lease_lost == ["local_lease_timeout"]
+        finally:
+            await client.stop()
+            await asyncio.gather(task, return_exceptions=True)
+
+        # Clean _run_session exit before authentication must also sleep/backoff (no 0-sleep spin).
+        clean_timeouts: list[float] = []
+        clean_attempts = {"n": 0}
+
+        class _NoopCtx:
+            async def __aenter__(self) -> _NoopCtx:
+                return self
+
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+
+        clean_client = WsControlClient(
+            "https://coord.example.com",
+            "host-clean",
+            metrics_interval=999.0,
+            reconnect_base_delay=0.6,
+            reconnect_max_delay=4.0,
+            connect_fn=lambda _u: _NoopCtx(),
+            watch_dir=tmp_path,
+        )
+
+        async def _clean_exit(_ws: Any) -> None:
+            clean_attempts["n"] += 1
+            if clean_attempts["n"] >= 3:
+                clean_client._stop_event.set()
+
+        async def _capture_clean(aw: Any, *, timeout: float | None = None) -> Any:
+            if timeout is not None and 0.6 <= timeout <= 4.0:
+                clean_timeouts.append(timeout)
+                if inspect.iscoroutine(aw):
+                    aw.close()
+                await asyncio.sleep(0)
+                raise TimeoutError
+            return await real_wait_for(aw, timeout=timeout)
+
+        monkeypatch.setattr(clean_client, "_run_session", _clean_exit)
+        monkeypatch.setattr(ws_control.asyncio, "wait_for", _capture_clean)
+        await real_wait_for(clean_client.run_forever(), timeout=2.0)
+        assert clean_timeouts == [0.6, 1.2]
+
+        # reauth_ok and valid ping also mark the session authenticated and refresh activity.
+        now_auth = [50.0]
+        auth_client = WsControlClient(
+            "https://coord.example.com",
+            "host-auth",
+            role="participant",
+            epoch=2,
+            clock=lambda: now_auth[0],
+        )
+        now_auth[0] = 55.0
+        await auth_client.handle_server_message(json.dumps({"type": "reauth_ok", "epoch": 3}))
+        assert auth_client._session_authenticated is True
+        assert auth_client._last_server_activity_mono == 55.0
+
+        auth_client._session_authenticated = False
+        now_auth[0] = 60.0
+        await auth_client.handle_server_message(json.dumps({"type": "ping", "seq": 1, "epoch": 3}))
+        assert auth_client._session_authenticated is True
+        assert auth_client._last_server_activity_mono == 60.0
+
+    async def test_snapshot_seed_from_snapshot_filters_non_uploadable_paths(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """DRC-07: seed_from_snapshot omits restricted/readonly/ignored/credential entries."""
+        world = tmp_path / "world"
+        world.mkdir()
+        (world / "level.dat").write_bytes(b"v2-level")
+        coord = _FakeDeltaCoordinator()
+        mgr = SnapshotManager(world, tmp_path / "cache", coord, snapshot_disk_margin_mb=0)
+
+        h_old = blake3_bytes(b"v1")
+        detail = SnapshotDetailResponse(
+            summary=SnapshotSummary(
+                rev=4,
+                parent_rev=3,
+                host_id="host-a",
+                host_epoch=1,
+                created_at="2026-12-08T00:00:00Z",
+                kind="commit",
+                file_count=7,
+                total_raw_bytes=14,
+                tree_digest=h_old,
+            ),
+            files=[
+                SnapshotFileSpec(
+                    path=p, mode="whole", size_bytes=2, blake3_hex=h_old, blob_hash=h_old
+                )
+                for p in (
+                    "level.dat",
+                    "server.properties",
+                    "spigot.yml",
+                    "bukkit.yml",
+                    "libraries/core.jar",
+                    "logs/latest.log",
+                    "config/FabricProxy-Lite.toml",
+                )
+            ],
+        )
+        mgr.seed_from_snapshot(detail)
+        assert sorted(mgr._file_cache.keys()) == ["level.dat"]
+
+        res = await mgr.take_snapshot("tok", expected_epoch=2)
+        assert res.committed is True
+        assert coord.commits[0].deleted == []
+
+    async def test_sse_rejects_control_chars_in_id_and_resets_blank_line_state(self) -> None:
+        """DRC-08: Ignore SSE id: with C0/C1 control chars and reset event/bytes on blank lines."""
+        dataless_pings = "event: ping\n\n" * 12  # > 64 bytes total if buffered_bytes leaks
+        body = (
+            "id: 10\n"
+            "event: snapshot_committed\n"
+            'data: {"rev":1}\n\n'
+            "id: 11\x07bell\n"
+            "id: 12\x1b[31m\n"
+            "id: 13\x7f\n"
+            'data: {"rev":2}\n\n'
+            "event: session_claimed\n\n"
+            'data: {"plain":true}\n\n'
+            f"{dataless_pings}"
+            'data: {"tail":1}\n\n'
+        ).encode()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=body,
+            )
+
+        transport = httpx.MockTransport(handler)
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            transport=transport,
+        ) as adapter:
+            events = [ev async for ev in adapter.stream_events(max_event_bytes=64)]
+
+        assert [(e.id, e.event, e.data) for e in events] == [
+            ("10", "snapshot_committed", '{"rev":1}'),
+            ("10", "message", '{"rev":2}'),
+            ("10", "message", '{"plain":true}'),
+            ("10", "message", '{"tail":1}'),
+        ]
+
+    def test_tunnel_frpc_scopes_rathole_slots_and_long_host_id_parity(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """DRA-07(a)(b)(d): frpc scopes, rathole slot-{index}, and 128-char SHA-256 truncation."""
+        # (a) frpc emits additionalScopes matching deploy/frps.toml.example.
+        frp_toml = render_frpc_toml(
+            server_addr="vps.example.com:7000",
+            auth_token="tok-frp",
+            host_id="node-1",
+            epoch=3,
+            slot_port=25603,
+        )
+        parsed_frp = tomllib.loads(frp_toml)
+        assert parsed_frp["auth"]["additionalScopes"] == ["HeartBeats", "NewWorkConns"]
+        assert parsed_frp["proxies"][0]["name"] == "host-node-1-e3"
+
+        # (b) rathole slot-{index} from slot_port, pool bounds, fallback, and override.
+        rh_probed = tomllib.loads(
+            render_rathole_client_toml(
+                remote_addr="vps.example.com:2333",
+                remote_public_key="pubKey=",
+                auth_token="tok-rh",
+                host_id="node-1",
+                epoch=2,
+                slot_port=25607,
+            )
+        )
+        assert list(rh_probed["client"]["services"].keys()) == ["slot-7"]
+
+        rh_custom = tomllib.loads(
+            render_rathole_client_toml(
+                remote_addr="vps.example.com:2333",
+                remote_public_key="pubKey=",
+                auth_token="tok-rh",
+                host_id="node-1",
+                epoch=2,
+                slot_port=26005,
+                slot_port_start=26000,
+                slot_port_count=16,
+            )
+        )
+        assert list(rh_custom["client"]["services"].keys()) == ["slot-5"]
+
+        rh_oob = tomllib.loads(
+            render_rathole_client_toml(
+                remote_addr="vps.example.com:2333",
+                remote_public_key="pubKey=",
+                auth_token="tok-rh",
+                host_id="node-1",
+                epoch=35,
+                slot_port=27000,
+            )
+        )
+        assert list(rh_oob["client"]["services"].keys()) == ["slot-3"]
+
+        rh_explicit = tomllib.loads(
+            render_rathole_client_toml(
+                remote_addr="vps.example.com:2333",
+                remote_public_key="pubKey=",
+                auth_token="tok-rh",
+                host_id="node-1",
+                epoch=2,
+                service_name="slot-19",
+            )
+        )
+        assert list(rh_explicit["client"]["services"].keys()) == ["slot-19"]
+
+        for bad_svc in ("", 'slot-1"bad', "slot-1\n[evil]"):
+            with pytest.raises(ValueError):
+                render_rathole_client_toml(
+                    remote_addr="vps.example.com:2333",
+                    remote_public_key="pubKey=",
+                    auth_token="tok-rh",
+                    host_id="node-1",
+                    epoch=1,
+                    service_name=bad_svc,
+                )
+
+        # Rathole derives slot-11 from slot_port even when Gate slot_name is host-*.
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        cache_dir = tmp_path / "cache"
+        mgr = ClientTunnelManager(
+            world_dir,
+            cache_dir=cache_dir,
+            provider="rathole",
+            server_addr="vps.example.com:2333",
+            auth_token="tok-rh",
+            rathole_remote_public_key="pubKey=",
+            host_id="nodeA",
+            epoch=3,
+        )
+        _, _, _, cfg1, _ = mgr._prepare_provider_host_command(
+            tmp_path / "rathole",
+            host_id="nodeA",
+            epoch=3,
+            slot_port=25611,
+            slot_name="host-nodeA-e3",
+            local_game_port=25565,
+        )
+        assert cfg1 is not None
+        try:
+            assert list(tomllib.loads(cfg1.read_text(encoding="utf-8"))["client"]["services"]) == [
+                "slot-11"
+            ]
+        finally:
+            cfg1.unlink(missing_ok=True)
+
+        _, _, _, cfg2, _ = mgr._prepare_provider_host_command(
+            tmp_path / "rathole",
+            host_id="nodeA",
+            epoch=3,
+            slot_port=27000,
+            slot_name="slot-9",
+            local_game_port=25565,
+        )
+        assert cfg2 is not None
+        try:
+            assert list(tomllib.loads(cfg2.read_text(encoding="utf-8"))["client"]["services"]) == [
+                "slot-9"
+            ]
+        finally:
+            cfg2.unlink(missing_ok=True)
+
+        # (d) Exact 128-char SHA-256 truncation parity with server/proxy.py format_slot_name.
+        assert tunnel._format_service_name("node-1", 5) == "host-node-1-e5"
+        long_a = "a" * 124 + "1111"
+        long_b = "a" * 124 + "2222"
+        name_a = tunnel._format_service_name(long_a, 42)
+        name_b = tunnel._format_service_name(long_b, 42)
+        assert len(name_a) <= 128 and len(name_b) <= 128
+        assert name_a != name_b
+        digest_a = hashlib.sha256(long_a.encode()).hexdigest()[:16]
+        keep_len = 128 - len("host-") - 1 - 16 - len("-e42")
+        assert name_a == f"host-{long_a[:keep_len]}-{digest_a}-e42"
+
+        sep_host = "a" * (keep_len - 2) + "._-" + "b" * (128 - keep_len - 1)
+        sep_digest = hashlib.sha256(sep_host.encode()).hexdigest()[:16]
+        assert (
+            tunnel._format_service_name(sep_host, 42)
+            == f"host-{'a' * (keep_len - 2)}-{sep_digest}-e42"
+        )
+
+    async def test_snapshot_skips_rcon_when_game_server_not_running(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """DRA-10: Do not open RCON when game_server exists and is_running() is False."""
+
+        class _StoppedGameServer:
+            def is_running(self) -> bool:
+                return False
+
+        class _RecordingRcon:
+            def __init__(self) -> None:
+                self.is_connected = False
+                self.connect_calls = 0
+
+            async def connect(self) -> None:
+                self.connect_calls += 1
+                self.is_connected = True
+
+            async def save_off(self) -> str:
+                return "ok"
+
+            async def save_all_flush(self, *, timeout: float = 30.0) -> str:
+                del timeout
+                return "ok"
+
+            async def save_on(self) -> str:
+                return "ok"
+
+            async def close(self) -> None:
+                self.is_connected = False
+
+        world = tmp_path / "world"
+        world.mkdir()
+        (world / "level.dat").write_bytes(b"data")
+
+        rcon_stopped = _RecordingRcon()
+        coord1 = _FakeDeltaCoordinator()
+        mgr_stopped = SnapshotManager(
+            world,
+            tmp_path / "cache1",
+            coord1,
+            game_server=_StoppedGameServer(),  # type: ignore[arg-type]
+            rcon_enabled=True,
+            rcon_client=rcon_stopped,  # type: ignore[arg-type]
+            snapshot_disk_margin_mb=0,
+        )
+        res1 = await mgr_stopped.take_snapshot("tok", expected_epoch=1)
+        assert res1.committed is True
+        assert rcon_stopped.connect_calls == 0
+
+        # Standalone mode (game_server=None) preserves mock rcon_client usage.
+        rcon_standalone = _RecordingRcon()
+        coord2 = _FakeDeltaCoordinator()
+        mgr_standalone = SnapshotManager(
+            world,
+            tmp_path / "cache2",
+            coord2,
+            game_server=None,
+            rcon_enabled=True,
+            rcon_client=rcon_standalone,  # type: ignore[arg-type]
+            snapshot_disk_margin_mb=0,
+        )
+        res2 = await mgr_standalone.take_snapshot("tok", expected_epoch=1)
+        assert res2.committed is True
+        assert rcon_standalone.connect_calls == 1
+
 

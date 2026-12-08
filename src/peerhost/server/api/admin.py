@@ -23,6 +23,7 @@ import os
 import re
 import stat
 import tempfile
+import time
 import urllib.parse
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
@@ -94,6 +95,7 @@ from peerhost.server.api.deps import (
     telemetry_request_snapshot,
     utc_now_iso,
 )
+from peerhost.server.api.world import BoundedStreamingResponse
 from peerhost.server.audit_log import AuditLogStore, AuditResult
 from peerhost.server.config import (
     ADMIN_MUTABLE_SETTING_KEYS,
@@ -115,6 +117,7 @@ from peerhost.server.proxy import ProxyError, ProxyPort, format_slot_name
 from peerhost.server.rate_limit import RateLimiter
 from peerhost.server.session_store import SessionStore
 from peerhost.server.snapshot_store import (
+    BlobHashMismatchError,
     BlobNotFoundError,
     BlobQuotaExceededError,
     SnapshotNotFoundError,
@@ -952,24 +955,61 @@ async def _start_admin_archive_stream(
     *,
     filename: str,
 ) -> StreamingResponse:
+    async def _close_iter(it: AsyncIterator[bytes]) -> None:
+        aclose = getattr(it, "aclose", None)
+        if callable(aclose):
+            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                await aclose()
+
+    started_at = time.monotonic()
+    idle_timeout = snapshot_store.cold_archive_idle_timeout_seconds
+    max_duration = snapshot_store.cold_archive_max_duration_seconds
     iterator = snapshot_store.stream_cold_archive(rev).__aiter__()
     try:
         first_chunk = await iterator.__anext__()
     except StopAsyncIteration:
         first_chunk = b""
     except SnapshotNotFoundError as exc:
+        await _close_iter(iterator)
         raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
     except (BlobNotFoundError, SnapshotValidationError, ValueError) as exc:
+        await _close_iter(iterator)
         raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
+    except TimeoutError as exc:
+        await _close_iter(iterator)
+        raise AdminApiError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Cold archive stream busy or timed out; please retry.",
+            code="SERVICE_UNAVAILABLE",
+            headers={"Retry-After": "5"},
+        ) from exc
+    except BlobHashMismatchError as exc:
+        await _close_iter(iterator)
+        raise AdminApiError(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "Snapshot blob integrity verification failed.",
+            code="INTEGRITY_ERROR",
+        ) from exc
     except BaseException:
-        aclose = getattr(iterator, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(Exception):
-                await aclose()
+        await _close_iter(iterator)
         raise
 
-    return StreamingResponse(
+    remaining_max: float | None = None
+    if max_duration is not None:
+        remaining_max = max_duration - (time.monotonic() - started_at)
+        if remaining_max <= 0:
+            await _close_iter(iterator)
+            raise AdminApiError(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Cold archive stream timed out; please retry.",
+                code="SERVICE_UNAVAILABLE",
+                headers={"Retry-After": "5"},
+            )
+
+    return BoundedStreamingResponse(
         prepend_first_chunk(first_chunk, iterator),
+        idle_timeout_seconds=idle_timeout,
+        max_duration_seconds=remaining_max,
         media_type=_ZSTD_MEDIA_TYPE,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
@@ -1159,7 +1199,12 @@ async def _commit_admin_world_snapshot(
         if head > 0:
             prev_detail, _ = await snapshot_store.get_snapshot(head)
             new_paths = {s.path for s in specs}
-            deleted_paths = sorted(f.path for f in prev_detail.files if f.path not in new_paths)
+            policy = world_store.policy
+            deleted_paths = sorted(
+                f.path
+                for f in prev_detail.files
+                if f.path not in new_paths and policy.can_upload(f.path)[0]
+            )
 
         epoch = await session_store.get_epoch()
         clean_note = sanitize_terminal_text(note, allow_newlines=False).strip()[:512]
@@ -1895,7 +1940,13 @@ async def admin_rollback_snapshot(
             str(exc),
             code="STORAGE_QUOTA_EXCEEDED",
         ) from exc
-    except (SnapshotValidationError, ValueError) as exc:
+    except BlobHashMismatchError as exc:
+        raise AdminApiError(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "Snapshot blob integrity verification failed.",
+            code="INTEGRITY_ERROR",
+        ) from exc
+    except (PathTraversalError, SnapshotValidationError, ValueError) as exc:
         raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
 
     summary = detail.summary
@@ -1910,6 +1961,20 @@ async def admin_rollback_snapshot(
                 status.HTTP_507_INSUFFICIENT_STORAGE,
                 str(exc),
                 code="STORAGE_QUOTA_EXCEEDED",
+            ) from exc
+        except BlobHashMismatchError as exc:
+            world_store.invalidate_manifest_cache()
+            raise AdminApiError(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                "Snapshot blob integrity verification failed.",
+                code="INTEGRITY_ERROR",
+            ) from exc
+        except (PathTraversalError, SnapshotValidationError) as exc:
+            world_store.invalidate_manifest_cache()
+            raise AdminApiError(
+                status.HTTP_400_BAD_REQUEST,
+                str(exc),
+                code="VALIDATION_ERROR",
             ) from exc
     world_store.invalidate_manifest_cache()
 

@@ -26,6 +26,7 @@ import inspect
 import logging
 import math
 import os
+import re
 import secrets
 import stat
 import sys
@@ -108,6 +109,9 @@ _DEFAULT_MAX_COLD_ARCHIVE_BYTES: int = 2 * 1024 * 1024 * 1024  # 2 GiB
 _MAX_COLD_PAX_HEADERS: int = 32
 _MAX_COLD_PAX_BYTES: int = 16 * 1024  # 16 KiB
 _MAX_COLD_GNULONG_BYTES: int = 16 * 1024  # 16 KiB
+_MAX_COLD_EXT_HEADER_DEPTH: int = 2
+_COLD_ZSTD_VERIFY_SLICE_BYTES: int = 64
+_PAX_RECORD_LEN_RE = re.compile(rb"([0-9]{1,8}) ")
 _UNSUPPORTED_V3_STATUS_CODES: frozenset[int] = frozenset({404, 405, 501})
 _MAX_STANDALONE_DIRTY_PASSES: int = 3
 
@@ -418,8 +422,94 @@ def _validate_pax_headers(headers: Mapping[str, Any]) -> None:
             )
 
 
+class _PrependBytesReader:
+    """Replay already-inspected bytes ahead of a streaming or seekable ``TarFile`` reader."""
+
+    def __init__(self, prefix: bytes, inner: Any) -> None:
+        self._prefix = prefix
+        self._pos = 0
+        self._inner = inner
+
+    def read(self, size: int = -1) -> bytes:
+        rem = len(self._prefix) - self._pos
+        if rem <= 0:
+            return self._inner.read(size)  # type: ignore[no-any-return]
+        if size < 0:
+            head = self._prefix[self._pos :]
+            self._pos = len(self._prefix)
+            return head + self._inner.read(size)  # type: ignore[no-any-return]
+        if size <= rem:
+            end = self._pos + size
+            head = self._prefix[self._pos : end]
+            self._pos = end
+            return head
+        head = self._prefix[self._pos :]
+        self._pos = len(self._prefix)
+        return head + self._inner.read(size - rem)  # type: ignore[no-any-return]
+
+    def tell(self) -> int:
+        rem = len(self._prefix) - self._pos
+        return int(self._inner.tell()) - rem
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _check_raw_pax_bytes(buf: bytes, *, declared_size: int, errors: str) -> None:
+    """Reject ``GNU.sparse`` keys and excessive PAX record counts before stdlib parsing."""
+    if len(buf) < declared_size:
+        raise IntegrityError("Cold archive PAX header is truncated.")
+    pos = 0
+    count = 0
+    buf_len = len(buf)
+    while pos < buf_len and buf[pos] != 0x00:
+        match = _PAX_RECORD_LEN_RE.match(buf, pos)
+        if match is None:
+            raise IntegrityError("Cold archive contains malformed PAX header record.")
+        length = int(match.group(1))
+        if length < 5 or pos + length > buf_len:
+            raise IntegrityError("Cold archive contains malformed PAX header length.")
+        end_offset = pos + length - 1
+        if buf[end_offset] != 0x0A:
+            raise IntegrityError("Cold archive contains unterminated PAX header record.")
+        raw_keyword, equals, _ = buf[match.end(1) + 1 : end_offset].partition(b"=")
+        if not raw_keyword or equals != b"=":
+            raise IntegrityError("Cold archive contains malformed PAX header entry.")
+        count += 1
+        if count > _MAX_COLD_PAX_HEADERS:
+            raise PayloadTooLargeError(
+                f"Cold archive PAX header count {count} exceeds limit ({_MAX_COLD_PAX_HEADERS})."
+            )
+        decoded_key = raw_keyword.decode("utf-8", errors)
+        if (
+            raw_keyword == b"GNU.sparse"
+            or raw_keyword.startswith(b"GNU.sparse.")
+            or decoded_key == "GNU.sparse"
+            or decoded_key.startswith("GNU.sparse.")
+        ):
+            raise IntegrityError(
+                f"Cold archive contains forbidden GNU sparse PAX header: {decoded_key!r}"
+            )
+        pos += length
+
+
 class _StrictColdTarInfo(tarfile.TarInfo):
     """Hardened ``TarInfo`` rejecting global PAX, sparse entries, and oversized metadata."""
+
+    @staticmethod
+    def _enter_ext_header(tarfile_obj: tarfile.TarFile) -> int:
+        depth = int(getattr(tarfile_obj, "_peerhost_ext_header_depth", 0)) + 1
+        if depth > _MAX_COLD_EXT_HEADER_DEPTH:
+            raise IntegrityError(
+                "Cold archive chained extended/long header depth exceeds limit "
+                f"({_MAX_COLD_EXT_HEADER_DEPTH})."
+            )
+        tarfile_obj._peerhost_ext_header_depth = depth  # type: ignore[attr-defined]
+        return depth
+
+    @staticmethod
+    def _exit_ext_header(tarfile_obj: tarfile.TarFile, depth: int) -> None:
+        tarfile_obj._peerhost_ext_header_depth = depth - 1  # type: ignore[attr-defined]
 
     def _proc_member(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
         if self.type == tarfile.XGLTYPE:
@@ -443,6 +533,44 @@ class _StrictColdTarInfo(tarfile.TarInfo):
                 f"({_MAX_COLD_GNULONG_BYTES} bytes)."
             )
         return super()._proc_member(tarfile_obj)  # type: ignore[misc,no-any-return]
+
+    def _proc_pax(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        depth = self._enter_ext_header(tarfile_obj)
+        orig_fileobj = tarfile_obj.fileobj
+        if orig_fileobj is None:
+            self._exit_ext_header(tarfile_obj, depth)
+            raise IntegrityError("Cold archive tar stream is missing underlying file object.")
+        try:
+            if tarfile_obj.pax_headers:
+                raise IntegrityError("Cold archive contains forbidden global PAX headers.")
+            block_len = int(self._block(self.size))  # type: ignore[attr-defined]
+            buf = orig_fileobj.read(block_len)
+            _check_raw_pax_bytes(
+                buf,
+                declared_size=self.size,
+                errors=tarfile_obj.errors or "surrogateescape",
+            )
+            tarfile_obj.fileobj = _PrependBytesReader(buf, orig_fileobj)
+            return super()._proc_pax(tarfile_obj)  # type: ignore[misc,no-any-return]
+        finally:
+            tarfile_obj.fileobj = orig_fileobj
+            self._exit_ext_header(tarfile_obj, depth)
+
+    def _proc_gnulong(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        depth = self._enter_ext_header(tarfile_obj)
+        try:
+            return super()._proc_gnulong(tarfile_obj)  # type: ignore[misc,no-any-return]
+        finally:
+            self._exit_ext_header(tarfile_obj, depth)
+
+    def _proc_gnusparse_00(self, next_info: Any, raw_pax_headers: Any) -> None:
+        raise IntegrityError("Cold archive contains forbidden GNU sparse PAX header (0.0).")
+
+    def _proc_gnusparse_01(self, next_info: Any, pax_headers: Any) -> None:
+        raise IntegrityError("Cold archive contains forbidden GNU sparse PAX header (0.1).")
+
+    def _proc_gnusparse_10(self, next_info: Any, pax_headers: Any, tarfile_obj: Any) -> None:
+        raise IntegrityError("Cold archive contains forbidden GNU sparse PAX header (1.0).")
 
     def _apply_pax_info(
         self,
@@ -505,11 +633,22 @@ def _verify_single_zstd_frame_sync(
         raw_chunk = raw_fh.read(HASH_CHUNK_SIZE)
         if not raw_chunk:
             break
-        piece = dobj.decompress(raw_chunk)
-        total_out += len(piece)
-        if total_out > effective_stream_limit:
-            raise PayloadTooLargeError(
-                f"Cold archive uncompressed stream exceeded limit ({effective_stream_limit} bytes)."
+        view = memoryview(raw_chunk)
+        chunk_len = len(view)
+        offset = 0
+        while offset < chunk_len and not dobj.eof:
+            next_offset = offset + _COLD_ZSTD_VERIFY_SLICE_BYTES
+            piece = dobj.decompress(view[offset:next_offset])
+            total_out += len(piece)
+            if total_out > effective_stream_limit:
+                raise PayloadTooLargeError(
+                    "Cold archive uncompressed stream exceeded limit "
+                    f"({effective_stream_limit} bytes)."
+                )
+            offset = next_offset
+        if dobj.eof and offset < chunk_len:
+            raise IntegrityError(
+                "Cold archive contains trailing bytes or multiple zstd frames after frame EOF."
             )
     tail = dobj.flush()
     if tail:
@@ -917,7 +1056,7 @@ def _extract_cold_archive_sync(
                     zstd,
                     effective_stream_limit=effective_stream_limit,
                 )
-        except (tarfile.TarError, zstd.ZstdError) as exc:
+        except (tarfile.TarError, zstd.ZstdError, RecursionError) as exc:
             raise IntegrityError(f"Malformed cold-clone zstd tar archive: {exc}") from exc
 
         if expected_specs is not None:
@@ -3358,7 +3497,7 @@ class SyncEngine:
         )
 
     def _build_watch_filter(self) -> Callable[[Change, str], bool]:
-        """Return an early ``watchfiles`` filter rejecting ignored/restricted/readonly paths."""
+        """Return an early ``watchfiles`` filter rejecting ignored paths and protected deletes."""
         watch_dir = self._watch_dir
 
         def _filter(change: Change, raw_path: str) -> bool:
@@ -3379,10 +3518,11 @@ class SyncEngine:
                 return False
             if self._is_excluded_path(normalized_rel):
                 return False
-            return not (
-                self._policy.is_restricted(normalized_rel)
-                or self._policy.is_readonly(normalized_rel)
-            )
+            if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(
+                normalized_rel
+            ):
+                return change != Change.deleted
+            return True
 
         return _filter
 

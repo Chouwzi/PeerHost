@@ -304,7 +304,7 @@ class SessionStore:
 
     @staticmethod
     def _assert_token_not_wall_expired(claims: VerifiedToken) -> None:
-        if int(datetime.now(UTC).timestamp()) > claims.expires_at:
+        if datetime.now(UTC).timestamp() >= claims.expires_at:
             raise SessionUnauthorizedError("Invalid or expired session token.")
 
     def decode_token(self, token: str) -> VerifiedToken:

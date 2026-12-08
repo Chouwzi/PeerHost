@@ -1587,9 +1587,9 @@ class HttpxCoordinatorAdapter:
                                 event=event_name,
                                 data="\n".join(data_lines),
                             )
-                            event_name = "message"
                             data_lines = []
-                            buffered_bytes = 0
+                        event_name = "message"
+                        buffered_bytes = 0
                         continue
                     if line.startswith(":"):
                         continue
@@ -1606,7 +1606,7 @@ class HttpxCoordinatorAdapter:
                         event_name = value or "message"
                     elif field == "data":
                         data_lines.append(value)
-                    elif field == "id" and "\x00" not in value:
+                    elif field == "id" and not _CONTROL_CHAR_RE.search(value):
                         event_id = value
 
                 if data_lines:

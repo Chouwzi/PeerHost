@@ -355,15 +355,19 @@ class StandbyElection:
                 self._trim_dict(self._pending_rtts)
 
     def record_synced_rev(self, host_id: str, rev: int) -> None:
-        """Record a server-verified snapshot revision synced by ``host_id``."""
+        """Record a server-verified snapshot revision synced by ``host_id`` monotonically."""
         safe_id = validate_safe_identifier(host_id, name="host_id")
         validated_rev = _validate_non_negative_int(rev, name="rev")
         with self._lock:
-            self._synced_revs[safe_id] = validated_rev
-            self._trim_dict(self._synced_revs)
+            prev = self._synced_revs.get(safe_id, 0)
             peer = self._peers.get(safe_id)
+            if peer is not None and peer.last_synced_rev > prev:
+                prev = peer.last_synced_rev
+            effective_rev = max(prev, validated_rev)
+            self._synced_revs[safe_id] = effective_rev
+            self._trim_dict(self._synced_revs)
             if peer is not None:
-                peer.last_synced_rev = validated_rev
+                peer.last_synced_rev = effective_rev
 
     def record_cooldown(
         self,

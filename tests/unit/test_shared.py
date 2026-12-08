@@ -2021,3 +2021,49 @@ class TestPhb1Codec:
             decode_blob_batch(wire, max_blob_bytes=len(raw_a) - 1)
 
 
+class TestDifferentialReviewPolicyRegressions:
+    """Regression tests for DRA-04 (Velocity credential patterns) and DRA-06 (engine configs)."""
+
+    @pytest.mark.parametrize(
+        "cred_path",
+        [
+            "config/FabricProxy-Lite.toml",
+            "CONFIG/FABRICPROXY-LITE.TOML",
+            "config/pcf-common.toml",
+            "config/proxy-compatible-forge.toml",
+            "paper.yml",
+            "picolimbo.toml",
+            "frps.ini",
+            "plugins/PeerHostStandby/config.yml",
+        ],
+    )
+    def test_dra04_host_credential_patterns_block_proxy_and_forwarding_secrets(
+        self, cred_path: str
+    ) -> None:
+        assert DEFAULT_SYNC_POLICY.is_host_credential_path(cred_path) is True
+        assert DEFAULT_SYNC_POLICY.can_upload(cred_path)[0] is False
+        assert DEFAULT_SYNC_POLICY.should_include_in_manifest(cred_path) is False
+        assert DEFAULT_SYNC_POLICY.can_admin_access(cred_path)[0] is False
+
+    @pytest.mark.parametrize(
+        "engine_cfg",
+        [
+            "spigot.yml",
+            "SPIGOT.YML",
+            "bukkit.yml",
+            "commands.yml",
+            "purpur.yml",
+            "config/paper-world-defaults.yml",
+        ],
+    )
+    def test_dra06_engine_configs_restricted_for_hosts_but_admin_editable(
+        self, engine_cfg: str
+    ) -> None:
+        assert DEFAULT_SYNC_POLICY.is_restricted(engine_cfg) is True
+        assert DEFAULT_SYNC_POLICY.is_host_credential_path(engine_cfg) is False
+        assert DEFAULT_SYNC_POLICY.can_upload(engine_cfg)[0] is False
+        assert DEFAULT_SYNC_POLICY.should_include_in_manifest(engine_cfg) is True
+        assert DEFAULT_SYNC_POLICY.can_admin_access(engine_cfg)[0] is True
+        assert DEFAULT_SYNC_POLICY.can_admin_upload(engine_cfg)[0] is True
+
+

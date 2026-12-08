@@ -27,10 +27,11 @@ import contextlib
 import hmac
 import json
 import logging
+import math
 import secrets
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -91,6 +92,7 @@ WS_CONSOLE_LOG_MAX_CHARS: int = 2048
 WS_CONSOLE_OUTPUT_MAX_BYTES: int = 65_536
 WS_SEND_TIMEOUT_SECONDS: float = 5.0
 WS_DEAD_HOST_LIMBO_MOVE_TIMEOUT_SECONDS: float = 5.0
+WS_METRICS_RANK_THROTTLE_SECONDS: float = 1.5
 
 WS_DEFAULT_PING_INTERVAL_SECONDS: float = 1.0
 WS_DEFAULT_SUSPECT_SECONDS: float = 2.5
@@ -234,6 +236,7 @@ class _PeerConnection:
     replaced: bool = False
     closing: bool = False
     postauth_counted: bool = False
+    last_metrics_publish_at: float | None = None
     writer_task: asyncio.Task[None] | None = None
     reader_task: asyncio.Task[None] | None = None
 
@@ -271,6 +274,7 @@ class WsHub:
         inbound_rate_window_seconds: float = WS_INBOUND_RATE_WINDOW_SECONDS,
         outbound_queue_size: int = WS_OUTBOUND_QUEUE_SIZE,
         console_log_rate_limit: int = WS_CONSOLE_LOG_RATE_LIMIT,
+        metrics_rank_throttle_seconds: float = WS_METRICS_RANK_THROTTLE_SECONDS,
         ping_interval_seconds: float = WS_DEFAULT_PING_INTERVAL_SECONDS,
         suspect_seconds: float = WS_DEFAULT_SUSPECT_SECONDS,
         dead_seconds: float = WS_DEFAULT_DEAD_SECONDS,
@@ -296,6 +300,8 @@ class WsHub:
             raise ValueError("inbound rate limit settings must be positive.")
         if outbound_queue_size < 1:
             raise ValueError("outbound_queue_size must be at least 1.")
+        if not math.isfinite(metrics_rank_throttle_seconds) or metrics_rank_throttle_seconds < 0:
+            raise ValueError("metrics_rank_throttle_seconds must be finite and non-negative.")
         if ping_interval_seconds <= 0 or suspect_seconds <= 0 or dead_seconds <= suspect_seconds:
             raise ValueError("Must satisfy 0 < ping_interval, 0 < suspect_seconds < dead_seconds.")
         if disconnect_debounce_seconds < 0:
@@ -324,6 +330,7 @@ class WsHub:
         self._inbound_rate_window_seconds = inbound_rate_window_seconds
         self._outbound_queue_size = outbound_queue_size
         self._console_log_rate_limit = console_log_rate_limit
+        self._metrics_rank_throttle_seconds = metrics_rank_throttle_seconds
         self._ping_interval_seconds = ping_interval_seconds
         self._suspect_seconds = suspect_seconds
         self._dead_seconds = dead_seconds
@@ -1250,11 +1257,16 @@ class WsHub:
                     metrics_msg.metrics,
                     standby_mode=metrics_msg.metrics.standby_mode,
                 )
-                status = await self._session_store.status()
-                self._publish_ranking(
-                    status.host_id if status.is_locked else None,
-                    self._get_head_rev(),
-                )
+                if (
+                    conn.last_metrics_publish_at is None
+                    or (now - conn.last_metrics_publish_at) >= self._metrics_rank_throttle_seconds
+                ):
+                    conn.last_metrics_publish_at = now
+                    status = await self._session_store.status()
+                    self._publish_ranking(
+                        status.host_id if status.is_locked else None,
+                        self._get_head_rev(),
+                    )
             elif frame_type == "console_log":
                 log_msg = WsConsoleLogMessage.model_validate(data)
                 await self._handle_console_log(conn, log_msg, now)
@@ -1575,16 +1587,19 @@ class WsHub:
                 exclude_host_id=host_id, head_rev=head_rev, now=now
             )
             if promoted_id is not None:
-                self.send_to_peer(
-                    promoted_id,
-                    {
-                        "type": "promote",
-                        "reason": "failover",
-                        "previous_host_id": host_id,
-                        "previous_epoch": released_epoch,
-                        "target_rev": head_rev,
-                    },
-                )
+                next_epoch_hint = released_epoch + 1
+                promote_payload: dict[str, Any] = {
+                    "type": "promote",
+                    "reason": "failover",
+                    "previous_host_id": host_id,
+                    "previous_epoch": released_epoch,
+                    "expected_epoch": next_epoch_hint,
+                    "target_rev": head_rev,
+                }
+                slot_hint = self._peek_slot_hint(promoted_id, next_epoch_hint)
+                if slot_hint is not None:
+                    promote_payload["slot_name"], promote_payload["slot_port"] = slot_hint
+                self.send_to_peer(promoted_id, promote_payload)
 
             self._publish(
                 "session_expired",
@@ -1600,6 +1615,24 @@ class WsHub:
             )
             self._publish_ranking(None, head_rev)
             return True
+
+    def _peek_slot_hint(self, host_id: str, epoch: int) -> tuple[str, int] | None:
+        """Return ``(slot_name, port)`` for ``(host_id, epoch)`` without reserving a slot."""
+        try:
+            slot_name = format_slot_name(host_id, epoch)
+        except ValueError:
+            return None
+        existing = self._slot_allocator.get(slot_name)
+        if existing is not None:
+            return existing.slot_name, existing.port
+        pool_size = self._slot_allocator.pool_size
+        base_port = self._slot_allocator.base_port
+        preferred_offset = epoch % pool_size
+        for step in range(pool_size):
+            port = base_port + ((preferred_offset + step) % pool_size)
+            if self._slot_allocator.get_by_port(port) is None:
+                return slot_name, port
+        return None
 
     def _pick_connected_candidate(
         self,
@@ -1698,8 +1731,13 @@ class WsHub:
         target_host_id: str,
         target_slot_name: str | None,
         cooldown_target: bool,
+        source_epoch: int | None = None,
+        release_source_slot: bool = False,
+        extra_slots: Sequence[tuple[str, int]] = (),
     ) -> HandoffStateResponse:
+        released_slots: set[str] = set()
         if target_slot_name is not None:
+            released_slots.add(target_slot_name)
             try:
                 await self._proxy.unregister_server(target_slot_name)
             except ProxyError as exc:
@@ -1709,6 +1747,41 @@ class WsHub:
                     exc,
                 )
             self._slot_allocator.release(target_slot_name)
+
+        slots_to_release: list[tuple[str, int]] = []
+        if release_source_slot and source_epoch is not None:
+            slots_to_release.append((source_host_id, source_epoch))
+        slots_to_release.extend(extra_slots)
+
+        for slot_host_id, slot_epoch in slots_to_release:
+            try:
+                slot_name = format_slot_name(slot_host_id, slot_epoch)
+            except ValueError as exc:
+                logger.warning(
+                    "Unable to derive slot name for (%r, %d) during handoff abort: %s",
+                    slot_host_id,
+                    slot_epoch,
+                    exc,
+                )
+                continue
+            if slot_name in released_slots:
+                continue
+            released_slots.add(slot_name)
+            await self.release_host_slot(slot_host_id, slot_epoch)
+
+        # Release any currently allocated slot held by an active session before fencing it.
+        active_before_fence = await self._session_store.get_active_session_detail()
+        if active_before_fence["is_locked"] and isinstance(active_before_fence["host_id"], str):
+            active_host = active_before_fence["host_id"]
+            active_epoch = int(active_before_fence["host_epoch"])
+            with contextlib.suppress(ValueError):
+                active_slot_name = format_slot_name(active_host, active_epoch)
+                if (
+                    active_slot_name not in released_slots
+                    and self._slot_allocator.get(active_slot_name) is not None
+                ):
+                    released_slots.add(active_slot_name)
+                    await self.release_host_slot(active_host, active_epoch)
 
         if cooldown_target:
             self._election.record_cooldown(
@@ -1873,6 +1946,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=None,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    release_source_slot=True,
                 )
 
             try:
@@ -1889,6 +1964,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=None,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    release_source_slot=True,
                 )
             if not drain_ack.ok:
                 return await self._abort_handoff_and_fence(
@@ -1899,6 +1976,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=None,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    release_source_slot=True,
                 )
 
             # Phase 2: FLUSHING
@@ -1917,6 +1996,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=None,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    release_source_slot=True,
                 )
 
             try:
@@ -1933,6 +2014,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=None,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    release_source_slot=True,
                 )
             if not flush_ack.ok:
                 return await self._abort_handoff_and_fence(
@@ -1941,6 +2024,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=None,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    release_source_slot=True,
                 )
 
             # SEC-01: Derive target_rev strictly from server head_rev, never client flush_ack.rev.
@@ -2024,12 +2109,26 @@ class WsHub:
             post_host = post_detail["host_id"]
             actual_epoch = int(post_detail["host_epoch"])
             if post_locked and post_host != resolved_target:
+                unexpected_slots = (
+                    ((post_host, actual_epoch),) if isinstance(post_host, str) else ()
+                )
                 return await self._abort_handoff_and_fence(
                     f"Unexpected lease owner {post_host!r} detected during PROMOTING.",
                     source_host_id=source_host_id,
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=False,
+                    extra_slots=unexpected_slots,
+                )
+            if post_locked and post_host == resolved_target and actual_epoch != next_epoch_hint:
+                return await self._abort_handoff_and_fence(
+                    f"Target Host claimed unexpected epoch {actual_epoch} "
+                    f"(expected {next_epoch_hint}).",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=False,
+                    extra_slots=((resolved_target, actual_epoch),),
                 )
             if require_target_claim and (not post_locked or post_host != resolved_target):
                 return await self._abort_handoff_and_fence(
@@ -2059,8 +2158,9 @@ class WsHub:
                     timeout=self._transfer_timeout_seconds,
                 )
             except (TimeoutError, ProxyError) as exc:
-                with contextlib.suppress(ProxyError):
-                    await self._proxy.move_all_to_server(self._limbo_server)
+                with contextlib.suppress(ProxyError, TimeoutError):
+                    with anyio.fail_after(WS_DEAD_HOST_LIMBO_MOVE_TIMEOUT_SECONDS):
+                        await self._proxy.move_all_to_server(self._limbo_server)
                 return await self._abort_handoff_and_fence(
                     f"Player transfer to target Host failed: {exc}",
                     source_host_id=source_host_id,
@@ -2069,39 +2169,103 @@ class WsHub:
                     cooldown_target=False,
                 )
 
-            # Phase 5: COMPLETE (SEC-01: re-query active session; NEVER promote session_jti=None).
-            final_detail = await self._session_store.get_active_session_detail()
-            final_locked = bool(final_detail["is_locked"])
-            final_host = final_detail["host_id"]
-            final_epoch = int(final_detail["host_epoch"])
-            effective_epoch = (
-                final_epoch if (final_locked and final_host == resolved_target) else actual_epoch
-            )
-            target_conn = self._connections.get(resolved_target)
-            if (
-                final_locked
-                and final_host == resolved_target
-                and target_conn is not None
-                and not target_conn.closing
-                and target_conn.session_jti is not None
-                and await self._session_store.matches_active_jti(
-                    resolved_target,
-                    target_conn.session_jti,
-                    expected_epoch=final_epoch,
+            # Phase 5: COMPLETE (SEC-01 / DRS-02: re-query active session under _auth_lock;
+            # abort back to limbo on Phase 4 lease loss or owner/epoch change, and NEVER
+            # promote session_jti=None or overwrite concurrent WsReauthMessage / demote_host()).
+            phase5_abort_reason: str | None = None
+            phase5_extra_slots: tuple[tuple[str, int], ...] = ()
+            effective_epoch = actual_epoch
+            async with self._auth_lock:
+                final_detail = await self._session_store.get_active_session_detail()
+                final_locked = bool(final_detail["is_locked"])
+                final_host = final_detail["host_id"]
+                final_epoch = int(final_detail["host_epoch"])
+                if final_locked and final_host != resolved_target:
+                    phase5_abort_reason = (
+                        f"Unexpected lease owner {final_host!r} detected after player transfer."
+                    )
+                    if isinstance(final_host, str):
+                        phase5_extra_slots = ((final_host, final_epoch),)
+                elif require_target_claim and (not final_locked or final_host != resolved_target):
+                    phase5_abort_reason = "Target Host lost session lease during player transfer."
+                elif (
+                    final_locked
+                    and final_host == resolved_target
+                    and final_epoch != actual_epoch
+                ):
+                    phase5_abort_reason = (
+                        f"Target Host epoch changed during player transfer "
+                        f"({actual_epoch} -> {final_epoch})."
+                    )
+                    phase5_extra_slots = ((resolved_target, final_epoch),)
+                else:
+                    effective_epoch = (
+                        final_epoch
+                        if (final_locked and final_host == resolved_target)
+                        else actual_epoch
+                    )
+                    target_conn = self._connections.get(resolved_target)
+                    expected_jti = (
+                        target_conn.session_jti
+                        if (target_conn is not None and not target_conn.closing)
+                        else None
+                    )
+                    jti_matches = False
+                    if (
+                        final_locked
+                        and final_host == resolved_target
+                        and target_conn is not None
+                        and not target_conn.closing
+                        and expected_jti is not None
+                    ):
+                        jti_matches = await self._session_store.matches_active_jti(
+                            resolved_target,
+                            expected_jti,
+                            expected_epoch=final_epoch,
+                        )
+                    current_target_conn = self._connections.get(resolved_target)
+                    if (
+                        jti_matches
+                        and current_target_conn is target_conn
+                        and target_conn is not None
+                        and not target_conn.closing
+                        and target_conn.session_jti == expected_jti
+                    ):
+                        for other_conn in list(self._connections.values()):
+                            if other_conn is not target_conn and other_conn.is_host:
+                                other_conn.is_host = False
+                                other_conn.host_epoch = None
+                                other_conn.session_jti = None
+                                other_conn.suspect = False
+                        target_conn.is_host = True
+                        target_conn.host_epoch = final_epoch
+                    elif (
+                        current_target_conn is target_conn
+                        and target_conn is not None
+                        and not target_conn.closing
+                    ):
+                        target_conn.is_host = False
+                        target_conn.host_epoch = None
+                        target_conn.session_jti = None
+
+            if phase5_abort_reason is not None:
+                try:
+                    with anyio.fail_after(WS_DEAD_HOST_LIMBO_MOVE_TIMEOUT_SECONDS):
+                        await self._proxy.move_all_to_server(self._limbo_server)
+                except (ProxyError, TimeoutError) as exc:
+                    logger.warning(
+                        "Proxy move_all_to_server(%r) failed during Phase 5 handoff abort: %s",
+                        self._limbo_server,
+                        exc,
+                    )
+                return await self._abort_handoff_and_fence(
+                    phase5_abort_reason,
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=target_slot.slot_name,
+                    cooldown_target=False,
+                    extra_slots=phase5_extra_slots,
                 )
-            ):
-                for other_conn in list(self._connections.values()):
-                    if other_conn is not target_conn and other_conn.is_host:
-                        other_conn.is_host = False
-                        other_conn.host_epoch = None
-                        other_conn.session_jti = None
-                        other_conn.suspect = False
-                target_conn.is_host = True
-                target_conn.host_epoch = final_epoch
-            elif target_conn is not None:
-                target_conn.is_host = False
-                target_conn.host_epoch = None
-                target_conn.session_jti = None
 
             complete_state = self._set_handoff_phase(
                 "COMPLETE",

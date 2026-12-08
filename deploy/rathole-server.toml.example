@@ -33,8 +33,8 @@ pattern = "Noise_NK_25519_ChaChaPoly_BLAKE2s"
 local_private_key = "${PEERHOST_RATHOLE_PRIVATE_KEY}"
 
 # Forwarded Minecraft backend slots — MUST bind strictly to 127.0.0.1 (NEVER 0.0.0.0).
-# Coordinator allocates ports from 25600..25631 (slot_port = 25600 + (epoch % 32)).
-# Extend slot-4 .. slot-31 (127.0.0.1:25604 .. 127.0.0.1:25631) if needed for high churn.
+# Pre-declares all 32 slots matching Coordinator SlotAllocator defaults (25600..25631)
+# and client/tunnel.py's deterministic `slot-{index}` service naming.
 # Multiple slots allow dual-host overlap during graceful /handoff transitions.
 
 [server.services.slot-0]
@@ -48,3 +48,87 @@ bind_addr = "127.0.0.1:25602"
 
 [server.services.slot-3]
 bind_addr = "127.0.0.1:25603"
+
+[server.services.slot-4]
+bind_addr = "127.0.0.1:25604"
+
+[server.services.slot-5]
+bind_addr = "127.0.0.1:25605"
+
+[server.services.slot-6]
+bind_addr = "127.0.0.1:25606"
+
+[server.services.slot-7]
+bind_addr = "127.0.0.1:25607"
+
+[server.services.slot-8]
+bind_addr = "127.0.0.1:25608"
+
+[server.services.slot-9]
+bind_addr = "127.0.0.1:25609"
+
+[server.services.slot-10]
+bind_addr = "127.0.0.1:25610"
+
+[server.services.slot-11]
+bind_addr = "127.0.0.1:25611"
+
+[server.services.slot-12]
+bind_addr = "127.0.0.1:25612"
+
+[server.services.slot-13]
+bind_addr = "127.0.0.1:25613"
+
+[server.services.slot-14]
+bind_addr = "127.0.0.1:25614"
+
+[server.services.slot-15]
+bind_addr = "127.0.0.1:25615"
+
+[server.services.slot-16]
+bind_addr = "127.0.0.1:25616"
+
+[server.services.slot-17]
+bind_addr = "127.0.0.1:25617"
+
+[server.services.slot-18]
+bind_addr = "127.0.0.1:25618"
+
+[server.services.slot-19]
+bind_addr = "127.0.0.1:25619"
+
+[server.services.slot-20]
+bind_addr = "127.0.0.1:25620"
+
+[server.services.slot-21]
+bind_addr = "127.0.0.1:25621"
+
+[server.services.slot-22]
+bind_addr = "127.0.0.1:25622"
+
+[server.services.slot-23]
+bind_addr = "127.0.0.1:25623"
+
+[server.services.slot-24]
+bind_addr = "127.0.0.1:25624"
+
+[server.services.slot-25]
+bind_addr = "127.0.0.1:25625"
+
+[server.services.slot-26]
+bind_addr = "127.0.0.1:25626"
+
+[server.services.slot-27]
+bind_addr = "127.0.0.1:25627"
+
+[server.services.slot-28]
+bind_addr = "127.0.0.1:25628"
+
+[server.services.slot-29]
+bind_addr = "127.0.0.1:25629"
+
+[server.services.slot-30]
+bind_addr = "127.0.0.1:25630"
+
+[server.services.slot-31]
+bind_addr = "127.0.0.1:25631"

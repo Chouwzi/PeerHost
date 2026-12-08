@@ -2129,3 +2129,157 @@ class TestWave7SnapshotAndWorldHardening:
         finally:
             await store.close()
 
+    async def test_dra03_get_stats_avoids_sqlite_sum_int64_overflow(self, tmp_path: Path) -> None:
+        max_i64 = (1 << 63) - 1
+        store = _make_store(tmp_path, retain_snapshots=5)
+        try:
+            await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="h1",
+                files=[],
+                raw_bytes_equivalent=max_i64,
+                uploaded_bytes=max_i64,
+            )
+            await store.commit_snapshot(
+                base_rev=1,
+                host_epoch=1,
+                host_id="h1",
+                files=[],
+                raw_bytes_equivalent=max_i64,
+                uploaded_bytes=max_i64,
+            )
+            stats = await store.get_stats()
+            assert stats.head_rev == 2
+            assert stats.total_snapshots == 2
+            assert stats.total_raw_bytes_equivalent == 2 * max_i64
+            assert stats.total_uploaded_bytes == 2 * max_i64
+            assert stats.bytes_saved == 0
+            assert stats.dedup_ratio == 1.0
+        finally:
+            await store.close()
+
+    async def test_drs05_rollback_quota_rejection_preserves_head_rev(
+        self, tmp_path: Path
+    ) -> None:
+        store = _make_store(tmp_path, max_world_bytes=1024, max_world_files=10)
+        try:
+            raw_a = b"a" * 64
+            raw_b = b"b" * 64
+            await store.put_blob_batch(
+                _iter_bytes(
+                    encode_blob_batch(
+                        [
+                            (blake3_bytes(raw_a), raw_a, False),
+                            (blake3_bytes(raw_b), raw_b, False),
+                        ]
+                    )
+                )
+            )
+            await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="h1",
+                files=[_whole_spec("world/a.bin", raw_a), _whole_spec("world/b.bin", raw_b)],
+            )
+            assert await store.head_rev() == 1
+
+            # Lower byte quota below rev 1's 128 bytes -> rollback rejects without mutating head.
+            store.update_limits(max_world_bytes=32, max_world_files=10)
+            with pytest.raises(BlobQuotaExceededError):
+                await store.rollback_snapshot(1, actor="admin")
+            assert await store.head_rev() == 1
+
+            # Lower file-count quota below rev 1's 2 files -> rollback rejects too.
+            store.update_limits(max_world_bytes=1024, max_world_files=1)
+            with pytest.raises(BlobQuotaExceededError):
+                await store.rollback_snapshot(1, actor="admin")
+            assert await store.head_rev() == 1
+        finally:
+            await store.close()
+
+    async def test_dra09_commit_rejects_ancestor_prefix_collisions_case_folded(
+        self, tmp_path: Path
+    ) -> None:
+        store = _make_store(tmp_path)
+        try:
+            data = b"payload"
+            await store.put_blob_batch(
+                _iter_bytes(encode_blob_batch([(blake3_bytes(data), data, False)]))
+            )
+            # Same-commit collision: "a" and "a/b".
+            with pytest.raises(SnapshotValidationError, match="ancestor-prefix"):
+                await store.commit_snapshot(
+                    base_rev=0,
+                    host_epoch=1,
+                    host_id="h1",
+                    files=[_whole_spec("a", data), _whole_spec("a/b", data)],
+                )
+            assert await store.head_rev() == 0
+
+            # Cross-commit case-folded collision: "Dir" in rev 1 vs "dir/sub/file.dat" in rev 2.
+            await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="h1",
+                files=[_whole_spec("Dir", data)],
+            )
+            with pytest.raises(SnapshotValidationError, match="ancestor-prefix"):
+                await store.commit_snapshot(
+                    base_rev=1,
+                    host_epoch=1,
+                    host_id="h1",
+                    files=[_whole_spec("dir/sub/file.dat", data)],
+                )
+            assert await store.head_rev() == 1
+
+            # Replacing file "Dir" with "dir/sub/file.dat" in one atomic commit is allowed.
+            replaced = await store.commit_snapshot(
+                base_rev=1,
+                host_epoch=1,
+                host_id="h1",
+                files=[_whole_spec("dir/sub/file.dat", data)],
+                deleted=["Dir"],
+            )
+            assert replaced.summary.rev == 2
+
+            # Reverse cross-commit collision: adding file "DIR" while "dir/sub/file.dat" exists.
+            with pytest.raises(SnapshotValidationError, match="ancestor-prefix"):
+                await store.commit_snapshot(
+                    base_rev=2,
+                    host_epoch=1,
+                    host_id="h1",
+                    files=[_whole_spec("DIR", data)],
+                )
+            assert await store.head_rev() == 2
+        finally:
+            await store.close()
+
+    async def test_dra08_event_bus_reserves_dedicated_admin_capacity(self) -> None:
+        bus = EventBus(
+            max_subscribers=2,
+            max_per_ip=1,
+            max_admin_subscribers=2,
+            max_admin_per_ip=1,
+        )
+        async with (
+            bus.subscribe("world", "10.0.0.1"),
+            bus.subscribe("world", "10.0.0.2"),
+        ):
+            # World global & per-IP pools are full.
+            with pytest.raises(EventBusCapacityError):
+                async with bus.subscribe("world", "10.0.0.3"):
+                    pass
+            # Admin from the SAME IP as a saturated world peer still connects cleanly!
+            async with bus.subscribe("admin", "10.0.0.1"):
+                assert bus.admin_subscriber_count == 1
+                with pytest.raises(EventBusCapacityError):
+                    async with bus.subscribe("admin", "10.0.0.1"):
+                        pass
+                async with bus.subscribe("admin", "10.0.0.9"):
+                    assert bus.admin_subscriber_count == 2
+                    with pytest.raises(EventBusCapacityError):
+                        async with bus.subscribe("admin", "10.0.0.10"):
+                            pass
+        assert bus.subscriber_count == 0
+        assert bus.admin_subscriber_count == 0

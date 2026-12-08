@@ -188,7 +188,7 @@ services:
     working_dir: /opt/peerhost
     # Explicitly disable Uvicorn's built-in proxy-header rewriting (default is true) so
     # peerhost.server.api.deps evaluates forwarded headers once against raw peer IP +
-    # trusted_proxy_networks.
+    # PEERHOST_TRUSTED_PROXY_IPS. Bound WS frames and concurrency to match peerhost-server.
     command:
       - /opt/peerhost/.venv/bin/uvicorn
       - app.main:app
@@ -197,6 +197,10 @@ services:
       - --port
       - "8000"
       - --no-proxy-headers
+      - --ws-max-size
+      - "65536"
+      - --limit-concurrency
+      - "256"
     environment:
       PYTHONPATH: "/opt/peerhost/src"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -206,6 +210,10 @@ services:
       PEERHOST_ALLOW_ANONYMOUS_READ: "false"
       PEERHOST_HOST: "127.0.0.1"
       PEERHOST_PORT: "8000"
+      # Behind local Caddy/Nginx on loopback ONLY (code default stays false).
+      # Required so HTTPS CSRF/cookie checks and per-client IP rate limits see real remote IPs.
+      PEERHOST_TRUSTED_PROXY_HEADERS: "true"
+      PEERHOST_TRUSTED_PROXY_IPS: "127.0.0.1/32,::1/128"
       PEERHOST_PROXY_ENABLED: "true"
       PEERHOST_GATE_API_URL: "http://127.0.0.1:8080"
       PEERHOST_TUNNEL_PROVIDER: "${PEERHOST_TUNNEL_PROVIDER:-rathole}"

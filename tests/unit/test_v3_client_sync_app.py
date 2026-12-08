@@ -955,8 +955,12 @@ class TestSyncEngineBugFixes:
         assert flt(Change.modified, str(watch_dir / "logs" / "latest.log")) is False
         assert flt(Change.modified, str(watch_dir / "level.dat_old")) is False
         assert flt(Change.modified, str(watch_dir / "session.lock")) is False
-        assert flt(Change.modified, str(watch_dir / "server.properties")) is False
-        assert flt(Change.modified, str(watch_dir / "libraries" / "core.jar")) is False
+        assert flt(Change.modified, str(watch_dir / "server.properties")) is True
+        assert flt(Change.added, str(watch_dir / "server.properties")) is True
+        assert flt(Change.deleted, str(watch_dir / "server.properties")) is False
+        assert flt(Change.modified, str(watch_dir / "libraries" / "core.jar")) is True
+        assert flt(Change.added, str(watch_dir / "libraries" / "core.jar")) is True
+        assert flt(Change.deleted, str(watch_dir / "libraries" / "core.jar")) is False
         assert flt(Change.modified, str(watch_dir / "rathole.toml")) is False
         assert flt(Change.modified, str(watch_dir / "meta" / "snapshots.db")) is False
         assert flt(Change.modified, str(sym)) is False
@@ -3460,3 +3464,409 @@ class TestWave7BClientSyncAppHardening:
         # Defense-in-depth: even with stale pending promote payload, opt_in_host=False wins.
         app._pending_promote_payload = {"type": "promote"}
         assert app.should_claim_host() is False
+
+
+class TestDifferentialReviewClientSyncAppFixes:
+    """Focused regression tests for DRC-01, DRC-03, DRC-04, DRC-08, DRA-07(c), and DRA-10."""
+
+    async def test_watch_and_sync_live_reverts_modified_protected_files(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """DRC-01: watch_and_sync filter passes restricted/readonly edits through to revert."""
+        watch_dir = tmp_path / "world"
+        (watch_dir / "libraries").mkdir(parents=True)
+        props = watch_dir / "server.properties"
+        jar = watch_dir / "libraries" / "core.jar"
+        props.write_bytes(b"tampered-props")
+        jar.write_bytes(b"tampered-jar")
+
+        coord = FakeDeltaCoordinator(
+            files={
+                "server.properties": b"authoritative-props",
+                "libraries/core.jar": b"authoritative-jar",
+            }
+        )
+        engine = SyncEngine(coord, watch_dir, retry_base_delay_seconds=0.0)
+        engine.update_policy(coord.world_config)
+        stop_event = asyncio.Event()
+        filtered_out: list[tuple[Change, str]] = []
+
+        async def _fake_awatch(*_paths: Any, **kwargs: Any) -> AsyncIterator[set[Any]]:
+            watch_filter = kwargs["watch_filter"]
+            candidates = [
+                (Change.modified, str(props)),
+                (Change.modified, str(jar)),
+                (Change.deleted, str(props)),
+            ]
+            kept = set()
+            for chg, raw_p in candidates:
+                if watch_filter(chg, raw_p):
+                    kept.add((chg, raw_p))
+                else:
+                    filtered_out.append((chg, raw_p))
+            yield kept
+            await stop_event.wait()
+
+        monkeypatch.setattr(sync_mod, "awatch", _fake_awatch)
+        watcher = asyncio.create_task(engine.watch_and_sync("tok", stop_event))
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (
+                props.read_bytes() != b"authoritative-props"
+                or jar.read_bytes() != b"authoritative-jar"
+            ):
+                await asyncio.sleep(0.01)
+            assert props.read_bytes() == b"authoritative-props"
+            assert jar.read_bytes() == b"authoritative-jar"
+            assert filtered_out == [(Change.deleted, str(props))]
+            assert coord.upload_calls == []
+        finally:
+            stop_event.set()
+            await asyncio.wait_for(watcher, timeout=2.0)
+
+    def test_cold_archive_chained_headers_sparse_preparse_and_recursion_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """DRC-03: Cap header depth <= 2, block GNU.sparse pre-parse, and map RecursionError."""
+        watch_dir = tmp_path / "world"
+        policy = SyncEngine(FakeDeltaCoordinator(), watch_dir).policy
+        comp = zstandard.ZstdCompressor(level=3)
+
+        def _extract(raw_tar: bytes, name: str) -> Any:
+            arch = tmp_path / f"{name}.tar.zst"
+            arch.write_bytes(comp.compress(raw_tar))
+            target = tmp_path / f"out_{name}"
+            return _extract_cold_archive_sync(
+                arch,
+                target,
+                policy,
+                max_file_bytes=1024 * 1024,
+                max_entries=100,
+                max_uncompressed_bytes=4 * 1024 * 1024,
+                allow_world_cloudflared=False,
+            )
+
+        def _empty_hdr(hdr_type: bytes, name: str = "x") -> bytes:
+            info = tarfile.TarInfo(name=name)
+            info.type = hdr_type
+            info.size = 0
+            fmt = tarfile.PAX_FORMAT if hdr_type == tarfile.XHDTYPE else tarfile.GNU_FORMAT
+            return info.tobuf(fmt)
+
+        def _reg_entry(name: str, data: bytes) -> bytes:
+            info = tarfile.TarInfo(name=name)
+            info.type = tarfile.REGTYPE
+            info.size = len(data)
+            pad = (-len(data)) % tarfile.BLOCKSIZE
+            return info.tobuf(tarfile.USTAR_FORMAT) + data + (b"\x00" * pad)
+
+        eof_blocks = b"\x00" * (tarfile.BLOCKSIZE * 2)
+
+        # 1. 260 chained zero-size XHDTYPE headers -> IntegrityError (never RecursionError).
+        chained_pax = (_empty_hdr(tarfile.XHDTYPE) * 260) + _reg_entry("a.dat", b"ok") + eof_blocks
+        with pytest.raises(IntegrityError, match="depth exceeds limit"):
+            _extract(chained_pax, "chained_pax")
+
+        # 2. 260 chained GNUTYPE_LONGNAME headers -> IntegrityError.
+        chained_gnu = (
+            (_empty_hdr(tarfile.GNUTYPE_LONGNAME, "././@LongLink") * 260)
+            + _reg_entry("a.dat", b"ok")
+            + eof_blocks
+        )
+        with pytest.raises(IntegrityError, match="depth exceeds limit"):
+            _extract(chained_gnu, "chained_gnu")
+
+        # 3. 3 alternating extended/long headers -> IntegrityError.
+        alt3 = (
+            _empty_hdr(tarfile.XHDTYPE)
+            + _empty_hdr(tarfile.GNUTYPE_LONGNAME, "././@LongLink")
+            + _empty_hdr(tarfile.XHDTYPE)
+            + _reg_entry("a.dat", b"ok")
+            + eof_blocks
+        )
+        with pytest.raises(IntegrityError, match="depth exceeds limit"):
+            _extract(alt3, "alt3")
+
+        # 4. Depth == 2 (XHDTYPE + GNUTYPE_LONGNAME + REGTYPE) succeeds cleanly.
+        long_name_bytes = b"sub/valid_name.dat\x00"
+        gnu_hdr = tarfile.TarInfo(name="././@LongLink")
+        gnu_hdr.type = tarfile.GNUTYPE_LONGNAME
+        gnu_hdr.size = len(long_name_bytes)
+        gnu_block = (
+            gnu_hdr.tobuf(tarfile.GNU_FORMAT)
+            + long_name_bytes
+            + b"\x00" * ((-len(long_name_bytes)) % tarfile.BLOCKSIZE)
+        )
+        pax_rec = b"18 comment=hello!\n"
+        pax_hdr = tarfile.TarInfo(name="PaxHeaders/x")
+        pax_hdr.type = tarfile.XHDTYPE
+        pax_hdr.size = len(pax_rec)
+        pax_block = (
+            pax_hdr.tobuf(tarfile.PAX_FORMAT)
+            + pax_rec
+            + b"\x00" * ((-len(pax_rec)) % tarfile.BLOCKSIZE)
+        )
+        valid_depth2 = pax_block + gnu_block + _reg_entry("ignored.dat", b"hi") + eof_blocks
+        _extract(valid_depth2, "depth2")
+        assert (tmp_path / "out_depth2" / "sub" / "valid_name.dat").read_bytes() == b"hi"
+
+        # 5. Filename value containing "GNU.sparse" is NOT falsely flagged as a sparse key.
+        ok_sparse_val = _build_member_pax_tar({"path": "world/GNU.sparse.dat"})
+        _extract(ok_sparse_val, "val_ok")
+        assert (tmp_path / "out_val_ok" / "world" / "GNU.sparse.dat").is_file()
+
+        # 6. GNU.sparse 1.0 rejected BEFORE stdlib _proc_gnusparse_10 runs.
+        def _boom(*_a: Any, **_kw: Any) -> None:
+            raise AssertionError("stdlib _proc_gnusparse_10 must never execute")
+
+        monkeypatch.setattr(tarfile.TarInfo, "_proc_gnusparse_10", _boom)
+        sparse_tar = _build_gnu_sparse_1_0_pax_tar("level.dat", 1024 * 1024)
+        with pytest.raises(IntegrityError, match="GNU sparse"):
+            _extract(sparse_tar, "sparse_preparse")
+
+        # 7. Defense-in-depth: unexpected RecursionError maps to IntegrityError.
+        def _raise_rec(*_a: Any, **_kw: Any) -> Any:
+            raise RecursionError("synthetic depth")
+
+        monkeypatch.setattr(sync_mod._StrictColdTarInfo, "_proc_member", _raise_rec)
+        with pytest.raises(IntegrityError, match="Malformed cold-clone"):
+            _extract(_reg_entry("b.dat", b"x") + eof_blocks, "rec_err")
+
+    def test_verify_single_zstd_frame_uses_64b_slices_and_catches_trailing_bytes(self) -> None:
+        """DRC-04: Pass-2 zstd verifier feeds <=64 B slices and rejects trailing bytes in chunk."""
+        comp = zstandard.ZstdCompressor(level=3).compress(b"\x00" * (4 * 1024 * 1024))
+        max_in_slice = 0
+        max_out_piece = 0
+        real_decompressor = zstandard.ZstdDecompressor
+
+        class _CountingDobj:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def decompress(self, data: Any) -> bytes:
+                nonlocal max_in_slice, max_out_piece
+                max_in_slice = max(max_in_slice, len(data))
+                out = self._inner.decompress(data)
+                max_out_piece = max(max_out_piece, len(out))
+                return out  # type: ignore[no-any-return]
+
+            def flush(self) -> bytes:
+                return self._inner.flush()  # type: ignore[no-any-return]
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        class _CountingZstd:
+            def ZstdDecompressor(self, **kwargs: Any) -> Any:  # noqa: N802
+                inner_ctx = real_decompressor(**kwargs)
+
+                class _Ctx:
+                    def decompressobj(self, **dkw: Any) -> _CountingDobj:
+                        return _CountingDobj(inner_ctx.decompressobj(**dkw))
+
+                return _Ctx()
+
+        sync_mod._verify_single_zstd_frame_sync(
+            io.BytesIO(comp),
+            _CountingZstd(),
+            effective_stream_limit=4 * 1024 * 1024,
+        )
+        assert 0 < max_in_slice <= 64
+        assert max_out_piece < 4 * 1024 * 1024
+
+        # Exceeding limit mid-chunk raises PayloadTooLargeError.
+        with pytest.raises(PayloadTooLargeError):
+            sync_mod._verify_single_zstd_frame_sync(
+                io.BytesIO(comp),
+                zstandard,
+                effective_stream_limit=1024 * 1024,
+            )
+
+        # Trailing byte inside same 64 KiB read chunk (including >64 B past frame EOF) fails closed.
+        for extra in (b"\x01", b"\x00" * 128):
+            with pytest.raises(IntegrityError, match="trailing bytes"):
+                sync_mod._verify_single_zstd_frame_sync(
+                    io.BytesIO(comp + extra),
+                    zstandard,
+                    effective_stream_limit=8 * 1024 * 1024,
+                )
+
+    async def test_app_handle_sse_event_ignores_control_char_ids(self, tmp_path: Path) -> None:
+        """DRC-08: ClientApp.handle_sse_event never stores control-char event IDs."""
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            host_id="sse-guard",
+        )
+        app = ClientApp(
+            settings,
+            coordinator=FakeDeltaCoordinator(),
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        await app.handle_sse_event(SseEvent(id=" 42 ", event="snapshot_committed", data="{}"))
+        assert app._last_sse_event_id == "42"
+
+        for bad_id in ("43\x07", "44\x1b[31m", "45\x7f", "\x0046", "47\n"):
+            await app.handle_sse_event(
+                SseEvent(id=bad_id, event="snapshot_committed", data="{}")
+            )
+            assert app._last_sse_event_id == "42"
+
+    async def test_claim_and_dead_host_promote_propagate_slot_port_and_name(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """DRA-07(c): Propagate slot_port/slot_name from claim response and dead-host promote."""
+
+        class _SlotAwareTunnel(FakeTunnelManager):
+            async def start_host_mode(
+                self,
+                *,
+                host_id: str | None = None,
+                epoch: int | None = None,
+                slot_port: int | None = None,
+                slot_name: str | None = None,
+                local_game_port: int | None = None,
+            ) -> bool:
+                self.start_host_kwargs.append(
+                    {
+                        "host_id": host_id,
+                        "epoch": epoch,
+                        "slot_port": slot_port,
+                        "slot_name": slot_name,
+                        "local_game_port": local_game_port,
+                    }
+                )
+                self._host_running = True
+                return True
+
+        class _SlotClaimCoordinator(FakeDeltaCoordinator):
+            def __init__(self) -> None:
+                super().__init__()
+                self.next_slot_port: int | None = None
+                self.next_slot_name: str | None = None
+
+            async def claim_session(self, host_id: str) -> SessionClaimResponse:
+                base = await super().claim_session(host_id)
+                return base.model_copy(
+                    update={
+                        "slot_port": self.next_slot_port,
+                        "slot_name": self.next_slot_name,
+                    }
+                )
+
+        # 1. Direct non-handoff claim returns slot_port & slot_name.
+        settings = ClientSettings.load(
+            base_dir=tmp_path / "c1",
+            server_url="https://coord.example.com",
+            host_id="peer-slot-1",
+            ws_enabled=False,
+        )
+        coord = _SlotClaimCoordinator()
+        coord.next_slot_port = 25614
+        coord.next_slot_name = "host-peer-slot-1-e1"
+        gs = FakeGameServer(settings.watch_dir)
+        tm = _SlotAwareTunnel()
+        app = ClientApp(
+            settings,
+            coordinator=coord,
+            game_server=gs,  # type: ignore[arg-type]
+            tunnel_manager=tm,  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        try:
+            assert await app.claim_host_session() is True
+            assert await app.start_hosting_services() is True
+            assert tm.start_host_kwargs[-1]["slot_port"] == 25614
+            assert tm.start_host_kwargs[-1]["slot_name"] == "host-peer-slot-1-e1"
+            assert app._pending_slot_port is None
+            assert app._pending_slot_name is None
+        finally:
+            await app.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+        # 2. Dead-host WS promote preserves slot_port/slot_name when claim omits them.
+        coord.locked_host = None
+        coord.next_slot_port = None
+        coord.next_slot_name = None
+        await app._on_ws_promote(
+            {"type": "promote", "epoch": 7, "slot_port": 25619, "slot_name": "slot-19"}
+        )
+        try:
+            assert await app.claim_host_session() is True
+            assert await app.start_hosting_services() is True
+            assert tm.start_host_kwargs[-1]["slot_port"] == 25619
+            assert tm.start_host_kwargs[-1]["slot_name"] == "slot-19"
+        finally:
+            await app.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+        # 3. Authoritative claim slot_port overrides stale promote slot_port and clears old name.
+        coord.locked_host = None
+        coord.next_slot_port = 25620
+        coord.next_slot_name = None
+        await app._on_ws_promote(
+            {"type": "promote", "epoch": 8, "slot_port": 25619, "slot_name": "slot-19"}
+        )
+        try:
+            assert await app.claim_host_session() is True
+            assert await app.start_hosting_services() is True
+            assert tm.start_host_kwargs[-1]["slot_port"] == 25620
+            assert tm.start_host_kwargs[-1]["slot_name"] is None
+        finally:
+            await app.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+    async def test_app_ws_console_command_guards_rcon_with_is_running(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """DRA-10: Never connect/send plaintext RCON password when game_server is stopped."""
+        rcon_created = 0
+
+        class _FakeRconClient:
+            def __init__(self, _cfg: Any) -> None:
+                nonlocal rcon_created
+                rcon_created += 1
+
+            async def __aenter__(self) -> _FakeRconClient:
+                return self
+
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+
+            async def command(self, cmd: str) -> str:
+                return f"rcon:{cmd}"
+
+        monkeypatch.setattr(app_mod, "AsyncRconClient", _FakeRconClient)
+        settings = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            host_id="host-rcon-guard",
+            allow_remote_console=True,
+            rcon_enabled=True,
+            rcon_password="plaintext-secret-password",
+        )
+        gs = FakeGameServer(settings.watch_dir)
+        gs._running = False
+        app = ClientApp(
+            settings,
+            coordinator=FakeDeltaCoordinator(),
+            game_server=gs,  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        app._hosting_started = True
+
+        with pytest.raises(RuntimeError, match="game_server_not_running"):
+            await app._on_ws_console_command("list")
+        assert rcon_created == 0
+
+        gs._running = True
+        assert await app._on_ws_console_command("list") == "rcon:list"
+        assert rcon_created == 1
+

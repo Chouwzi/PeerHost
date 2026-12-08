@@ -234,6 +234,7 @@ class ClientApp:
         self._handoff_promoted_active: bool = False
         self._pending_promote_payload: dict[str, Any] | None = None
         self._pending_slot_port: int | None = None
+        self._pending_slot_name: str | None = None
         self._java_ready: bool = False
         self._java_probed: bool = False
         self._last_reauthed_ws: tuple[Any, str] | None = None
@@ -834,6 +835,22 @@ class ClientApp:
         self._lock_timeout = claimed.lock_timeout
         self._handoff_flushed = False
         self._pending_promote_payload = None
+        raw_slot_port = getattr(claimed, "slot_port", None)
+        if (
+            isinstance(raw_slot_port, int)
+            and not isinstance(raw_slot_port, bool)
+            and 1024 <= raw_slot_port <= 65535
+        ):
+            if self._pending_slot_port != raw_slot_port:
+                self._pending_slot_name = None
+            self._pending_slot_port = raw_slot_port
+        raw_slot_name = getattr(claimed, "slot_name", None)
+        if isinstance(raw_slot_name, str) and raw_slot_name.strip():
+            with contextlib.suppress(ValueError):
+                self._pending_slot_name = validate_safe_identifier(
+                    raw_slot_name.strip(),
+                    name="slot_name",
+                )
         self._update_host_epoch(claimed.host_epoch)
         try:
             await anyio.to_thread.run_sync(self._token_store.save, cleaned_token)
@@ -1178,8 +1195,10 @@ class ClientApp:
 
     async def handle_sse_event(self, event: SseEvent) -> None:
         """Process a single SSE event from ``GET /world/events``."""
-        if event.id is not None and event.id.strip():
-            self._last_sse_event_id = event.id.strip()
+        if event.id is not None and not _CONTROL_CHAR_RE.search(event.id):
+            cleaned_id = event.id.strip()
+            if cleaned_id:
+                self._last_sse_event_id = cleaned_id
 
         payload: dict[str, Any] = {}
         if event.data:
@@ -1490,6 +1509,7 @@ class ClientApp:
         if not self._settings.opt_in_host:
             self._pending_promote_payload = None
             self._pending_slot_port = None
+            self._pending_slot_name = None
             self._handoff_promoted_active = False
             self._log.warning(
                 "[Failover] Rejecting promote frame because opt_in_host is disabled."
@@ -1512,7 +1532,16 @@ class ClientApp:
             and not isinstance(raw_slot_port, bool)
             and 1024 <= raw_slot_port <= 65535
         ):
+            if self._pending_slot_port != raw_slot_port:
+                self._pending_slot_name = None
             self._pending_slot_port = raw_slot_port
+        raw_slot_name = payload.get("slot_name")
+        if isinstance(raw_slot_name, str) and raw_slot_name.strip():
+            with contextlib.suppress(ValueError):
+                self._pending_slot_name = validate_safe_identifier(
+                    raw_slot_name.strip(),
+                    name="slot_name",
+                )
 
         is_handoff = payload.get("reason") == "handoff" or payload.get("phase") == "PROMOTING"
         if not is_handoff:
@@ -1561,6 +1590,8 @@ class ClientApp:
                 self.trigger_wakeup("promote")
             except Exception as exc:
                 self._pending_promote_payload = None
+                self._pending_slot_port = None
+                self._pending_slot_name = None
                 self._handoff_promoted_active = False
                 self._log.error("[Handoff] Target promotion failed: %s", exc)
                 if ws is not None:
@@ -1624,6 +1655,8 @@ class ClientApp:
         if not self._hosting_started or self._hosting_lost.is_set() or self._handoff_flushed:
             raise RuntimeError("not_active_host")
         cleaned = validate_console_command(command, max_bytes=512)
+        if self._game_server is not None and not self._game_server.is_running():
+            raise RuntimeError("game_server_not_running")
         if self._settings.rcon_enabled and self._settings.rcon_password:
             cfg = RconConfig(
                 host=self._settings.rcon_host,
@@ -1743,14 +1776,20 @@ class ClientApp:
             return False
 
         if _supports_kwarg(tunnel_manager.start_host_mode, "epoch"):
-            tunnel_ok = await tunnel_manager.start_host_mode(
-                host_id=self.host_id,
-                epoch=self._host_epoch,
-                slot_port=self._pending_slot_port,
-            )
+            tunnel_kwargs: dict[str, Any] = {
+                "host_id": self.host_id,
+                "epoch": self._host_epoch,
+                "slot_port": self._pending_slot_port,
+            }
+            if self._pending_slot_name is not None and _supports_kwarg(
+                tunnel_manager.start_host_mode, "slot_name"
+            ):
+                tunnel_kwargs["slot_name"] = self._pending_slot_name
+            tunnel_ok = await tunnel_manager.start_host_mode(**tunnel_kwargs)
         else:
             tunnel_ok = await tunnel_manager.start_host_mode()
         self._pending_slot_port = None
+        self._pending_slot_name = None
         if not tunnel_ok:
             self._log.error("[Tunnel] Host tunnel failed to start.")
             return False

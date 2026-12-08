@@ -95,7 +95,13 @@ async def claim_session(
 
     if settings.proxy_enabled:
         try:
-            await ws_hub.register_host_slot(payload.host_id, result.host_epoch)
+            allocated_slot = await ws_hub.register_host_slot(payload.host_id, result.host_epoch)
+            result = result.model_copy(
+                update={
+                    "slot_port": allocated_slot.port,
+                    "slot_name": allocated_slot.slot_name,
+                }
+            )
         except (ProxyError, ValueError) as exc:
             logger.warning(
                 "Proxy slot registration failed for host=%r epoch=%d: %s",

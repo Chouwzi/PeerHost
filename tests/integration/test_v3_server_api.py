@@ -2707,3 +2707,351 @@ class TestWave7ServerApiHardening:
         assert mock_run.call_args.kwargs["proxy_headers"] is False
         assert mock_run.call_args.kwargs["ws_max_size"] == WS_MAX_FRAME_BYTES
 
+
+class TestDifferentialReviewServerApiRegressions:
+    """Integration regression tests for differential-review server API fixes."""
+
+    async def test_dra01_unauth_snapshot_commit_returns_401_without_reading_body(
+        self, tmp_path: Path
+    ) -> None:
+        app = create_app(_make_settings(tmp_path))
+        async with app.router.lifespan_context(app):
+            # 1) Direct ASGI check: unauthenticated malformed large JSON -> 401 and 0 receive calls!
+            receive_calls = 0
+
+            async def _counting_receive() -> dict[str, Any]:
+                nonlocal receive_calls
+                receive_calls += 1
+                return {"type": "http.request", "body": b"{" * 524_288, "more_body": False}
+
+            sent: list[dict[str, Any]] = []
+
+            async def _capture_send(message: dict[str, Any]) -> None:
+                sent.append(message)
+
+            scope: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": ROUTE_WORLD_SNAPSHOTS,
+                "raw_path": ROUTE_WORLD_SNAPSHOTS.encode("ascii"),
+                "query_string": b"",
+                "headers": [
+                    (b"host", b"testserver"),
+                    (b"content-type", b"application/json"),
+                ],
+                "client": ("198.51.100.77", 41234),
+                "server": ("testserver", 80),
+            }
+            await app(scope, _counting_receive, _capture_send)
+            start_msg = next(m for m in sent if m["type"] == "http.response.start")
+            assert start_msg["status"] == 401
+            assert receive_calls == 0
+
+            # 2) Invalid Bearer JWT with malformed JSON -> 401 (never 422) and 0 receive calls.
+            sent.clear()
+            scope_bad_jwt = {
+                **scope,
+                "headers": [
+                    (b"host", b"testserver"),
+                    (b"content-type", b"application/json"),
+                    (b"authorization", b"Bearer not-a-real-jwt"),
+                ],
+            }
+            await app(scope_bad_jwt, _counting_receive, _capture_send)
+            start_bad = next(m for m in sent if m["type"] == "http.response.start")
+            assert start_bad["status"] == 401
+            assert receive_calls == 0
+
+            # 3) Authenticated active host with malformed JSON still returns clean 422.
+            transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50001))
+            async with httpx.AsyncClient(transport=transport, base_url=TEST_BASE_URL) as client:
+                claim = await client.post(
+                    ROUTE_WORLD_SESSION,
+                    json={"host_id": "host-a"},
+                    headers={API_KEY_HEADER: TEST_API_KEY},
+                )
+                assert claim.status_code == 201
+                token = claim.json()["token"]
+                bad_resp = await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    content=b"{not valid json",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                assert bad_resp.status_code == 422
+
+    async def test_drs03_cold_archive_blocked_send_timeout_and_503_mapping(
+        self, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from peerhost.server.api.world import BoundedStreamingResponse
+        from peerhost.server.snapshot_store import BlobHashMismatchError
+
+        app = create_app(_make_settings(tmp_path))
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+        async with _open_client(app) as client:
+            claim = await client.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "host-a"}, headers=api_hdr
+            )
+            tok = claim.json()["token"]
+            raw = b"archive-stream-data" * 512
+            b3 = blake3_bytes(raw)
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch([(b3, raw, False)]),
+                    headers={
+                        "Authorization": f"Bearer {tok}",
+                        EPOCH_HEADER: "1",
+                        "Content-Type": BLOB_BATCH_CONTENT_TYPE,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": 1,
+                        "base_rev": 0,
+                        "files": [
+                            SnapshotFileSpec(
+                                path="world/data.bin",
+                                mode="whole",
+                                size_bytes=len(raw),
+                                blake3_hex=b3,
+                                blob_hash=b3,
+                            ).model_dump()
+                        ],
+                        "deleted": [],
+                    },
+                    headers={"Authorization": f"Bearer {tok}", EPOCH_HEADER: "1"},
+                )
+            ).status_code == 201
+
+            # 1) Stalled ASGI send() triggers idle timeout and closes stream_cold_archive generator
+            # (releasing both _cold_archive_semaphore and _pinned_revs).
+            store = app.state.snapshot_store
+            agen = store.stream_cold_archive(1, chunk_size=1024)
+            resp_obj = BoundedStreamingResponse(
+                agen,
+                idle_timeout_seconds=0.05,
+                max_duration_seconds=1.0,
+                media_type="application/zstd",
+            )
+            stall_event = asyncio.Event()
+
+            async def _stalled_send(message: dict[str, Any]) -> None:
+                if message.get("type") == "http.response.body":
+                    await stall_event.wait()
+
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(resp_obj.stream_response(_stalled_send), timeout=1.0)
+            assert store._pinned_rev_snapshot() == set()
+            assert store._cold_archive_semaphore._value == store._max_concurrent_cold_archives
+
+            # 2) TimeoutError during archive start -> HTTP 503 with Retry-After: 5 (world & admin).
+            async def _timeout_gen(*_args: Any, **_kwargs: Any) -> AsyncIterator[bytes]:
+                raise TimeoutError("busy")
+                yield b""  # pragma: no cover
+
+            admin_info = await _admin_login(client)
+            assert admin_info["csrf_token"]
+            with patch.object(store, "stream_cold_archive", side_effect=_timeout_gen):
+                r_world_503 = await client.get(
+                    f"{ROUTE_WORLD_SNAPSHOTS}/1/archive", headers=api_hdr
+                )
+                assert r_world_503.status_code == 503
+                assert r_world_503.headers.get("retry-after") == "5"
+                r_admin_503 = await client.get(f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/archive")
+                assert r_admin_503.status_code == 503
+                assert r_admin_503.headers.get("retry-after") == "5"
+
+            # 3) BlobHashMismatchError during archive start -> clean JSON 500 (no traceback leak).
+            async def _corrupt_gen(*_args: Any, **_kwargs: Any) -> AsyncIterator[bytes]:
+                raise BlobHashMismatchError("internal-secret-hash")
+                yield b""  # pragma: no cover
+
+            with patch.object(store, "stream_cold_archive", side_effect=_corrupt_gen):
+                r_world_500 = await client.get(
+                    f"{ROUTE_WORLD_SNAPSHOTS}/1/archive", headers=api_hdr
+                )
+                assert r_world_500.status_code == 500
+                assert "internal-secret-hash" not in r_world_500.text
+                r_admin_500 = await client.get(f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/archive")
+                assert r_admin_500.status_code == 500
+                assert r_admin_500.json()["code"] == "INTEGRITY_ERROR"
+                assert "internal-secret-hash" not in r_admin_500.text
+
+    async def test_dra08_admin_sse_unstarved_when_world_pool_full_and_rate_limited(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.event_bus import EventBus
+
+        app = create_app(_make_settings(tmp_path, rate_limit_requests=3, rate_limit_window=60))
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+        async with _open_client(app) as client:
+            await _admin_login(client)
+            app.state.event_bus = EventBus(
+                max_subscribers=1,
+                max_per_ip=1,
+                max_admin_subscribers=2,
+                max_admin_per_ip=2,
+            )
+            # Saturate world SSE from same IP (127.0.0.1).
+            async with app.state.event_bus.subscribe("world", "127.0.0.1"):
+                r_world = await client.get(ROUTE_WORLD_EVENTS, headers=api_hdr)
+                assert r_world.status_code == 503
+
+                # Admin SSE connects cleanly on its dedicated pool despite full world cap!
+                async def _close_soon() -> None:
+                    await asyncio.sleep(0.05)
+                    app.state.event_bus.close_all()
+
+                closer = asyncio.create_task(_close_soon())
+                r_admin = await client.get(f"{ROUTE_ADMIN_API_PREFIX}/events")
+                await closer
+                assert r_admin.status_code == 200
+
+            # GET /world/events enforces check_rate_limit("world_events") -> 429 on burst.
+            app.state.event_bus = EventBus(max_subscribers=1, max_per_ip=1)
+            async with app.state.event_bus.subscribe("world", "127.0.0.1"):
+                statuses = [
+                    (await client.get(ROUTE_WORLD_EVENTS, headers=api_hdr)).status_code
+                    for _ in range(4)
+                ]
+            assert 429 in statuses
+
+    async def test_dra07c_claim_slot_fields_drs04_wildcard_304_and_drs05_head_rev(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.proxy import NullProxyAdapter
+        from peerhost.shared.protocol import NODE_ID_HEADER
+
+        # 1) proxy_enabled=False -> slot_port and slot_name remain None; GET /world/session 2 keys.
+        app_off = create_app(_make_settings(tmp_path / "off", proxy_enabled=False))
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+        async with _open_client(app_off) as client:
+            c_off = await client.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "node-1"}, headers=api_hdr
+            )
+            assert c_off.status_code == 201
+            body_off = c_off.json()
+            assert body_off["slot_port"] is None
+            assert body_off["slot_name"] is None
+            s_off = await client.get(ROUTE_WORLD_SESSION, headers=api_hdr)
+            assert set(s_off.json().keys()) == {"is_locked", "host_id"}
+
+        # 2) proxy_enabled=True -> slot_port and slot_name populated on claim response.
+        app_on = create_app(
+            _make_settings(
+                tmp_path / "on",
+                proxy_enabled=True,
+                gate_api_url="http://127.0.0.1:8080",
+                slot_port_start=25700,
+                slot_port_count=8,
+            )
+        )
+        app_on.state.proxy = NullProxyAdapter()
+        app_on.state.ws_hub._proxy = app_on.state.proxy
+        async with _open_client(app_on) as client:
+            c_on = await client.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "node-1"}, headers=api_hdr
+            )
+            assert c_on.status_code == 201
+            body_on = c_on.json()
+            assert body_on["slot_name"] == "host-node-1-e1"
+            assert body_on["slot_port"] == 25701
+
+            # DRS-04: wildcard If-None-Match: * 304 must NOT record last_synced_rev.
+            tok = body_on["token"]
+            hdr = {"Authorization": f"Bearer {tok}", EPOCH_HEADER: "1"}
+            raw = b"w" * 40
+            b3 = blake3_bytes(raw)
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch([(b3, raw, False)]),
+                    headers={**hdr, "Content-Type": BLOB_BATCH_CONTENT_TYPE},
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": 1,
+                        "base_rev": 0,
+                        "files": [
+                            SnapshotFileSpec(
+                                path="world/w.dat",
+                                mode="whole",
+                                size_bytes=len(raw),
+                                blake3_hex=b3,
+                                blob_hash=b3,
+                            ).model_dump()
+                        ],
+                        "deleted": [],
+                    },
+                    headers=hdr,
+                )
+            ).status_code == 201
+            app_on.state.election.register_peer("peer-x", opt_in_host=True, java_ready=True)
+            r_304 = await client.get(
+                f"{ROUTE_WORLD_SNAPSHOTS}/latest",
+                headers={**api_hdr, NODE_ID_HEADER: "peer-x", "If-None-Match": "*"},
+            )
+            assert r_304.status_code == 304
+            entry_x = next(
+                e for e in app_on.state.election.rank("node-1", 1) if e.host_id == "peer-x"
+            )
+            assert entry_x.last_synced_rev == 0
+
+            # DRS-05: locked over-quota rollback returns 507 and leaves head_rev unchanged at 1!
+            csrf = (await _admin_login(client))["csrf_token"]
+            assert (
+                await client.patch(
+                    f"{ROUTE_ADMIN_API_PREFIX}/settings",
+                    json={"max_world_bytes": 16},
+                    headers=_origin_headers(csrf=csrf),
+                )
+            ).status_code == 200
+            rb = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                json={"confirm_rev": 1},
+                headers=_origin_headers(csrf=csrf),
+            )
+            assert rb.status_code == 507
+            assert await app_on.state.snapshot_store.head_rev() == 1
+            assert app_on.state.head_rev == 1
+
+    async def test_drs07_monitor_sessions_reads_dynamic_heartbeat_interval(
+        self, tmp_path: Path
+    ) -> None:
+        from unittest.mock import patch
+
+        from peerhost.server.app import _monitor_sessions
+
+        app = create_app(_make_settings(tmp_path, heartbeat_interval=30, lock_timeout=120))
+        recorded_sleeps: list[float] = []
+
+        async def _fake_sleep(delay: float) -> None:
+            recorded_sleeps.append(delay)
+            if len(recorded_sleeps) == 1:
+                app.state.session_store.update_timers(heartbeat_interval=5, lock_timeout=30)
+            else:
+                raise asyncio.CancelledError
+
+        async with app.router.lifespan_context(app):
+            with (
+                patch("peerhost.server.app.asyncio.sleep", side_effect=_fake_sleep),
+                pytest.raises(asyncio.CancelledError),
+            ):
+                await _monitor_sessions(
+                    app, app.state.session_store, app.state.event_bus, 30
+                )
+        assert recorded_sleeps == [30, 5]

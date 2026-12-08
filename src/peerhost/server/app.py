@@ -539,7 +539,7 @@ async def _monitor_sessions(
     application: FastAPI,
     session_store: SessionStore,
     event_bus: EventBus,
-    interval_seconds: int,
+    interval_seconds: int | None = None,
 ) -> None:
     """Background task periodically sweeping expired Lease Locks and publishing SSE alerts."""
     while True:
@@ -568,7 +568,13 @@ async def _monitor_sessions(
             raise
         except Exception:
             logger.exception("Error while sweeping expired session lock.")
-        await asyncio.sleep(interval_seconds)
+        dynamic_interval = session_store.heartbeat_interval
+        sleep_seconds = (
+            dynamic_interval
+            if dynamic_interval >= 1
+            else (interval_seconds if interval_seconds and interval_seconds >= 1 else 1)
+        )
+        await asyncio.sleep(sleep_seconds)
 
 
 def create_app(settings: ServerSettings | None = None) -> FastAPI:

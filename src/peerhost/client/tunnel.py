@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import hashlib
 import ipaddress
 import logging
 import os
@@ -65,6 +66,9 @@ _MIN_UNPRIVILEGED_PORT = 1024
 _MAX_PORT = 65535
 _DEFAULT_SLOT_PORT_BASE = 25600
 _DEFAULT_SLOT_PORT_POOL_SIZE = 32
+_MAX_SLOT_NAME_LENGTH = 128
+_SLOT_HASH_HEX_LEN = 16
+_RATHOLE_SLOT_NAME_RE = re.compile(r"^slot-[0-9]+$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _FORBIDDEN_TOML_CHARS: frozenset[str] = frozenset({"\r", "\n", '"', "[", "]", "\\"})
 _FORBIDDEN_FRPC_TEMPLATE_CHARS: frozenset[str] = frozenset({"{", "}"})
@@ -277,9 +281,60 @@ def _validate_sha256_pin(value: str | None, *, name: str) -> str | None:
 
 
 def _format_service_name(host_id: str, epoch: int) -> str:
+    """Build canonical ``host-<host_id>-e<epoch>`` matching ``server.proxy.format_slot_name``."""
     safe_host = validate_safe_identifier(host_id.strip(), name="host_id")
     safe_epoch = _validate_epoch(epoch)
-    return _validate_toml_scalar(f"host-{safe_host}-e{safe_epoch}", name="service_name")
+    candidate = f"host-{safe_host}-e{safe_epoch}"
+    if len(candidate) > _MAX_SLOT_NAME_LENGTH:
+        host_digest = hashlib.sha256(safe_host.encode()).hexdigest()[:_SLOT_HASH_HEX_LEN]
+        epoch_suffix = f"-e{safe_epoch}"
+        keep_len = (
+            _MAX_SLOT_NAME_LENGTH - len("host-") - 1 - _SLOT_HASH_HEX_LEN - len(epoch_suffix)
+        )
+        if keep_len >= 1:
+            prefix = safe_host[:keep_len].rstrip("._-")
+            if prefix:
+                candidate = f"host-{prefix}-{host_digest}{epoch_suffix}"
+            else:
+                candidate = f"host-{host_digest}{epoch_suffix}"
+        elif len(f"host-{host_digest}{epoch_suffix}") <= _MAX_SLOT_NAME_LENGTH:
+            candidate = f"host-{host_digest}{epoch_suffix}"
+        else:
+            pair_digest = hashlib.sha256(f"{safe_host}\0{safe_epoch}".encode()).hexdigest()[:32]
+            candidate = f"host-{pair_digest}"
+    return _validate_toml_scalar(
+        validate_safe_identifier(candidate, name="service_name"),
+        name="service_name",
+    )
+
+
+def _format_rathole_service_name(
+    *,
+    epoch: int,
+    slot_port: int | None = None,
+    slot_port_start: int = _DEFAULT_SLOT_PORT_BASE,
+    slot_port_count: int = _DEFAULT_SLOT_PORT_POOL_SIZE,
+    service_name: str | None = None,
+) -> str:
+    """Compute a deterministic ``rathole`` service name matching ``slot-0``..``slot-31``."""
+    if service_name is not None:
+        return _validate_toml_scalar(
+            validate_safe_identifier(service_name.strip(), name="service_name"),
+            name="service_name",
+        )
+    safe_epoch = _validate_epoch(epoch)
+    safe_start = _validate_port(slot_port_start, label="slot_port_start")
+    if (
+        isinstance(slot_port_count, bool)
+        or not isinstance(slot_port_count, int)
+        or slot_port_count < 1
+    ):
+        raise ValueError("slot_port_count must be a positive integer.")
+    if slot_port is not None:
+        safe_slot_port = _validate_port(slot_port, label="slot_port")
+        if safe_start <= safe_slot_port < safe_start + slot_port_count:
+            return f"slot-{(safe_slot_port - safe_start) % slot_port_count}"
+    return f"slot-{safe_epoch % slot_port_count}"
 
 
 def render_rathole_client_toml(
@@ -290,6 +345,10 @@ def render_rathole_client_toml(
     host_id: str,
     epoch: int,
     local_port: int = 25565,
+    slot_port: int | None = None,
+    slot_port_start: int = _DEFAULT_SLOT_PORT_BASE,
+    slot_port_count: int = _DEFAULT_SLOT_PORT_POOL_SIZE,
+    service_name: str | None = None,
 ) -> str:
     """Render a strict, injection-guarded ``rathole`` client TOML configuration."""
     host_part, port_num = _parse_tunnel_server_addr(remote_addr, name="remote_addr")
@@ -298,7 +357,15 @@ def render_rathole_client_toml(
         remote_public_key.strip(), name="rathole_remote_public_key"
     )
     validated_token = _validate_toml_scalar(auth_token.strip(), name="auth_token")
-    service_name = _format_service_name(host_id, epoch)
+    validate_safe_identifier(host_id.strip(), name="host_id")
+    safe_epoch = _validate_epoch(epoch)
+    resolved_service = _format_rathole_service_name(
+        epoch=safe_epoch,
+        slot_port=slot_port,
+        slot_port_start=slot_port_start,
+        slot_port_count=slot_port_count,
+        service_name=service_name,
+    )
     safe_local_port = _validate_port(local_port, label="local_port")
     return (
         "[client]\n"
@@ -312,7 +379,7 @@ def render_rathole_client_toml(
         "[client.transport.noise]\n"
         f'remote_public_key = "{validated_key}"\n'
         "\n"
-        f'[client.services."{service_name}"]\n'
+        f'[client.services."{resolved_service}"]\n'
         f'token = "{validated_token}"\n'
         f'local_addr = "127.0.0.1:{safe_local_port}"\n'
     )
@@ -345,6 +412,7 @@ def render_frpc_toml(
         f"serverPort = {server_port}\n"
         "\n"
         'auth.method = "token"\n'
+        'auth.additionalScopes = ["HeartBeats", "NewWorkConns"]\n'
         f'auth.token = "{validated_token}"\n'
         "\n"
         "transport.tls.enable = true\n"
@@ -866,6 +934,7 @@ class ClientTunnelManager:
         epoch: int,
         slot_port: int | None,
         local_game_port: int,
+        slot_name: str | None = None,
         created_temp: list[Path] | None = None,
     ) -> tuple[list[str], dict[str, str], Path, Path | None, str]:
         """Return ``(argv, env, cwd, temp_config_path, registration_key)`` for Host mode."""
@@ -874,6 +943,11 @@ class ClientTunnelManager:
             return cmd, env, cwd, None, "cloudflared_host"
 
         if self._provider == "rathole":
+            rathole_service: str | None = None
+            if slot_name is not None:
+                cleaned_slot = slot_name.strip()
+                if _RATHOLE_SLOT_NAME_RE.fullmatch(cleaned_slot):
+                    rathole_service = cleaned_slot
             toml_text = render_rathole_client_toml(
                 remote_addr=self._server_addr,
                 remote_public_key=self._rathole_remote_public_key,
@@ -881,6 +955,8 @@ class ClientTunnelManager:
                 host_id=host_id,
                 epoch=epoch,
                 local_port=local_game_port,
+                slot_port=slot_port,
+                service_name=rathole_service,
             )
             temp_path = self._write_temp_toml_config(f"rathole-e{epoch}", toml_text)
             if created_temp is not None:
@@ -951,6 +1027,7 @@ class ClientTunnelManager:
         host_id: str | None = None,
         epoch: int | None = None,
         slot_port: int | None = None,
+        slot_name: str | None = None,
         local_game_port: int | None = None,
     ) -> bool:
         """Start the Host reverse tunnel (idempotent when already running)."""
@@ -986,6 +1063,7 @@ class ClientTunnelManager:
                     host_id=eff_host_id,
                     epoch=eff_epoch,
                     slot_port=eff_slot_port,
+                    slot_name=slot_name,
                     local_game_port=eff_local_port,
                     created_temp=created_temp,
                 )

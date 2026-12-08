@@ -142,7 +142,9 @@ Then:
 2. Uncomment `transport.tls.certFile`, `transport.tls.keyFile`, and `transport.tls.trustedCaFile` in `deploy/frps.toml`.
 3. Distribute `ca.crt` (plus `client.crt` and `client.key` for mTLS, stored outside `world_dir` with `chmod 600`) to authorized Host PCs and configure matching `transport.tls.trustedCaFile` (and `certFile` / `keyFile` / `serverName`) on `frpc`.
 
-> **Security:** Keep `forwarding.secret`, `config/paper-global.yml`, `rathole*.toml`, `frp*.toml`, `gate.yml`, and TLS private keys strictly outside the synced `world_dir`. On Host PCs, distribute the Velocity secret out-of-band to authorized host operators only — never commit it into shared manifests.
+> **Security:** Keep `forwarding.secret`, `config/paper-global.yml`, `paper.yml`, `config/FabricProxy-Lite.toml`, `config/pcf-*.toml`, `config/proxy-compatible-forge*.toml`, `rathole*.toml`, `frp*.toml`, `gate.yml`, and TLS private keys strictly outside the synced `world_dir`. On Host PCs, distribute the Velocity secret out-of-band to authorized host operators only — never commit it into shared manifests.
+>
+> **Tunnel Token Trust Boundary (`frps` / `rathole`):** Both `deploy/frps.toml.example` and `deploy/rathole-server.toml.example` use a shared static authentication token across failover-capable hosts and do not independently enforce Coordinator `host_epoch` lease ownership when binding ports `127.0.0.1:25600-25631`. Provision `PEERHOST_RATHOLE_TOKEN` / `PEERHOST_FRPS_TOKEN` **only** to trusted failover-capable host operators (never to untrusted read-only participants). For strict cryptographic per-host isolation beyond a trusted friend group, enable per-host mTLS client certificates or add a loopback `frps` `NewProxy` validation plugin verifying active lease ownership against the Coordinator.
 
 ## 3. Start the Proxy + Tunnel Stack
 
@@ -202,9 +204,12 @@ WorkingDirectory=/opt/peerhost
 EnvironmentFile=/opt/peerhost/.env
 Environment=PEERHOST_HOST=127.0.0.1
 Environment=PEERHOST_PORT=8000
+# Enable ONLY when bound to 127.0.0.1 behind local Caddy/Nginx (code default stays false):
+Environment=PEERHOST_TRUSTED_PROXY_HEADERS=true
+Environment=PEERHOST_TRUSTED_PROXY_IPS=127.0.0.1/32,::1/128
 Environment=PEERHOST_PROXY_ENABLED=true
 Environment=PEERHOST_GATE_API_URL=http://127.0.0.1:8080
-ExecStart=/opt/peerhost/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+ExecStart=/opt/peerhost/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers --ws-max-size 65536 --limit-concurrency 256
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true

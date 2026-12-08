@@ -404,6 +404,7 @@ class SnapshotManager:
                 max_timestamp=max((c.timestamp_sec for c in spec.chunks), default=0),
             )
             for spec in detail.files
+            if self._policy.can_upload(spec.path)[0] is True
         }
 
     def _check_disk_margin_sync(self) -> None:
@@ -819,18 +820,23 @@ class SnapshotManager:
         rcon_client, owns_rcon = self._resolve_rcon_client()
         use_rcon = False
         if rcon_client is not None:
-            try:
-                if not rcon_client.is_connected:
-                    await rcon_client.connect()
-                use_rcon = True
-            except RconError as exc:
-                if self._game_server is not None and self._game_server.is_running():
-                    self._log.warning(
-                        "[Snapshot] RCON connect failed (%s); falling back to stdin quiesce.",
-                        exc,
-                    )
-                else:
-                    raise SnapshotError(f"RCON connect failed: {exc}") from exc
+            if self._game_server is not None and not self._game_server.is_running():
+                self._log.debug(
+                    "[Snapshot] Skipping RCON quiesce because game server is not running."
+                )
+            else:
+                try:
+                    if not rcon_client.is_connected:
+                        await rcon_client.connect()
+                    use_rcon = True
+                except RconError as exc:
+                    if self._game_server is not None and self._game_server.is_running():
+                        self._log.warning(
+                            "[Snapshot] RCON connect failed (%s); falling back to stdin quiesce.",
+                            exc,
+                        )
+                    else:
+                        raise SnapshotError(f"RCON connect failed: {exc}") from exc
 
         t0 = time.monotonic()
         if use_rcon and rcon_client is not None:

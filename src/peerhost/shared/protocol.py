@@ -130,6 +130,8 @@ class SessionClaimResponse(BaseModel):
     heartbeat_interval: int = Field(..., ge=1)
     lock_timeout: int = Field(..., ge=1)
     host_epoch: int = Field(default=0, ge=0, le=MAX_SQLITE_INT64)
+    slot_port: int | None = Field(default=None, ge=1, le=65535)
+    slot_name: str | None = Field(default=None, max_length=128)
 
 
 class SessionTimestamps(BaseModel):

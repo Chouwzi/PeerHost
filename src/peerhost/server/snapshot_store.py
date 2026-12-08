@@ -595,6 +595,21 @@ def encode_blob_batch(
         raise BlobFormatError(str(exc)) from exc
 
 
+def _validate_no_ancestor_collisions(folded_paths: dict[str, str]) -> None:
+    """Reject file-vs-directory ancestor-prefix collisions (case-folded segments)."""
+    for folded_path, orig_path in folded_paths.items():
+        slash_idx = folded_path.find("/")
+        while slash_idx != -1:
+            parent_folded = folded_path[:slash_idx]
+            colliding_file = folded_paths.get(parent_folded)
+            if colliding_file is not None:
+                raise SnapshotValidationError(
+                    f"Path ancestor-prefix collision between file {colliding_file!r} "
+                    f"and descendant {orig_path!r}."
+                )
+            slash_idx = folded_path.find("/", slash_idx + 1)
+
+
 @dataclass(slots=True)
 class _StagedBlob:
     blob_hash: str
@@ -737,6 +752,16 @@ class SnapshotStore:
     def max_world_files(self) -> int | None:
         """Optional aggregate file-count quota enforced on snapshot commit and materialization."""
         return self._max_world_files
+
+    @property
+    def cold_archive_idle_timeout_seconds(self) -> float | None:
+        """Per-chunk idle timeout enforced on cold archive streaming responses."""
+        return self._cold_archive_idle_timeout_seconds
+
+    @property
+    def cold_archive_max_duration_seconds(self) -> float | None:
+        """Total wall/monotonic duration deadline enforced on cold archive streaming responses."""
+        return self._cold_archive_max_duration_seconds
 
     @property
     def inflight_orphan_bytes(self) -> int:
@@ -2200,6 +2225,8 @@ class SnapshotStore:
                     next_tree[spec.path] = spec
                     folded_existing[folded] = spec.path
 
+                _validate_no_ancestor_collisions(folded_existing)
+
                 next_file_count = len(next_tree)
                 next_total_bytes = sum(item.size_bytes for item in next_tree.values())
                 if next_total_bytes > MAX_SQLITE_INT64:
@@ -2536,6 +2563,29 @@ class SnapshotStore:
                         host_epoch if host_epoch is not None else self._max_epoch_locked(conn)
                     )
                     target_tree = self._load_tree_locked(conn, target_rev)
+                    _validate_no_ancestor_collisions({p.casefold(): p for p in target_tree})
+                    target_file_count = len(target_tree)
+                    target_total_bytes = sum(item.size_bytes for item in target_tree.values())
+                    if target_total_bytes > MAX_SQLITE_INT64:
+                        raise SnapshotValidationError(
+                            "Snapshot total_raw_bytes exceeds maximum 64-bit integer limit."
+                        )
+                    if (
+                        self._max_world_files is not None
+                        and target_file_count > self._max_world_files
+                    ):
+                        raise BlobQuotaExceededError(
+                            f"Snapshot file count ({target_file_count}) exceeds configured "
+                            f"max_world_files quota ({self._max_world_files} files)."
+                        )
+                    if (
+                        self._max_world_bytes is not None
+                        and target_total_bytes > self._max_world_bytes
+                    ):
+                        raise BlobQuotaExceededError(
+                            f"Snapshot aggregate size ({target_total_bytes} bytes) exceeds "
+                            f"configured max_world_bytes quota ({self._max_world_bytes} bytes)."
+                        )
                     head_tree = self._load_tree_locked(conn, head)
 
                     changed_files = sum(
@@ -3425,15 +3475,10 @@ class SnapshotStore:
         def _compute() -> SnapshotStats:
             with self._write_lock:
                 conn = self._ensure_open_locked()
-                snap_row = conn.execute(
-                    "SELECT "
-                    "  COALESCE(MAX(rev), 0) AS head_rev, "
-                    "  COUNT(*) AS total_snapshots, "
-                    "  COALESCE(SUM(total_raw_bytes), 0) AS sum_raw_bytes, "
-                    "  COALESCE(SUM(raw_bytes_equivalent), 0) AS sum_raw_equiv, "
-                    "  COALESCE(SUM(uploaded_bytes), 0) AS sum_uploaded "
+                snap_rows = conn.execute(
+                    "SELECT rev, total_raw_bytes, raw_bytes_equivalent, uploaded_bytes "
                     "FROM snapshots"
-                ).fetchone()
+                ).fetchall()
                 blob_row = conn.execute(
                     "SELECT "
                     "  COUNT(*) AS total_blobs, "
@@ -3446,11 +3491,11 @@ class SnapshotStore:
                     (EMPTY_BLAKE3,),
                 ).fetchone()
 
-            head_rev = int(snap_row["head_rev"]) if snap_row is not None else 0
-            total_snapshots = int(snap_row["total_snapshots"]) if snap_row is not None else 0
-            total_raw_bytes = int(snap_row["sum_raw_bytes"]) if snap_row is not None else 0
-            total_raw_equiv = int(snap_row["sum_raw_equiv"]) if snap_row is not None else 0
-            total_uploaded = int(snap_row["sum_uploaded"]) if snap_row is not None else 0
+            total_snapshots = len(snap_rows)
+            head_rev = max((int(row["rev"]) for row in snap_rows), default=0)
+            total_raw_bytes = sum(int(row["total_raw_bytes"]) for row in snap_rows)
+            total_raw_equiv = sum(int(row["raw_bytes_equivalent"]) for row in snap_rows)
+            total_uploaded = sum(int(row["uploaded_bytes"]) for row in snap_rows)
 
             total_blobs = int(blob_row["total_blobs"]) if blob_row is not None else 0
             total_blob_bytes = int(blob_row["total_blob_bytes"]) if blob_row is not None else 0

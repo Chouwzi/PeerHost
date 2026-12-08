@@ -157,7 +157,7 @@ Các file `requirements.txt` (server) và `client/requirements.txt` (client) lu�
 
 | Vai trò | Lệnh cài sẵn | File shim tương thích cũ |
 | :--- | :--- | :--- |
-| **Coordinator Server** | `peerhost-server` | `uvicorn app.main:app --host 0.0.0.0 --port 8000` |
+| **Coordinator Server** | `peerhost-server` | `uvicorn app.main:app --host 0.0.0.0 --port 8000 --ws-max-size 65536 --limit-concurrency 256` |
 | **Client** | `peerhost-client` | `python client/client.py` |
 | **Launcher** | `peerhost-launcher` | `python client_launcher/launcher.py` |
 
@@ -397,7 +397,7 @@ PeerHost/
 ├── client_launcher/                  # Bootstrapper, launcher.py độc lập & script build Windows
 ├── tests/                            # Bộ test unit & integration (pytest)
 ├── docs/adr/                         # Ghi chép quyết định kiến trúc (0001, 0002)
-├── .agents/                          # Cấu hình môi trường & 21 agent skills + SOURCES.md
+├── .agents/                          # Cấu hình môi trường & 22 agent skills + SOURCES.md
 ├── .github/workflows/ci.yml          # CI: Python, frontend Node 22, plugin Java 21
 ├── pyproject.toml                    # Cấu hình package, extras, wheel & công cụ QA
 ├── .env.example                      # Mẫu đầy đủ biến môi trường (để trống mọi khóa)
@@ -447,7 +447,7 @@ pytest -v
 
 ## Agent Skills đi kèm
 
-Kho mã lưu sẵn **21 AI agent skills** (20 MIT + 1 Apache-2.0) dạng file thật (không dùng symlink) tại [`.agents/skills/`](.agents/skills/), ghi rõ commit SHA và giấy phép gốc trong [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
+Kho mã lưu sẵn **22 AI agent skills** (20 MIT + 1 Apache-2.0 + 1 CC-BY-SA-4.0) dạng file thật (không dùng symlink) tại [`.agents/skills/`](.agents/skills/), ghi rõ commit SHA và giấy phép gốc trong [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
 
 | Skill / Bộ skill | Số lượng | Giấy phép | Nguồn gốc | Mục đích |
 | :--- | :---: | :--- | :--- | :--- |
@@ -458,6 +458,7 @@ Kho mã lưu sẵn **21 AI agent skills** (20 MIT + 1 Apache-2.0) dạng file th
 | **`superpowers`** | 15 | MIT | `obra/superpowers` | Quy trình làm việc kỹ thuật (lên kế hoạch, TDD, sửa lỗi, review, kiểm chứng) |
 | **`security-audit`** | 1 | MIT | `cloudflare/security-audit-skill` | Rà soát bảo mật dựa trên mã nguồn kèm kiểm tra schema JSON |
 | **`frontend-design`** | 1 | Apache-2.0 | `anthropics/skills` | Hướng dẫn thiết kế giao diện rõ ràng, có chủ đích (giữ nguyên `LICENSE.txt`) |
+| **`differential-review`** | 1 | CC-BY-SA-4.0 | `trailofbits/skills` | Rà soát bảo mật vi sai kèm kiểm tra hồi quy `git blame`, phạm vi ảnh hưởng và mô hình đối kháng (giữ nguyên `LICENSE`) |
 
 ---
 

@@ -20,11 +20,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import re
 import shlex
 import shutil
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from peerhost.shared.paths import (
     executable_name,
     resolve_within,
     sanitize_terminal_text,
+    validate_console_command,
 )
 from peerhost.shared.paths import (
     validate_jvm_memory as shared_validate_jvm_memory,
@@ -55,13 +57,18 @@ _WIN_CREATE_NO_WINDOW = 0x08000000
 _MAX_LEGACY_COMMAND_LENGTH = 4096
 _MAX_LEGACY_COMMAND_TOKENS = 64
 _MAX_GC_THREADS = 128
+_JAVA_VERIFY_CACHE_MAX = 64
 _SHELL_METACHAR_RE = re.compile(r"[;&|`$><(){}\x00-\x08\x0a-\x1f\x7f-\x9f]")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ALLOWED_JAVA_EXECUTABLES: frozenset[str] = frozenset({"java", "java.exe"})
 _WORLD_SAVED_LOG_RE = re.compile(
-    r"^(?:\[\d{2}:\d{2}:\d{2}\]\s+)?\[[^\]]*Server thread/INFO\]"
-    r"(?:\s+\[[^\]]+\])?:\s+(?:ThreadedAnvilChunkStorage:\s+)?All dimensions are saved$"
+    r"^(?:\[(?:\d{4}-\d{2}-\d{2}[T\s])?\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\]\s+)?"
+    r"(?:\[[^\]]*(?:Server thread|main)/INFO\]|\[\d{2}:\d{2}:\d{2}\s+INFO\])"
+    r"(?:\s+\[[^\]]+\])?:\s+"
+    r"(?:(?:ThreadedAnvilChunkStorage|ChunkMap):\s+)?"
+    r"(?:All dimensions are saved|Saved the game|Saved the world|System chat:\s+Saved the game)$"
 )
+_JAVA_VERIFY_CACHE: dict[tuple[str, int, int], bool] = {}
 
 # Static allowlisted JVM flags (excludes -javaagent, -agentlib, -XX:OnError, -cp, etc.).
 _ALLOWED_STATIC_JVM_FLAGS: frozenset[str] = frozenset(
@@ -306,8 +313,42 @@ def build_java_command(
     )
 
 
-async def verify_java_executable(java_path: str, *, timeout: float = 10.0) -> bool:
-    """Return ``True`` if ``java_path -version`` executes cleanly off-blocking."""
+def clear_java_verify_cache() -> None:
+    """Clear the cached :func:`verify_java_executable` probe results."""
+    _JAVA_VERIFY_CACHE.clear()
+
+
+def _java_verify_cache_key(java_path: str) -> tuple[str, int, int] | None:
+    """Return ``(resolved_path, mtime_ns, size)`` for caching ``java -version`` checks."""
+    candidate = Path(java_path)
+    if not candidate.is_absolute() and os.sep not in java_path and "/" not in java_path:
+        located = shutil.which(java_path)
+        if located is None:
+            return None
+        candidate = Path(located)
+    try:
+        resolved = candidate.resolve(strict=True)
+        st = os.stat(resolved)
+    except (OSError, RuntimeError):
+        return None
+    return (str(resolved), st.st_mtime_ns, st.st_size)
+
+
+async def verify_java_executable(
+    java_path: str,
+    *,
+    timeout: float = 10.0,
+    use_cache: bool = True,
+) -> bool:
+    """Return ``True`` if ``java_path -version`` executes cleanly off-blocking.
+
+    Caches non-timeout results keyed by ``(resolved_path, mtime_ns, size)`` so
+    repeated failover restarts skip the 0.2–0.8s JVM probe overhead.
+    """
+    cache_key = _java_verify_cache_key(java_path) if use_cache else None
+    if cache_key is not None and cache_key in _JAVA_VERIFY_CACHE:
+        return _JAVA_VERIFY_CACHE[cache_key]
+
     kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = _WIN_CREATE_NO_WINDOW
@@ -329,7 +370,12 @@ async def verify_java_executable(java_path: str, *, timeout: float = 10.0) -> bo
         if proc.pid:
             await anyio.to_thread.run_sync(terminate_process_tree, proc.pid)
         return False
-    return proc.returncode == 0 or "version" in stderr.decode("utf-8", errors="ignore").lower()
+    ok = proc.returncode == 0 or "version" in stderr.decode("utf-8", errors="ignore").lower()
+    if cache_key is not None:
+        if len(_JAVA_VERIFY_CACHE) >= _JAVA_VERIFY_CACHE_MAX:
+            _JAVA_VERIFY_CACHE.clear()
+        _JAVA_VERIFY_CACHE[cache_key] = ok
+    return ok
 
 
 async def resolve_java_executable(
@@ -375,6 +421,41 @@ async def resolve_java_executable(
     )
 
 
+async def _wait_saved_or_exit(
+    world_saved: asyncio.Event,
+    proc: asyncio.subprocess.Process,
+    *,
+    timeout: float,
+) -> str:
+    """Race ``world_saved.wait()`` against ``proc.wait()`` cleanly without leaking tasks.
+
+    Returns ``"saved"``, ``"exited"``, or ``"timeout"``.
+    """
+    saved_task = asyncio.create_task(world_saved.wait())
+    exit_task = asyncio.create_task(proc.wait())
+    try:
+        done, pending = await asyncio.wait(
+            {saved_task, exit_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if saved_task in done:
+            return "saved"
+        if exit_task in done:
+            return "exited"
+        return "timeout"
+    except BaseException:
+        for task in (saved_task, exit_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(saved_task, exit_task, return_exceptions=True)
+        raise
+
+
 class GameServerManager:
     """Manages the local Minecraft server subprocess lifecycle cleanly across platforms."""
 
@@ -386,6 +467,7 @@ class GameServerManager:
         process_tracker: ProcessTracker | None = None,
         allow_legacy_start_command: bool = False,
         on_log_line: Callable[[str, bool], None] | None = None,
+        on_stdout_line: Callable[[str], None] | None = None,
         on_ready: Callable[[], None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -396,6 +478,7 @@ class GameServerManager:
         self._process_tracker = process_tracker
         self._allow_legacy_start_command = allow_legacy_start_command
         self._on_log_line = on_log_line
+        self._on_stdout_line = on_stdout_line
         self._on_ready = on_ready
         self._log = logger or _default_logger
 
@@ -432,6 +515,7 @@ class GameServerManager:
         *,
         java_executable: str | None = None,
         extra_jvm_flags: Sequence[str] = (),
+        extra_env: Mapping[str, str] | None = None,
     ) -> bool:
         """Launch the Minecraft server using validated structured (or opt-in legacy) args."""
         if self.is_running():
@@ -464,7 +548,7 @@ class GameServerManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE,
-            env=sanitized_subprocess_env(strip_java_opts=True),
+            env=sanitized_subprocess_env(strip_java_opts=True, extra=extra_env),
             **kwargs,
         )
         self._process = proc
@@ -486,12 +570,10 @@ class GameServerManager:
         return True
 
     async def send_command(self, command: str) -> bool:
-        """Send a single-line console command to the running Minecraft server's ``stdin``."""
+        """Send a validated single-line console command to the running server's ``stdin``."""
+        cleaned = validate_console_command(command)
         if not self.is_running() or self._process is None or self._process.stdin is None:
             return False
-        cleaned = command.strip()
-        if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
-            raise ValueError("Server console command must be a non-empty single line.")
         try:
             self._process.stdin.write((cleaned + "\n").encode("utf-8"))
             await self._process.stdin.drain()
@@ -500,11 +582,37 @@ class GameServerManager:
             self._log.warning("[GameServer] Failed sending command: %s", exc)
             return False
 
+    async def save_off(self) -> bool:
+        """Disable automatic periodic Minecraft world chunk saves via ``stdin``."""
+        return await self.send_command("save-off")
+
+    async def save_on(self) -> bool:
+        """Re-enable automatic periodic Minecraft world chunk saves via ``stdin``."""
+        return await self.send_command("save-on")
+
+    async def flush_save_via_stdin(self, timeout: float = 30.0) -> bool:
+        """Issue ``save-all flush`` over ``stdin`` and await anchored save confirmation.
+
+        Races :attr:`world_saved` against process exit so a dying server never stalls
+        for the full ``timeout``.
+        """
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError("timeout must be a positive number.")
+        proc = self._process
+        if not self.is_running() or proc is None:
+            return False
+        self.world_saved.clear()
+        if not await self.send_command("save-all flush"):
+            return False
+        outcome = await _wait_saved_or_exit(self.world_saved, proc, timeout=float(timeout))
+        return outcome == "saved"
+
     async def stop(self, *, save_timeout: float = 15.0, exit_timeout: float = 15.0) -> None:
         """Gracefully stop the Minecraft server, falling back to tree kill on timeout.
 
-        Always cancels both ``stdout`` and ``stderr`` drain tasks and always unregisters
-        ``"game_server"`` from :class:`ProcessTracker`.
+        Races world-save confirmation against process exit so fast-exiting servers do
+        not stall for ``save_timeout``. Always cancels both ``stdout`` and ``stderr``
+        drain tasks and always unregisters ``"game_server"`` from :class:`ProcessTracker`.
         """
         proc = self._process
         if proc is None:
@@ -519,22 +627,33 @@ class GameServerManager:
                         proc.stdin.write(b"stop\n")
                         await proc.stdin.drain()
 
-                if self.server_ready.is_set():
-                    try:
-                        await asyncio.wait_for(self.world_saved.wait(), timeout=save_timeout)
+                if self.server_ready.is_set() and proc.returncode is None:
+                    outcome = await _wait_saved_or_exit(
+                        self.world_saved,
+                        proc,
+                        timeout=save_timeout,
+                    )
+                    if outcome == "saved":
                         self._log.info("[GameServer] World save confirmation received.")
-                    except TimeoutError:
+                    elif outcome == "exited":
+                        self._log.info("[GameServer] Server exited before save log confirmation.")
+                    else:
                         self._log.warning(
                             "[GameServer] Timed out waiting for world save confirmation; "
                             "waiting for process exit."
                         )
 
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=exit_timeout)
+                if proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=exit_timeout)
+                        self._log.info("[GameServer] Server stopped gracefully.")
+                    except TimeoutError:
+                        self._log.warning(
+                            "[GameServer] Graceful shutdown timed out; terminating tree."
+                        )
+                        await anyio.to_thread.run_sync(self.force_kill_sync)
+                else:
                     self._log.info("[GameServer] Server stopped gracefully.")
-                except TimeoutError:
-                    self._log.warning("[GameServer] Graceful shutdown timed out; terminating tree.")
-                    await anyio.to_thread.run_sync(self.force_kill_sync)
         except OSError as exc:
             self._log.error("[GameServer] Shutdown error: %s", exc)
             await anyio.to_thread.run_sync(self.force_kill_sync)
@@ -573,15 +692,23 @@ class GameServerManager:
         stripped = line.strip()
         if not stripped:
             return
-        if any(marker in stripped for marker in _KEY_LOG_MARKERS):
-            self._log.info("[Minecraft] %s", stripped)
+        clean_line = sanitize_terminal_text(stripped, allow_newlines=False).strip()
+        if not clean_line:
+            return
+        if any(marker in clean_line for marker in _KEY_LOG_MARKERS):
+            self._log.info("[Minecraft] %s", clean_line)
         else:
-            self._log.debug("[Minecraft] %s", stripped)
+            self._log.debug("[Minecraft] %s", clean_line)
 
         if self._on_log_line is not None:
-            self._on_log_line(stripped, False)
+            self._on_log_line(clean_line, False)
 
-        clean_line = sanitize_terminal_text(stripped, allow_newlines=False).strip()
+        if self._on_stdout_line is not None:
+            try:
+                self._on_stdout_line(clean_line)
+            except Exception as exc:  # pragma: no cover - isolate callback errors
+                self._log.debug("[GameServer] on_stdout_line callback error: %s", exc)
+
         if (
             "Done" in clean_line
             and "For help, type" in clean_line
@@ -599,15 +726,19 @@ class GameServerManager:
         stripped = line.strip()
         if not stripped:
             return
-        self._log.warning("[Minecraft:stderr] %s", stripped)
+        clean_line = sanitize_terminal_text(stripped, allow_newlines=False).strip()
+        if not clean_line:
+            return
+        self._log.warning("[Minecraft:stderr] %s", clean_line)
         if self._on_log_line is not None:
-            self._on_log_line(stripped, True)
+            self._on_log_line(clean_line, True)
 
 
 __all__ = [
     "CommandValidationError",
     "GameServerManager",
     "build_java_command",
+    "clear_java_verify_cache",
     "is_allowed_jvm_flag",
     "resolve_java_executable",
     "validate_memory_spec",

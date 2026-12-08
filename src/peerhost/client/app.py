@@ -211,7 +211,7 @@ class ClientApp:
         self._standby_manager: StandbyManager | None = standby_manager
 
         self._world_config: WorldSyncConfigResponse | None = None
-        self._world_config_fetched_mono: float = 0.0
+        self._world_config_fetched_mono: float | None = None
         self._world_config_cache_ttl = max(0.0, float(world_config_cache_ttl))
         self._sse_reconnect_base = max(0.01, float(sse_reconnect_base_delay))
         self._sse_reconnect_max = max(self._sse_reconnect_base, float(sse_reconnect_max_delay))
@@ -670,7 +670,7 @@ class ClientApp:
 
     def invalidate_world_config_cache(self) -> None:
         """Force the next :meth:`_refresh_world_config` call to query the Coordinator."""
-        self._world_config_fetched_mono = 0.0
+        self._world_config_fetched_mono = None
 
     async def _refresh_world_config(
         self,
@@ -682,6 +682,7 @@ class ClientApp:
         if (
             not force
             and self._world_config is not None
+            and self._world_config_fetched_mono is not None
             and self._world_config_cache_ttl > 0
             and (now - self._world_config_fetched_mono) < self._world_config_cache_ttl
         ):

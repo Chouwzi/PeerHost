@@ -9,6 +9,7 @@ import hmac
 import json
 import os
 import re
+import sqlite3
 import stat
 import tempfile
 import threading
@@ -29,11 +30,14 @@ from peerhost.shared.paths import (
 HASH_CHUNK_SIZE: int = 65536  # 64 KiB
 DEFAULT_MAX_ZIP_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_ZIP_FILES: int = 10_000
+EMPTY_BLAKE3: str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+BLAKE3_HEX_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 
 _SHA256_ASCII_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _POSIX_TYPE_MASK = 0o170000
 _POSIX_SYMLINK_TYPE = 0o120000
 _ALLOWED_POSIX_TYPES = frozenset({0, stat.S_IFREG, stat.S_IFDIR})
+_SQLITE_PRAGMA_MODE = 0o600
 
 
 def sha256_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
@@ -71,16 +75,85 @@ def verify_sha256(actual: str, expected: str) -> bool:
     return hmac.compare_digest(actual.lower(), expected.lower())
 
 
+def is_valid_blake3(value: str) -> bool:
+    """Return ``True`` if ``value`` is a strict lowercase 64-char ASCII hex BLAKE3 digest.
+
+    Uppercase hex digits are explicitly rejected to prevent case-aliasing across
+    case-insensitive NTFS and case-sensitive POSIX blob shard paths.
+    """
+    if not isinstance(value, str):
+        return False
+    return BLAKE3_HEX_RE.fullmatch(value) is not None
+
+
+def validate_blake3_hex(value: str, *, name: str = "blob_hash") -> str:
+    """Validate and return a strict lowercase 64-character ASCII hex BLAKE3 digest."""
+    if not is_valid_blake3(value):
+        raise ValueError(
+            f"Invalid {name}: expected strict lowercase 64-character hexadecimal BLAKE3 digest."
+        )
+    return value
+
+
+def verify_blake3(actual: str, expected: str) -> bool:
+    """Compare two strict lowercase 64-hex BLAKE3 digests in constant time."""
+    if not is_valid_blake3(actual) or not is_valid_blake3(expected):
+        return False
+    return hmac.compare_digest(actual.encode("ascii"), expected.encode("ascii"))
+
+
+def blake3_bytes(data: bytes | bytearray | memoryview) -> str:
+    """Compute the lowercase 64-hex BLAKE3 digest of an in-memory byte buffer.
+
+    Imports ``blake3`` lazily so minimal ``launcher`` installations remain usable
+    without the native BLAKE3 extension.
+    """
+    try:
+        import blake3
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'blake3' package is required for BLAKE3 hashing. "
+            "Install it via the server/client dependencies ('pip install blake3')."
+        ) from exc
+    return blake3.blake3(data).hexdigest()
+
+
+def blake3_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
+    """Compute the lowercase 64-hex BLAKE3 digest of ``path`` via streaming reads."""
+    if isinstance(chunk_size, bool) or chunk_size <= 0:
+        raise ValueError("chunk_size must be a positive integer.")
+    try:
+        import blake3
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'blake3' package is required for BLAKE3 hashing. "
+            "Install it via the server/client dependencies ('pip install blake3')."
+        ) from exc
+    hasher = blake3.blake3()
+    with path.open("rb") as handle:
+        while chunk := handle.read(chunk_size):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+async def async_blake3_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
+    """Compute the BLAKE3 digest of ``path`` off the active async event loop."""
+    return await anyio.to_thread.run_sync(blake3_file, path, chunk_size)
+
+
 class StatCache:
     """Thread-safe, instance-scoped SHA-256 cache keyed by normalized relative path.
 
     Each entry records ``(mtime_ns, size, sha256)`` and recomputes the digest only
-    when either ``mtime_ns`` or ``size`` changes.
+    when either ``mtime_ns`` or ``size`` changes. Concurrent cache misses for the
+    same relative path are coalesced via a ref-counted per-key single-flight lock
+    so large files (such as freshly uploaded ``.mca`` regions) are hashed once.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[int, int, str]] = {}
+        self._key_locks: dict[str, tuple[threading.Lock, int]] = {}
 
     def get(self, rel_path: str, mtime_ns: int, size: int) -> str | None:
         """Return the cached digest when ``(mtime_ns, size)`` matches, else ``None``."""
@@ -100,9 +173,10 @@ class StatCache:
     def get_or_hash(self, path: Path, rel_path: str, *, chunk_size: int = HASH_CHUNK_SIZE) -> str:
         """Return a cached SHA-256 digest for ``path`` or hash and cache it on miss.
 
-        Hashing runs outside the cache lock so concurrent readers are not blocked.
-        If the file stat changes mid-hash, the digest is returned without caching a
-        potentially torn tuple.
+        Hashing runs outside the global cache lock so concurrent readers of distinct
+        paths proceed in parallel, while concurrent misses for the same ``rel_path``
+        serialize behind a per-key lock (single-flight deduplication). If the file
+        stat changes mid-hash, the digest is returned without caching a torn tuple.
         """
         key = normalize_rel_path(rel_path)
         before = path.stat()
@@ -110,13 +184,39 @@ class StatCache:
             entry = self._entries.get(key)
             if entry is not None and entry[0] == before.st_mtime_ns and entry[1] == before.st_size:
                 return entry[2]
+            existing = self._key_locks.get(key)
+            if existing is None:
+                key_lock = threading.Lock()
+                self._key_locks[key] = (key_lock, 1)
+            else:
+                key_lock, waiters = existing
+                self._key_locks[key] = (key_lock, waiters + 1)
 
-        digest = sha256_file(path, chunk_size=chunk_size)
-        after = path.stat()
-        if after.st_mtime_ns == before.st_mtime_ns and after.st_size == before.st_size:
+        try:
+            with key_lock:
+                before = path.stat()
+                with self._lock:
+                    entry = self._entries.get(key)
+                    if (
+                        entry is not None
+                        and entry[0] == before.st_mtime_ns
+                        and entry[1] == before.st_size
+                    ):
+                        return entry[2]
+
+                digest = sha256_file(path, chunk_size=chunk_size)
+                after = path.stat()
+                if after.st_mtime_ns == before.st_mtime_ns and after.st_size == before.st_size:
+                    with self._lock:
+                        self._entries[key] = (before.st_mtime_ns, before.st_size, digest)
+                return digest
+        finally:
             with self._lock:
-                self._entries[key] = (before.st_mtime_ns, before.st_size, digest)
-        return digest
+                cur_lock, cur_waiters = self._key_locks[key]
+                if cur_waiters <= 1:
+                    del self._key_locks[key]
+                else:
+                    self._key_locks[key] = (cur_lock, cur_waiters - 1)
 
     async def async_get_or_hash(
         self,
@@ -402,21 +502,118 @@ def safe_extract_zip(
     return extracted
 
 
+def _validate_sqlite_int(value: int, *, name: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}.")
+    return value
+
+
+def _tighten_sqlite_permissions(db_path: Path) -> None:
+    """Apply owner-only ``0o600`` POSIX permissions on ``db_path`` and WAL sidecars."""
+    if os.name != "posix":
+        return
+    for candidate in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        with contextlib.suppress(OSError):
+            if candidate.exists() and not candidate.is_symlink():
+                os.chmod(candidate, _SQLITE_PRAGMA_MODE)
+
+
+def open_sqlite_wal(
+    db_path: Path,
+    *,
+    readonly: bool = False,
+    cache_kib: int = 4096,
+    journal_size_limit: int = 16 * 1024 * 1024,
+    busy_timeout_ms: int = 5000,
+    wal_autocheckpoint: int = 1000,
+) -> sqlite3.Connection:
+    """Open a SQLite database configured for WAL concurrency and safe POSIX permissions.
+
+    When ``readonly=False``, creates missing parent directories, pre-creates new DB
+    files with ``0o600`` permissions (``O_NOFOLLOW``), enables ``WAL`` journal mode,
+    ``synchronous=NORMAL``, ``foreign_keys=ON``, ``busy_timeout``, ``cache_size``,
+    ``journal_size_limit``, and ``wal_autocheckpoint``, and tightens ``0o600`` on the
+    database and any ``-wal`` / ``-shm`` sidecar files.
+
+    When ``readonly=True``, opens via a ``?mode=ro`` URI and sets ``query_only=ON``
+    plus read-safe PRAGMAs without mutating the filesystem.
+    """
+    cache_kib = _validate_sqlite_int(cache_kib, name="cache_kib", minimum=1)
+    journal_size_limit = _validate_sqlite_int(
+        journal_size_limit, name="journal_size_limit", minimum=0
+    )
+    busy_timeout_ms = _validate_sqlite_int(busy_timeout_ms, name="busy_timeout_ms", minimum=0)
+    wal_autocheckpoint = _validate_sqlite_int(
+        wal_autocheckpoint, name="wal_autocheckpoint", minimum=0
+    )
+
+    if db_path.is_symlink():
+        raise PathTraversalError(f"Refusing to open symlink SQLite database: {db_path}")
+
+    if readonly:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    else:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(db_path, flags, _SQLITE_PRAGMA_MODE)
+            except FileExistsError:
+                pass
+            else:
+                os.close(fd)
+        conn = sqlite3.connect(db_path, check_same_thread=False)
+
+    try:
+        conn.row_factory = sqlite3.Row
+        if readonly:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute(f"PRAGMA cache_size=-{cache_kib}")
+        else:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute(f"PRAGMA cache_size=-{cache_kib}")
+            conn.execute(f"PRAGMA journal_size_limit={journal_size_limit}")
+            conn.execute(f"PRAGMA wal_autocheckpoint={wal_autocheckpoint}")
+            _tighten_sqlite_permissions(db_path)
+    except BaseException:
+        conn.close()
+        raise
+
+    return conn
+
+
 __all__ = [
+    "BLAKE3_HEX_RE",
     "DEFAULT_MAX_ZIP_BYTES",
     "DEFAULT_MAX_ZIP_FILES",
+    "EMPTY_BLAKE3",
     "HASH_CHUNK_SIZE",
     "StatCache",
+    "async_blake3_file",
     "async_read_json",
     "async_sha256_file",
     "async_write_json",
     "atomic_write_bytes",
     "atomic_write_json",
+    "blake3_bytes",
+    "blake3_file",
+    "is_valid_blake3",
     "is_valid_sha256",
+    "open_sqlite_wal",
     "read_json",
     "safe_extract_zip",
     "sha256_bytes",
     "sha256_file",
     "unlink_quietly",
+    "validate_blake3_hex",
+    "verify_blake3",
     "verify_sha256",
 ]

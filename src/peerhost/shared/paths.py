@@ -7,6 +7,7 @@ resolving outside the anchor directory) without relying on process CWD.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import sys
 import urllib.parse
@@ -37,6 +38,13 @@ _JAVA_VERSION_DIGITS_RE = re.compile(r"^\d{1,3}$")
 _JVM_MEMORY_RE = re.compile(r"^[1-9][0-9]{0,5}[MGmg]$")
 _HOSTNAME_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _MAX_HOSTNAME_LENGTH: int = 253
+
+MCA_FILENAME_RE: re.Pattern[str] = re.compile(r"^r\.(-?\d{1,7})\.(-?\d{1,7})\.mca$", re.ASCII)
+MCC_FILENAME_RE: re.Pattern[str] = re.compile(r"^c\.(-?\d{1,9})\.(-?\d{1,9})\.mcc$", re.ASCII)
+LOOPBACK_ADDRESS_RE: re.Pattern[str] = re.compile(
+    r"^(127\.0\.0\.1|\[::1\]):(\d{4,5})$",
+    re.ASCII,
+)
 
 _ANSI_ESCAPE_RE = re.compile(
     r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
@@ -377,11 +385,130 @@ def sanitize_terminal_text(text: str, *, allow_newlines: bool = False) -> str:
     return _CONTROL_CHAR_RE.sub("", cleaned)
 
 
+def validate_loopback_url(
+    value: str,
+    *,
+    allow_remote: bool = False,
+    name: str = "url",
+) -> str:
+    """Normalize and validate an internal service base URL (loopback-only by default).
+
+    When ``allow_remote=True``, delegates to :func:`validate_server_url` with
+    ``allow_insecure_http=False`` (requiring ``https://`` for non-loopback hosts).
+    When ``allow_remote=False``, accepts ``http://`` or ``https://`` strictly for
+    ``localhost`` (rejecting trailing-dot ``localhost.``), ``127.0.0.1``, and
+    ``[::1]``, rejecting ``0.0.0.0``, RFC1918 addresses, link-local metadata IPs
+    (``169.254.169.254``), IPv4-mapped IPv6 addresses (``::ffff:...``), embedded
+    credentials, query strings, fragments, backslashes, and control characters.
+    """
+    if not isinstance(allow_remote, bool):
+        raise ValueError(f"Invalid {name}: allow_remote must be a boolean.")
+    try:
+        cleaned = validate_server_url(value, allow_insecure_http=False)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {name}: {exc}") from exc
+
+    if allow_remote:
+        return cleaned
+
+    parsed = urllib.parse.urlsplit(cleaned)
+    hostname = (parsed.hostname or "").lower()
+    if hostname.endswith("."):
+        raise ValueError(f"Invalid {name}: trailing-dot hostname {hostname!r} is not allowed.")
+    try:
+        addr = ipaddress.ip_address(hostname)
+    except ValueError:
+        addr = None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        raise ValueError(
+            f"Invalid {name}: IPv4-mapped IPv6 address {hostname!r} is not allowed."
+        )
+    if hostname not in _LOCALHOST_HOSTS:
+        raise ValueError(
+            f"Invalid {name}: host {hostname!r} is not an allowed loopback host "
+            "(allowed: localhost, 127.0.0.1, [::1])."
+        )
+    return cleaned
+
+
+def validate_console_command(value: str, *, max_bytes: int = 512) -> str:
+    """Validate a single-line Minecraft server console or RCON command.
+
+    Rejects non-strings, all C0/C1 control characters (including ``\\x00``, ``\\r``,
+    and ``\\n``) prior to stripping outer spaces, empty/whitespace-only commands,
+    invalid UTF-8 surrogates, and commands exceeding ``max_bytes`` UTF-8 bytes.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+    if not isinstance(value, str):
+        raise ValueError("Console command must be a string.")
+    if _CONTROL_CHAR_RE.search(value):
+        raise ValueError("Console command must not contain control characters or newlines.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Console command must not be empty.")
+    try:
+        encoded = cleaned.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Console command must contain valid UTF-8 characters.") from exc
+    if len(encoded) > max_bytes:
+        raise ValueError(
+            f"Console command exceeds maximum length of {max_bytes} UTF-8 bytes."
+        )
+    return cleaned
+
+
+def validate_mca_name(name: str) -> tuple[int, int]:
+    """Validate a Minecraft Anvil region filename ``r.<rx>.<rz>.mca`` and return ``(rx, rz)``."""
+    if not isinstance(name, str):
+        raise ValueError("Region filename must be a string.")
+    match = MCA_FILENAME_RE.fullmatch(name)
+    if match is None:
+        raise ValueError(f"Invalid Anvil .mca region filename: {name!r}.")
+    return int(match.group(1)), int(match.group(2))
+
+
+def validate_mcc_name(name: str) -> tuple[int, int]:
+    """Validate an external Anvil chunk filename ``c.<cx>.<cz>.mcc`` and return ``(cx, cz)``."""
+    if not isinstance(name, str):
+        raise ValueError("External chunk filename must be a string.")
+    match = MCC_FILENAME_RE.fullmatch(name)
+    if match is None:
+        raise ValueError(f"Invalid Anvil .mcc external chunk filename: {name!r}.")
+    return int(match.group(1)), int(match.group(2))
+
+
+def validate_loopback_address(addr: str) -> tuple[str, int]:
+    """Validate a ``127.0.0.1:<port>`` or ``[::1]:<port>`` endpoint (ports ``1024..65535``).
+
+    Returns ``(host, port)`` with IPv6 brackets stripped (``"127.0.0.1"`` or ``"::1"``)
+    for direct compatibility with socket/asyncio helpers.
+    """
+    if not isinstance(addr, str):
+        raise ValueError("Loopback address must be a string.")
+    match = LOOPBACK_ADDRESS_RE.fullmatch(addr)
+    if match is None:
+        raise ValueError(
+            f"Invalid loopback address {addr!r}; expected '127.0.0.1:<port>' or '[::1]:<port>'."
+        )
+    raw_host, port_str = match.group(1), match.group(2)
+    if port_str.startswith("0"):
+        raise ValueError(f"Invalid loopback address port {port_str!r}: leading zeros not allowed.")
+    port = int(port_str)
+    if not (1024 <= port <= 65535):
+        raise ValueError(f"Loopback address port {port} out of allowed range 1024..65535.")
+    host = "::1" if raw_host == "[::1]" else raw_host
+    return host, port
+
+
 __all__ = [
     "DEFAULT_ALLOWED_JAVA_VERSIONS",
+    "LOOPBACK_ADDRESS_RE",
     "MAX_PATH_SEGMENT_BYTES",
     "MAX_REL_PATH_DEPTH",
     "MAX_REL_PATH_LENGTH",
+    "MCA_FILENAME_RE",
+    "MCC_FILENAME_RE",
     "PathTraversalError",
     "default_repo_root",
     "executable_name",
@@ -389,9 +516,14 @@ __all__ = [
     "normalize_rel_path",
     "resolve_within",
     "sanitize_terminal_text",
+    "validate_console_command",
     "validate_hostname",
     "validate_java_version",
     "validate_jvm_memory",
+    "validate_loopback_address",
+    "validate_loopback_url",
+    "validate_mca_name",
+    "validate_mcc_name",
     "validate_safe_identifier",
     "validate_server_jar",
     "validate_server_url",

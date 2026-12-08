@@ -1158,8 +1158,13 @@ class TestPolicy:
         "blocked_path",
         [
             "plugins/evil.jar",
+            "plugins/evil.jar.disabled",
+            "PLUGINS/EVIL.JAR.DISABLED",
             "mods/evil.jar",
+            "mods/evil.jar.disabled",
+            "plugins/sub/nested.jar.disabled",
             "paper-1.21.jar",
+            "paper-1.21.jar.disabled",
             "app.war",
             "Exploit.class",
             "tool.exe",
@@ -1182,6 +1187,7 @@ class TestPolicy:
         self, blocked_path: str
     ) -> None:
         assert "*.jar" in DEFAULT_RESTRICTED_PATTERNS
+        assert "*.jar.disabled" in DEFAULT_RESTRICTED_PATTERNS
         allowed, reason = DEFAULT_SYNC_POLICY.can_upload(blocked_path)
         assert allowed is False, f"Expected restricted upload blocked for {blocked_path!r}"
         assert reason
@@ -1196,7 +1202,9 @@ class TestPolicy:
             "server.jar",
             "paper-1.21.jar",
             "plugins/allowed.jar",
+            "plugins/allowed.jar.disabled",
             "mods/allowed.jar",
+            "mods/allowed.jar.disabled",
         ):
             assert DEFAULT_SYNC_POLICY.should_include_in_manifest(jar_path) is True
 
@@ -1568,6 +1576,12 @@ class TestProcess:
             "peerhost_lower": "lower-secret",
             "TUNNEL_TOKEN": "tok-1",
             "tunnel_token": "tok-2",
+            "RCON_PASSWORD": "rcon-secret",
+            "rcon_password": "rcon-lower",
+            "FRP_AUTH_TOKEN": "frp-secret",
+            "frp_auth_token": "frp-lower",
+            "RATHOLE_TOKEN": "rathole-secret",
+            "rathole_token": "rathole-lower",
             "JAVA_TOOL_OPTIONS": "-javaagent:evil.jar",
             "_JAVA_OPTIONS": "-Xmx1G",
             "JDK_JAVA_OPTIONS": "--add-opens=x",
@@ -1587,6 +1601,12 @@ class TestProcess:
             "peerhost_lower",
             "TUNNEL_TOKEN",
             "tunnel_token",
+            "RCON_PASSWORD",
+            "rcon_password",
+            "FRP_AUTH_TOKEN",
+            "frp_auth_token",
+            "RATHOLE_TOKEN",
+            "rathole_token",
         ):
             assert stripped not in keep_java
 
@@ -1679,4 +1699,325 @@ class TestProcess:
         assert "old-svc" not in reloaded
         assert reloaded["new-svc"] == new_other
         assert reloaded["reused-name"] == new_reused
+
+
+# ---------------------------------------------------------------------------
+# peerhost.shared.phb1 (CR-15, SEC-29)
+# ---------------------------------------------------------------------------
+
+
+class TestPhb1Codec:
+    def test_header_and_frame_helpers_roundtrip_and_reject_malformed(self) -> None:
+        from peerhost.shared.files import EMPTY_BLAKE3
+        from peerhost.shared.phb1 import (
+            BLOB_FLAG_RAW,
+            PHB1_FRAME_STRUCT,
+            PHB1_HEADER_STRUCT,
+            Phb1FormatError,
+            pack_batch_header,
+            pack_blob_frame,
+            unpack_batch_header,
+            unpack_frame_header,
+        )
+
+        hdr = pack_batch_header()
+        assert hdr == b"PHB1\x01\x00\x00\x00"
+        unpack_batch_header(hdr)
+
+        for bad_hdr in (
+            b"PHB1",
+            hdr + b"\x00",
+            b"NOPE\x01\x00\x00\x00",
+            PHB1_HEADER_STRUCT.pack(b"PHB1", 2, 0, 0),
+            PHB1_HEADER_STRUCT.pack(b"PHB1", 1, 1, 0),
+            PHB1_HEADER_STRUCT.pack(b"PHB1", 1, 0, 1),
+        ):
+            with pytest.raises(Phb1FormatError):
+                unpack_batch_header(bad_hdr)
+
+        frame = pack_blob_frame(EMPTY_BLAKE3, BLOB_FLAG_RAW, b"")
+        assert len(frame) == PHB1_FRAME_STRUCT.size
+        assert unpack_frame_header(frame) == (BLOB_FLAG_RAW, EMPTY_BLAKE3, 0)
+
+        with pytest.raises(Phb1FormatError):
+            pack_blob_frame(EMPTY_BLAKE3.upper(), BLOB_FLAG_RAW, b"")
+        with pytest.raises(Phb1FormatError):
+            pack_blob_frame(EMPTY_BLAKE3, 0x02, b"")
+        with pytest.raises(Phb1FormatError):
+            unpack_frame_header(b"\x00" * 10)
+        with pytest.raises(Phb1FormatError):
+            unpack_frame_header(PHB1_FRAME_STRUCT.pack(0xFF, b"\x00" * 32, 0))
+
+    def test_compress_blob_if_smaller_falls_back_to_raw(self) -> None:
+        from peerhost.shared.phb1 import (
+            BLOB_FLAG_RAW,
+            BLOB_FLAG_ZSTD,
+            compress_blob_if_smaller,
+            decompress_zstd_strict,
+        )
+
+        # Empty input stays raw.
+        assert compress_blob_if_smaller(b"") == (BLOB_FLAG_RAW, b"")
+
+        # Tiny incompressible input stays raw.
+        assert compress_blob_if_smaller(b"hi") == (BLOB_FLAG_RAW, b"hi")
+
+        # High-entropy random bytes that expand under zstd fall back to raw.
+        incompressible = os.urandom(4096)
+        flag_inc, wire_inc = compress_blob_if_smaller(
+            incompressible, max_wire_blob_bytes=len(incompressible)
+        )
+        assert flag_inc == BLOB_FLAG_RAW
+        assert wire_inc == incompressible
+
+        # Compressible input uses zstd when strictly smaller and <= max_wire_blob_bytes.
+        compressible = b"minecraft-anvil-chunk-pattern-" * 200
+        flag_z, wire_z = compress_blob_if_smaller(compressible)
+        assert flag_z == BLOB_FLAG_ZSTD
+        assert len(wire_z) < len(compressible)
+        assert decompress_zstd_strict(wire_z, max_raw_bytes=len(compressible)) == compressible
+
+        # Even if smaller than raw, exceeding max_wire_blob_bytes falls back to raw.
+        flag_cap, wire_cap = compress_blob_if_smaller(
+            compressible, max_wire_blob_bytes=len(wire_z) - 1
+        )
+        assert flag_cap == BLOB_FLAG_RAW
+        assert wire_cap == compressible
+
+    def test_decompress_zstd_strict_rejects_skippable_dict_window_ratio_and_trailing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+        import struct
+        from types import SimpleNamespace
+
+        import zstandard
+
+        import peerhost.shared.phb1 as phb1
+        from peerhost.shared.phb1 import (
+            Phb1FormatError,
+            Phb1TooLargeError,
+            decompress_zstd_strict,
+        )
+
+        cctx = zstandard.ZstdCompressor(level=3)
+        sample = b"peerhost-phb1-payload-" * 100
+        good = cctx.compress(sample)
+        assert decompress_zstd_strict(good, max_raw_bytes=len(sample)) == sample
+
+        # Valid empty frame succeeds even when max_raw_bytes == 0.
+        empty_frame = cctx.compress(b"")
+        assert decompress_zstd_strict(empty_frame, max_raw_bytes=0) == b""
+
+        # Empty wire, truncated magic, invalid magic, and skippable frames (0x184D2A50..5F).
+        skip_low = struct.pack("<II", 0x184D2A50, 4) + b"skip"
+        skip_high = struct.pack("<II", 0x184D2A5F, 0)
+        for bad_wire in (b"", b"\x28\xb5\x2f", b"NOPE1234", skip_low, skip_low + good, skip_high):
+            with pytest.raises(Phb1FormatError):
+                decompress_zstd_strict(bad_wire, max_raw_bytes=1024 * 1024)
+
+        # Trailing junk, concatenated zstd frame, trailing skippable frame, and truncated frame.
+        for bad_trail in (good + b"\x00", good + good, good + skip_low, good[:-2]):
+            with pytest.raises(Phb1FormatError):
+                decompress_zstd_strict(bad_trail, max_raw_bytes=1024 * 1024)
+
+        # Dictionary frame (dict_id != 0) rejected.
+        dict_samples = [b"block-" + bytes([i]) * 64 for i in range(64)]
+        dict_data = zstandard.train_dictionary(1024, dict_samples)
+        dict_comp = zstandard.ZstdCompressor(dict_data=dict_data).compress(sample)
+        with pytest.raises(Phb1FormatError, match="dictionar"):
+            decompress_zstd_strict(dict_comp, max_raw_bytes=len(sample))
+
+        # Window size exceeding max_window_bytes rejected.
+        big_window = zstandard.ZstdCompressor(
+            compression_params=zstandard.ZstdCompressionParameters.from_level(3, window_log=16)
+        ).compress(b"w" * 4096)
+        with pytest.raises(Phb1FormatError, match="window"):
+            decompress_zstd_strict(big_window, max_raw_bytes=8192, max_window_bytes=1024)
+
+        # Known content_size ratio bomb -> Phb1FormatError; size overflow -> Phb1TooLargeError.
+        bomb_raw = b"\x00" * (256 * 1024)
+        bomb_known = cctx.compress(bomb_raw)
+        with pytest.raises(Phb1FormatError, match="ratio"):
+            decompress_zstd_strict(bomb_known, max_raw_bytes=512 * 1024)
+        with pytest.raises(Phb1TooLargeError):
+            decompress_zstd_strict(good, max_raw_bytes=len(sample) - 1)
+
+        # Unknown content_size (write_content_size=False): valid, ratio bomb, and max_raw_bytes cap.
+        def _compress_unknown_size(raw: bytes) -> bytes:
+            buf = io.BytesIO()
+            stream_cctx = zstandard.ZstdCompressor(level=3, write_content_size=False)
+            with stream_cctx.stream_writer(buf, closefd=False) as writer:
+                writer.write(raw)
+            return buf.getvalue()
+
+        unknown_ok = _compress_unknown_size(sample)
+        assert (
+            zstandard.get_frame_parameters(unknown_ok).content_size
+            == zstandard.CONTENTSIZE_UNKNOWN
+        )
+        assert decompress_zstd_strict(unknown_ok, max_raw_bytes=len(sample)) == sample
+
+        unknown_bomb = _compress_unknown_size(bomb_raw)
+        with pytest.raises(Phb1FormatError, match="ratio"):
+            decompress_zstd_strict(unknown_bomb, max_raw_bytes=512 * 1024)
+
+        unknown_over_size = _compress_unknown_size(b"a" * 2048)
+        with pytest.raises(Phb1TooLargeError):
+            decompress_zstd_strict(
+                unknown_over_size,
+                max_raw_bytes=1024,
+                ratio_floor_bytes=65_536,
+            )
+
+        # CONTENTSIZE_ERROR rejected explicitly.
+        fake_err_zstd = SimpleNamespace(
+            ZstdError=zstandard.ZstdError,
+            CONTENTSIZE_ERROR=zstandard.CONTENTSIZE_ERROR,
+            CONTENTSIZE_UNKNOWN=zstandard.CONTENTSIZE_UNKNOWN,
+            get_frame_parameters=lambda _w: SimpleNamespace(
+                dict_id=0,
+                content_size=zstandard.CONTENTSIZE_ERROR,
+                window_size=1024,
+            ),
+        )
+        monkeypatch.setattr(phb1, "_import_zstandard", lambda: fake_err_zstd)
+        with pytest.raises(Phb1FormatError, match="content size"):
+            decompress_zstd_strict(good, max_raw_bytes=len(sample))
+
+        # dobj.flush() tail concatenated and non-empty unconsumed_tail rejected.
+        class _FakeDecompObj:
+            def __init__(self, *, tail: bytes, unconsumed: bytes) -> None:
+                self.eof = True
+                self.unused_data = b""
+                self.unconsumed_tail = unconsumed
+                self._tail = tail
+                self.flushed = False
+
+            def decompress(self, _data: bytes) -> bytes:
+                return b"head-"
+
+            def flush(self) -> bytes:
+                self.flushed = True
+                return self._tail
+
+        fake_obj_ok = _FakeDecompObj(tail=b"tail", unconsumed=b"")
+        fake_zstd_ok = SimpleNamespace(
+            ZstdError=zstandard.ZstdError,
+            CONTENTSIZE_ERROR=zstandard.CONTENTSIZE_ERROR,
+            CONTENTSIZE_UNKNOWN=zstandard.CONTENTSIZE_UNKNOWN,
+            get_frame_parameters=lambda _w: SimpleNamespace(
+                dict_id=0, content_size=9, window_size=1024
+            ),
+            ZstdDecompressor=lambda **_kw: SimpleNamespace(
+                decompressobj=lambda **_dkw: fake_obj_ok
+            ),
+        )
+        monkeypatch.setattr(phb1, "_import_zstandard", lambda: fake_zstd_ok)
+        assert decompress_zstd_strict(good, max_raw_bytes=64) == b"head-tail"
+        assert fake_obj_ok.flushed is True
+
+        fake_obj_tail = _FakeDecompObj(tail=b"", unconsumed=b"\x01")
+        fake_zstd_bad = SimpleNamespace(
+            ZstdError=zstandard.ZstdError,
+            CONTENTSIZE_ERROR=zstandard.CONTENTSIZE_ERROR,
+            CONTENTSIZE_UNKNOWN=zstandard.CONTENTSIZE_UNKNOWN,
+            get_frame_parameters=lambda _w: SimpleNamespace(
+                dict_id=0, content_size=5, window_size=1024
+            ),
+            ZstdDecompressor=lambda **_kw: SimpleNamespace(
+                decompressobj=lambda **_dkw: fake_obj_tail
+            ),
+        )
+        monkeypatch.setattr(phb1, "_import_zstandard", lambda: fake_zstd_bad)
+        with pytest.raises(Phb1FormatError, match="Trailing"):
+            decompress_zstd_strict(good, max_raw_bytes=64)
+
+    def test_encode_decode_batch_ratio_expected_hashes_and_limits(self) -> None:
+        from peerhost.shared.files import blake3_bytes
+        from peerhost.shared.phb1 import (
+            BLOB_FLAG_RAW,
+            BLOB_FLAG_ZSTD,
+            PHB1_FRAME_STRUCT,
+            PHB1_HEADER_STRUCT,
+            Phb1FormatError,
+            Phb1HashMismatchError,
+            Phb1TooLargeError,
+            decode_blob_batch,
+            encode_blob_batch,
+            pack_batch_header,
+            pack_blob_frame,
+        )
+
+        # Empty batch roundtrip.
+        empty = encode_blob_batch([])
+        assert decode_blob_batch(empty) == []
+
+        # Mixed raw, compressible zstd, and incompressible auto-fallback to raw.
+        raw_a = b"plain-raw"
+        raw_b = b"compressible-chunk-" * 200
+        raw_c = os.urandom(512)
+        ha, hb, hc = blake3_bytes(raw_a), blake3_bytes(raw_b), blake3_bytes(raw_c)
+
+        wire = encode_blob_batch(
+            [(ha, raw_a, False), (hb, raw_b, True), (hc, raw_c, True)],
+            max_blob_bytes=len(raw_b),
+        )
+        assert decode_blob_batch(wire, expected_hashes={ha, hb, hc}) == [
+            (ha, raw_a),
+            (hb, raw_b),
+            (hc, raw_c),
+        ]
+
+        # Verify frame flags: raw_a -> RAW, raw_b -> ZSTD, raw_c -> RAW (fallback).
+        off = PHB1_HEADER_STRUCT.size
+        f1, _, l1 = PHB1_FRAME_STRUCT.unpack_from(wire, off)
+        off += PHB1_FRAME_STRUCT.size + l1
+        f2, _, l2 = PHB1_FRAME_STRUCT.unpack_from(wire, off)
+        off += PHB1_FRAME_STRUCT.size + l2
+        f3, _, _ = PHB1_FRAME_STRUCT.unpack_from(wire, off)
+        assert (f1, f2, f3) == (BLOB_FLAG_RAW, BLOB_FLAG_ZSTD, BLOB_FLAG_RAW)
+
+        # expected_hashes rejects unrequested digests BEFORE decompression.
+        unrequested = blake3_bytes(b"unrequested")
+        corrupt_unrequested = pack_batch_header() + pack_blob_frame(
+            unrequested, BLOB_FLAG_ZSTD, b"not-even-zstd"
+        )
+        with pytest.raises(Phb1FormatError, match="requested"):
+            decode_blob_batch(corrupt_unrequested, expected_hashes={ha})
+        with pytest.raises(TypeError):
+            decode_blob_batch(empty, expected_hashes=ha)  # type: ignore[arg-type]
+
+        # Aggregate batch ratio check blocks multi-frame 64 KiB floor bypass (SEC-06).
+        zero_a = b"\x00" * 48_000
+        zero_b = b"\x01" * 48_000
+        hza, hzb = blake3_bytes(zero_a), blake3_bytes(zero_b)
+        floor_bypass_wire = encode_blob_batch([(hza, zero_a, True), (hzb, zero_b, True)])
+        with pytest.raises(Phb1FormatError, match="aggregate expansion"):
+            decode_blob_batch(floor_bypass_wire)
+
+        # Hash mismatch raises Phb1HashMismatchError when verify_hashes=True.
+        bad_hash_wire = encode_blob_batch([(hb, raw_a, False)])
+        with pytest.raises(Phb1HashMismatchError):
+            decode_blob_batch(bad_hash_wire, verify_hashes=True)
+        assert decode_blob_batch(bad_hash_wire, verify_hashes=False) == [(hb, raw_a)]
+
+        # Bounds checks on encode and decode.
+        with pytest.raises(Phb1TooLargeError):
+            encode_blob_batch([(ha, raw_a, False)], max_frames=0)
+        with pytest.raises(Phb1TooLargeError):
+            encode_blob_batch([(ha, raw_a, False)], max_blob_bytes=len(raw_a) - 1)
+        with pytest.raises(Phb1TooLargeError):
+            encode_blob_batch([(ha, raw_a, False)], max_raw_bytes=len(raw_a) - 1)
+        with pytest.raises(Phb1TooLargeError):
+            encode_blob_batch([(ha, raw_a, False)], max_wire_bytes=4)
+        with pytest.raises(Phb1FormatError):
+            decode_blob_batch(wire, max_frames=2)
+        with pytest.raises(Phb1TooLargeError):
+            decode_blob_batch(wire, max_wire_bytes=len(wire) - 1)
+        with pytest.raises(Phb1TooLargeError):
+            decode_blob_batch(wire, max_raw_bytes=len(raw_a))
+        with pytest.raises(Phb1TooLargeError):
+            decode_blob_batch(wire, max_blob_bytes=len(raw_a) - 1)
+
 

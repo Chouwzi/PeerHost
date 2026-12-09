@@ -3055,3 +3055,50 @@ class TestDifferentialReviewServerApiRegressions:
                     app, app.state.session_store, app.state.event_bus, 30
                 )
         assert recorded_sleeps == [30, 5]
+
+    async def test_admin_file_content_string_mtime_ns_precision_roundtrip(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _make_settings(tmp_path, admin_key=TEST_ADMIN_KEY)
+        world = settings.resolved_world_dir
+        world.mkdir(parents=True, exist_ok=True)
+        target = world / "server.properties"
+        target.write_text("motd=before\n", encoding="utf-8")
+
+        app = create_app(settings)
+        async with _open_client(app) as client:
+            csrf = (await _admin_login(client))["csrf_token"]
+            got = await client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                params={"path": "server.properties"},
+            )
+            assert got.status_code == 200
+            body = got.json()
+            assert body["mtime_ns_str"] == str(body["mtime_ns"])
+
+            # Valid exact decimal string succeeds (avoids JS 53-bit Number rounding)
+            saved = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                json={
+                    "path": "server.properties",
+                    "content": "motd=after\n",
+                    "expected_mtime_ns": body["mtime_ns_str"],
+                },
+                headers=_origin_headers(csrf=csrf),
+            )
+            assert saved.status_code == 200
+            saved_body = saved.json()
+            assert saved_body["mtime_ns_str"] == str(saved_body["mtime_ns"])
+
+            # Non-digit string is rejected cleanly with 422
+            bad = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                json={
+                    "path": "server.properties",
+                    "content": "motd=bad\n",
+                    "expected_mtime_ns": "-1",
+                },
+                headers=_origin_headers(csrf=csrf),
+            )
+            assert bad.status_code == 422
+

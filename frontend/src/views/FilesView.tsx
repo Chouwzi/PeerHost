@@ -45,7 +45,7 @@ interface EditorState {
   path: string;
   original: string;
   content: string;
-  mtimeNs: number | null;
+  mtimeNs: string | number | null;
   format: TextFileFormat;
   isNew: boolean;
   saving: boolean;
@@ -280,7 +280,7 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
         path: res.path,
         original: res.content,
         content: res.content,
-        mtimeNs: res.mtime_ns,
+        mtimeNs: res.mtime_ns_str ?? res.mtime_ns,
         format: res.format || guessFormat(res.path),
         isNew: false,
         saving: false,
@@ -321,7 +321,7 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
           ? {
               ...prev,
               original: prev.content,
-              mtimeNs: res.mtime_ns,
+              mtimeNs: res.mtime_ns_str ?? res.mtime_ns,
               isNew: false,
               saving: false,
               serverError: null,

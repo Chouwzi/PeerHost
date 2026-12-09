@@ -1,0 +1,20 @@
+{
+  "name": "peerhost-admin",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "verify": "node scripts/verify-design.mjs",
+    "check": "tsc --noEmit && vite build && node scripts/verify-design.mjs"
+  },
+  "dependencies": {
+    "preact": "^10.26.4"
+  },
+  "devDependencies": {
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5"
+  }
+}

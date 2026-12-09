@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import math
 import os
+import stat
 import tempfile
 import threading
 from collections.abc import AsyncIterable, Awaitable, Callable
@@ -39,8 +41,11 @@ from peerhost.shared.protocol import ManifestFileEntry, WorldManifestResponse
 
 _TEMP_FILE_PREFIX: str = ".ph-"
 _TEMP_FILE_SUFFIX: str = ".tmp"
+_WRITE_BUFFER_BYTES: int = 256 * 1024  # 256 KiB coalesced write buffer
 
+_TreeSignature = tuple[tuple[str, int, int, int, int, bool], ...]
 CommitGuard = Callable[[Callable[[], Any]], Awaitable[Any]]
+_UNSET: Any = object()
 
 
 class WorldStoreError(Exception):
@@ -99,6 +104,65 @@ def _create_sibling_temp_file(target: Path) -> tuple[Path, int]:
     return Path(raw_name), fd
 
 
+def _write_and_hash(handle: BinaryIO, hasher: hashlib._Hash, data: bytes) -> None:
+    """Update SHA-256 digest and write a coalesced buffer in a worker thread."""
+    hasher.update(data)
+    handle.write(data)
+
+
+def _compute_manifest_etag(entries: list[ManifestFileEntry]) -> str:
+    """Compute a deterministic strong quoted ETag for sorted manifest entries."""
+    digest = hashlib.sha256()
+    for entry in entries:
+        digest.update(f"{entry.path}\0{entry.hash}\0{entry.size}\n".encode())
+    return f'"{digest.hexdigest()[:32]}"'
+
+
+def _scan_tree_signature(resolved_root: Path) -> _TreeSignature:
+    """Build a lightweight stat signature across ``resolved_root`` without following symlinks.
+
+    Captures directory and entry metadata (``st_ino``, ``st_size``, ``st_mtime_ns``,
+    ``st_ctime_ns``, ``is_symlink``) so cached manifests detect out-of-band filesystem
+    writes, deletes, overwrites, and symlink replacements immediately.
+    """
+    records: list[tuple[str, int, int, int, int, bool]] = []
+    stack: list[tuple[Path, str]] = [(resolved_root, "")]
+    while stack:
+        current_dir, rel_prefix = stack.pop()
+        try:
+            dir_stat = current_dir.lstat()
+        except OSError:
+            continue
+        records.append(
+            (rel_prefix, dir_stat.st_ino, 0, dir_stat.st_mtime_ns, dir_stat.st_ctime_ns, False)
+        )
+        try:
+            with os.scandir(current_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if _is_temp_upload_name(name):
+                continue
+            rel_name = f"{rel_prefix}/{name}" if rel_prefix else name
+            try:
+                is_link = entry.is_symlink()
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not is_link and stat.S_ISDIR(st.st_mode):
+                if name.casefold() == "meta":
+                    continue
+                stack.append((Path(entry.path), rel_name))
+                continue
+            records.append(
+                (rel_name, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, is_link)
+            )
+    records.sort(key=lambda item: item[0])
+    return tuple(records)
+
+
 class WorldStore:
     """Deep module encapsulating World file persistence, downloads, and manifest scans."""
 
@@ -139,6 +203,11 @@ class WorldStore:
         self._max_world_files = max_world_files
         self._upload_semaphore = asyncio.Semaphore(max_concurrent_uploads)
         self._quota_lock = threading.Lock()
+        self._inflight_bytes: int = 0
+        self._manifest_lock = threading.Lock()
+        self._manifest_cache: (
+            tuple[_TreeSignature | None, SyncPolicy, WorldManifestResponse, str] | None
+        ) = None
 
     @property
     def world_dir(self) -> Path:
@@ -149,6 +218,11 @@ class WorldStore:
     def policy(self) -> SyncPolicy:
         """Active :class:`SyncPolicy` enforced on uploads, downloads, and manifests."""
         return self._policy
+
+    @policy.setter
+    def policy(self, new_policy: SyncPolicy) -> None:
+        self._policy = new_policy
+        self.invalidate_manifest_cache()
 
     @property
     def stat_cache(self) -> StatCache:
@@ -180,6 +254,65 @@ class WorldStore:
         """Optional aggregate file-count quota for files inside ``world_dir``."""
         return self._max_world_files
 
+    @property
+    def quota_lock(self) -> threading.Lock:
+        """Lock serializing quota enforcement and atomic file replacement inside ``world_dir``."""
+        return self._quota_lock
+
+    @property
+    def inflight_bytes(self) -> int:
+        """Current aggregate bytes reserved by in-flight streaming uploads."""
+        with self._quota_lock:
+            return self._inflight_bytes
+
+    def update_limits(
+        self,
+        *,
+        max_upload_bytes: Any = _UNSET,
+        max_world_bytes: Any = _UNSET,
+        max_world_files: Any = _UNSET,
+    ) -> None:
+        """Update runtime upload size and aggregate world quota limits atomically."""
+        if max_upload_bytes is not _UNSET and (
+            isinstance(max_upload_bytes, bool)
+            or not isinstance(max_upload_bytes, int)
+            or max_upload_bytes < 1
+        ):
+            raise ValueError("max_upload_bytes must be at least 1.")
+        if (
+            max_world_bytes is not _UNSET
+            and max_world_bytes is not None
+            and (
+                isinstance(max_world_bytes, bool)
+                or not isinstance(max_world_bytes, int)
+                or max_world_bytes < 1
+            )
+        ):
+            raise ValueError("max_world_bytes must be at least 1 when set.")
+        if (
+            max_world_files is not _UNSET
+            and max_world_files is not None
+            and (
+                isinstance(max_world_files, bool)
+                or not isinstance(max_world_files, int)
+                or max_world_files < 1
+            )
+        ):
+            raise ValueError("max_world_files must be at least 1 when set.")
+
+        with self._quota_lock:
+            if max_upload_bytes is not _UNSET:
+                self._max_upload_bytes = max_upload_bytes
+            if max_world_bytes is not _UNSET:
+                self._max_world_bytes = max_world_bytes
+            if max_world_files is not _UNSET:
+                self._max_world_files = max_world_files
+
+    def invalidate_manifest_cache(self) -> None:
+        """Discard any cached World manifest and ETag."""
+        with self._manifest_lock:
+            self._manifest_cache = None
+
     async def save_stream(
         self,
         relative_path: str,
@@ -190,12 +323,11 @@ class WorldStore:
     ) -> Path:
         """Stream an uploaded file to a sibling temp file, verify SHA-256, and replace atomically.
 
-        Enforces path containment, ``SyncPolicy.can_upload`` (blocking ``meta/*``,
-        host credentials, ``restricted``, ``readonly``, and ``ignored`` paths),
-        upload concurrency limits, per-chunk idle timeout, incremental
-        ``max_upload_bytes`` accounting, optional aggregate world quotas,
-        constant-time SHA-256 checks, and an optional ``commit_guard`` wrapping
-        the final ``os.replace``.
+        Coalesces small stream chunks into 256 KiB buffers and performs both
+        SHA-256 hashing and file writes off the event loop. Verifies the digest
+        in constant time **before** calling ``os.fsync()``, tracks in-flight
+        bytes against ``max_world_bytes``, populates :attr:`stat_cache` on
+        commit, and invalidates the cached manifest.
         """
         cleaned_hash = expected_hash.strip() if isinstance(expected_hash, str) else ""
         if not is_valid_sha256(cleaned_hash):
@@ -218,6 +350,7 @@ class WorldStore:
             raw_fd: int | None = None
             tmp_path: Path | None = None
             handle: BinaryIO | None = None
+            reserved_bytes = 0
             try:
                 created_tmp, fd = await anyio.to_thread.run_sync(
                     _create_sibling_temp_file, target
@@ -232,6 +365,7 @@ class WorldStore:
                 target = self._resolve_upload_target(normalized)
 
                 hasher = hashlib.sha256()
+                pending = bytearray()
                 total_bytes = 0
                 iterator = chunks.__aiter__()
                 while True:
@@ -250,27 +384,51 @@ class WorldStore:
 
                     if not chunk:
                         continue
-                    total_bytes += len(chunk)
-                    if total_bytes > self._max_upload_bytes:
-                        raise PayloadTooLargeError(
-                            f"Upload exceeds maximum allowed size ({self._max_upload_bytes} bytes)."
+                    chunk_len = len(chunk)
+                    total_bytes += chunk_len
+                    with self._quota_lock:
+                        cur_max_upload = self._max_upload_bytes
+                        cur_max_world = self._max_world_bytes
+                        if total_bytes > cur_max_upload:
+                            raise PayloadTooLargeError(
+                                f"Upload exceeds maximum allowed size ({cur_max_upload} bytes)."
+                            )
+                        if cur_max_world is not None:
+                            if (
+                                total_bytes > cur_max_world
+                                or (self._inflight_bytes + chunk_len) > cur_max_world
+                            ):
+                                raise StorageQuotaExceededError(
+                                    "Upload exceeds configured world storage quota "
+                                    f"({cur_max_world} bytes)."
+                                )
+                            self._inflight_bytes += chunk_len
+                            reserved_bytes += chunk_len
+                    pending.extend(chunk)
+                    if len(pending) >= _WRITE_BUFFER_BYTES:
+                        batch = bytes(pending)
+                        pending.clear()
+                        await anyio.to_thread.run_sync(
+                            _write_and_hash, stream_handle, hasher, batch
                         )
-                    if self._max_world_bytes is not None and total_bytes > self._max_world_bytes:
-                        raise StorageQuotaExceededError(
-                            f"Upload exceeds configured world storage quota "
-                            f"({self._max_world_bytes} bytes)."
-                        )
-                    hasher.update(chunk)
-                    await anyio.to_thread.run_sync(stream_handle.write, chunk)
 
-                await anyio.to_thread.run_sync(self._flush_and_close, stream_handle)
-                handle = None
+                if pending:
+                    batch = bytes(pending)
+                    pending.clear()
+                    await anyio.to_thread.run_sync(
+                        _write_and_hash, stream_handle, hasher, batch
+                    )
 
+                # Verify SHA-256 BEFORE invoking os.fsync() so mismatched uploads
+                # avoid wasted synchronous disk flushes.
                 actual_hash = hasher.hexdigest()
                 if not verify_sha256(actual_hash, cleaned_hash):
                     raise IntegrityMismatchError(
                         "Integrity mismatch: uploaded content does not match X-File-Hash."
                     )
+
+                await anyio.to_thread.run_sync(self._flush_and_close, stream_handle)
+                handle = None
 
                 def _commit() -> Path:
                     with self._quota_lock:
@@ -282,6 +440,18 @@ class WorldStore:
                             raise PathConflictError(
                                 "Upload path conflicts with an existing file or directory."
                             ) from exc
+                        try:
+                            committed_stat = final_target.stat()
+                        except OSError:
+                            self._stat_cache.invalidate(normalized)
+                        else:
+                            self._stat_cache.set(
+                                normalized,
+                                committed_stat.st_mtime_ns,
+                                committed_stat.st_size,
+                                actual_hash,
+                            )
+                        self.invalidate_manifest_cache()
                         return final_target
 
                 if commit_guard is not None:
@@ -301,9 +471,61 @@ class WorldStore:
                     if tmp_path is not None:
                         await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
                 raise
+            finally:
+                if reserved_bytes > 0:
+                    with self._quota_lock:
+                        self._inflight_bytes = max(0, self._inflight_bytes - reserved_bytes)
 
-        self._stat_cache.invalidate(normalized)
         return target
+
+    async def delete_file(
+        self,
+        relative_path: str,
+        *,
+        commit_guard: CommitGuard | None = None,
+    ) -> bool:
+        """Delete a single World file allowed by :meth:`SyncPolicy.can_upload`.
+
+        Rejects traversal paths, symlinks, directories, ``meta/*``, host
+        credentials, ``restricted``, ``readonly``, and ``ignored`` paths.
+        Returns ``True`` if the file was deleted or ``False`` if it did not exist.
+        """
+        try:
+            normalized = normalize_rel_path(relative_path)
+        except PathTraversalError as exc:
+            raise InvalidWorldPathError("Invalid file path.") from exc
+
+        allowed, reason = self._policy.can_upload(normalized)
+        if not allowed:
+            raise PolicyViolationError(reason or "Delete blocked by server policy.")
+
+        self._resolve_upload_target(normalized)
+
+        def _delete() -> bool:
+            with self._quota_lock:
+                target = self._resolve_upload_target(normalized)
+                try:
+                    st = target.lstat()
+                except FileNotFoundError:
+                    return False
+                except OSError as exc:
+                    raise InvalidWorldPathError("Unable to inspect target path.") from exc
+                if stat.S_ISLNK(st.st_mode):
+                    raise PolicyViolationError("Symlinks are not permitted in world storage.")
+                if stat.S_ISDIR(st.st_mode):
+                    raise InvalidWorldPathError("Target path refers to a directory.")
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    return False
+                self._stat_cache.invalidate(normalized)
+                self.invalidate_manifest_cache()
+                return True
+
+        if commit_guard is not None:
+            result = await commit_guard(_delete)
+            return bool(result)
+        return await anyio.to_thread.run_sync(_delete)
 
     def _enforce_world_quotas_locked(self, target: Path, incoming_bytes: int) -> None:
         if self._max_world_bytes is None and self._max_world_files is None:
@@ -413,14 +635,7 @@ class WorldStore:
         finally:
             handle.close()
 
-    def open_download(self, relative_path: str) -> tuple[Path, int]:
-        """Validate ``relative_path`` for download and return ``(resolved_path, size_bytes)``.
-
-        Rejects traversal paths, symlinks (both escaping and in-tree), ``meta/*``
-        paths, host tunnel credentials, ``ignored`` files (via the same
-        :meth:`SyncPolicy.should_include_in_manifest` predicate used for
-        manifests), missing files, and directories.
-        """
+    def _validate_download_target(self, relative_path: str) -> Path:
         try:
             normalized = normalize_rel_path(relative_path)
         except PathTraversalError as exc:
@@ -440,6 +655,17 @@ class WorldStore:
             resolved_root, normalized
         ):
             raise PolicyViolationError("Access denied.")
+        return target
+
+    def open_download(self, relative_path: str) -> tuple[Path, int]:
+        """Validate ``relative_path`` for download and return ``(resolved_path, size_bytes)``.
+
+        Rejects traversal paths, symlinks (both escaping and in-tree), ``meta/*``
+        paths, host tunnel credentials, ``ignored`` files (via the same
+        :meth:`SyncPolicy.should_include_in_manifest` predicate used for
+        manifests), missing files, and directories.
+        """
+        target = self._validate_download_target(relative_path)
 
         if not target.is_file():
             raise WorldFileNotFoundError("File not found.")
@@ -451,16 +677,88 @@ class WorldStore:
 
         return target, size
 
+    async def open_download_handle(self, relative_path: str) -> tuple[int, int]:
+        """Open a validated World file descriptor with ``O_NOFOLLOW`` off the event loop.
+
+        Returns ``(fd, size_bytes)`` obtained via ``os.fstat(fd)`` so callers
+        can stream directly from the pinned descriptor without stat/open TOCTOU.
+        Caller owns closing ``fd``.
+        """
+        return await anyio.to_thread.run_sync(self._open_download_handle_sync, relative_path)
+
+    def _open_download_handle_sync(self, relative_path: str) -> tuple[int, int]:
+        target = self._validate_download_target(relative_path)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise PolicyViolationError("Access denied.") from exc
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EISDIR):
+                raise WorldFileNotFoundError("File not found.") from exc
+            raise WorldFileNotFoundError("File not found.") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise WorldFileNotFoundError("File not found.")
+            return fd, st.st_size
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+
+    async def build_manifest_with_etag(self) -> tuple[WorldManifestResponse, str]:
+        """Return ``(manifest, etag)`` using a cache guarded by a live tree signature."""
+        return await anyio.to_thread.run_sync(self._build_manifest_with_etag_sync)
+
     async def build_manifest(self) -> WorldManifestResponse:
         """Scan ``world_dir`` off the event loop and return a deterministically sorted manifest."""
-        return await anyio.to_thread.run_sync(self._build_manifest_sync)
+        manifest, _ = await self.build_manifest_with_etag()
+        return manifest
 
-    def _build_manifest_sync(self) -> WorldManifestResponse:
+    def _build_manifest_with_etag_sync(self) -> tuple[WorldManifestResponse, str]:
+        policy = self._policy
         if not self._world_dir.is_dir():
+            with self._manifest_lock:
+                cached = self._manifest_cache
+                if cached is not None and cached[0] is None and cached[1] is policy:
+                    return cached[2], cached[3]
             self._stat_cache.clear()
-            return WorldManifestResponse(files=[], total_files=0, total_size=0)
+            empty = WorldManifestResponse(files=[], total_files=0, total_size=0)
+            etag = _compute_manifest_etag([])
+            with self._manifest_lock:
+                self._manifest_cache = (None, policy, empty, etag)
+            return empty, etag
 
         resolved_root = self._world_dir.resolve()
+        signature = _scan_tree_signature(resolved_root)
+        with self._manifest_lock:
+            cached = self._manifest_cache
+            if cached is not None and cached[0] == signature and cached[1] is policy:
+                return cached[2], cached[3]
+
+        manifest = self._build_manifest_sync(resolved_root=resolved_root, policy=policy)
+        etag = _compute_manifest_etag(manifest.files)
+        # Re-read signature only if we want strict race safety; caching under the
+        # pre-scan signature ensures any concurrent mutation mismatches on next call.
+        with self._manifest_lock:
+            self._manifest_cache = (signature, policy, manifest, etag)
+        return manifest, etag
+
+    def _build_manifest_sync(
+        self,
+        *,
+        resolved_root: Path | None = None,
+        policy: SyncPolicy | None = None,
+    ) -> WorldManifestResponse:
+        active_policy = policy if policy is not None else self._policy
+        if resolved_root is None:
+            if not self._world_dir.is_dir():
+                self._stat_cache.clear()
+                return WorldManifestResponse(files=[], total_files=0, total_size=0)
+            resolved_root = self._world_dir.resolve()
+
         entries: list[ManifestFileEntry] = []
         seen_paths: list[str] = []
 
@@ -486,13 +784,13 @@ class WorldStore:
                     normalized = normalize_rel_path(rel_path)
                     if has_symlink_component(resolved_root, normalized):
                         continue
-                    if not self._policy.should_include_in_manifest(normalized):
+                    if not active_policy.should_include_in_manifest(normalized):
                         continue
                     resolved_file = resolve_within(resolved_root, normalized)
                     resolved_rel = normalize_rel_path(
                         resolved_file.relative_to(resolved_root).as_posix()
                     )
-                    if not self._policy.should_include_in_manifest(resolved_rel):
+                    if not active_policy.should_include_in_manifest(resolved_rel):
                         continue
                     if resolved_file.is_symlink() or not resolved_file.is_file():
                         continue

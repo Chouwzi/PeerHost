@@ -1,0 +1,7 @@
+name: PeerHostStandby
+version: 3.0.0
+api-version: '1.21'
+main: io.peerhost.standby.PeerHostStandbyPlugin
+load: STARTUP
+description: Hardened loopback HMAC hot-standby world loader for PeerHost v3
+author: PeerHost

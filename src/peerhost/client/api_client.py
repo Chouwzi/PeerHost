@@ -8,12 +8,19 @@ an in-memory adapter without touching the network.
 from __future__ import annotations
 
 import contextlib
+import email.utils
+import importlib.util
 import inspect
 import logging
+import math
 import os
 import re
 import stat
-from collections.abc import AsyncIterator, Callable
+import time
+from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
+from datetime import UTC
 from pathlib import Path
 from types import TracebackType
 from typing import Any, BinaryIO, Protocol, TypeVar, runtime_checkable
@@ -28,21 +35,60 @@ from peerhost.client.config import (
     ClientSettings,
     validate_server_url,
 )
-from peerhost.shared.files import HASH_CHUNK_SIZE, atomic_write_bytes, unlink_quietly
-from peerhost.shared.paths import sanitize_terminal_text
+from peerhost.shared import phb1 as _phb1
+from peerhost.shared.files import (
+    HASH_CHUNK_SIZE,
+    atomic_write_bytes,
+    unlink_quietly,
+)
+from peerhost.shared.paths import sanitize_terminal_text, validate_safe_identifier
+from peerhost.shared.phb1 import (
+    DEFAULT_MAX_BATCH_RAW_BYTES,
+    DEFAULT_MAX_BATCH_WIRE_BYTES,
+    MAX_PHB1_BLOB_BYTES,
+    MAX_PHB1_FRAMES,
+    PHB1_FRAME_STRUCT,
+    PHB1_HEADER_STRUCT,
+)
+from peerhost.shared.phb1 import (
+    ZSTD_MAX_EXPANSION_RATIO as PHB1_ZSTD_MAX_RATIO,
+)
+from peerhost.shared.phb1 import (
+    ZSTD_MAX_WINDOW_BYTES as _MAX_ZSTD_WINDOW_BYTES,
+)
+from peerhost.shared.phb1 import (
+    ZSTD_RATIO_FLOOR_BYTES as PHB1_ZSTD_RATIO_FLOOR_BYTES,
+)
 from peerhost.shared.protocol import (
     API_KEY_HEADER,
+    BLOB_BATCH_CONTENT_TYPE,
+    EPOCH_HEADER,
     FILE_HASH_HEADER,
+    NODE_ID_HEADER,
+    ROUTE_WORLD_BLOBS_BATCH,
+    ROUTE_WORLD_BLOBS_FETCH,
+    ROUTE_WORLD_BLOBS_MISSING,
     ROUTE_WORLD_CONFIG,
+    ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
     ROUTE_WORLD_MANIFEST,
     ROUTE_WORLD_SESSION,
     ROUTE_WORLD_SESSION_HEARTBEAT,
+    ROUTE_WORLD_SNAPSHOTS,
+    BlobBatchUploadResponse,
+    BlobsFetchRequest,
+    BlobsMissingRequest,
+    BlobsMissingResponse,
     FileUploadResponse,
+    HandoffRequest,
+    HandoffStateResponse,
     SessionClaimResponse,
     SessionCreate,
     SessionHeartbeatResponse,
     SessionStatusResponse,
+    SnapshotCommitRequest,
+    SnapshotDetailResponse,
+    SnapshotSummary,
     WorldManifestResponse,
     WorldSyncConfigResponse,
     encode_url_path,
@@ -53,10 +99,21 @@ logger = logging.getLogger(__name__)
 _MAX_ERROR_DETAIL_CHARS = 300
 _MAX_ERROR_BODY_BYTES = 8192
 _DEFAULT_MAX_CONTROL_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB
+_DEFAULT_MAX_SSE_EVENT_BYTES = 1 * 1024 * 1024  # 1 MiB
+_MAX_SSE_LINE_BYTES = 256 * 1024  # 256 KiB
 _MAX_SESSION_TOKEN_BYTES = 16384  # 16 KiB
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 DownloadSink = BinaryIO | Callable[[bytes], Any]
+
+
+@dataclass(frozen=True, slots=True)
+class SseEvent:
+    """Single Server-Sent Event frame emitted by ``GET /world/events``."""
+
+    id: str | None
+    event: str
+    data: str
 
 
 class CoordinatorError(Exception):
@@ -87,8 +144,36 @@ class ConflictError(CoordinatorError):
     """Raised on HTTP 409 when another Host already holds the active Lease Lock."""
 
 
+class EpochStaleError(ConflictError):
+    """Raised on HTTP 409 when a fenced Host epoch fails verification (``EPOCH_STALE``)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = 409,
+        current_epoch: int = 0,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.current_epoch = current_epoch
+
+
 class PayloadTooLargeError(CoordinatorError):
     """Raised on HTTP 413 or when a streamed response exceeds configured byte limits."""
+
+
+class RateLimitedError(CoordinatorError):
+    """Raised on HTTP 429 when the Coordinator rate-limits a request."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = 429,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.retry_after = retry_after
 
 
 class ServerError(CoordinatorError):
@@ -96,7 +181,7 @@ class ServerError(CoordinatorError):
 
 
 class NetworkError(CoordinatorError):
-    """Raised on transport, connection, protocol, or timeout failures."""
+    """Raised on transport, connection, protocol, timeout, or HTTP 408 failures."""
 
 
 @runtime_checkable
@@ -166,6 +251,87 @@ class CoordinatorPort(Protocol):
         ...
 
 
+@runtime_checkable
+class DeltaCoordinatorPort(CoordinatorPort, Protocol):
+    """Extended Coordinator seam for v3 Anvil delta sync, snapshots, and SSE events."""
+
+    async def delete_world_file(
+        self,
+        relative_path: str,
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> None:
+        """Delete a single World file under the active Host Lease Lock."""
+        ...
+
+    async def find_missing_blobs(
+        self,
+        hashes: Sequence[str],
+        token: str,
+    ) -> BlobsMissingResponse:
+        """Query which lowercase 64-hex BLAKE3 blobs are absent on the Coordinator."""
+        ...
+
+    async def upload_blob_batch(
+        self,
+        items: Iterable[tuple[str, bytes, bool]],
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> BlobBatchUploadResponse:
+        """Encode and upload a ``PHB1`` binary blob batch."""
+        ...
+
+    async def fetch_blob_batch(
+        self,
+        hashes: Sequence[str],
+        *,
+        zstd_hashes: Sequence[str] = (),
+        token: str | None = None,
+    ) -> dict[str, bytes]:
+        """Fetch and verify a ``PHB1`` binary blob batch mapped by BLAKE3 hash."""
+        ...
+
+    async def commit_snapshot(
+        self,
+        request: SnapshotCommitRequest,
+        token: str,
+    ) -> SnapshotSummary:
+        """Atomically commit a new immutable World Snapshot revision."""
+        ...
+
+    async def get_snapshot(
+        self,
+        rev: int | None = None,
+        *,
+        if_none_match: str | None = None,
+        token: str | None = None,
+    ) -> tuple[SnapshotDetailResponse | None, str | None]:
+        """Fetch snapshot ``rev`` (or ``latest``) with optional ``ETag`` / ``304`` handling."""
+        ...
+
+    async def download_cold_archive(
+        self,
+        dest: DownloadSink,
+        *,
+        rev: int | None = None,
+        token: str | None = None,
+        max_bytes: int | None = None,
+    ) -> int:
+        """Stream a ``zstd`` tar cold-clone archive for ``rev`` (or ``latest``) into ``dest``."""
+        ...
+
+    def stream_events(
+        self,
+        *,
+        last_event_id: int | str | None = None,
+        token: str | None = None,
+    ) -> AsyncIterator[SseEvent]:
+        """Stream Server-Sent Events from ``GET /world/events``."""
+        ...
+
+
 class SessionStoreFile:
     """Atomic, owner-only (``0o600``) storage for the active Host session JWT.
 
@@ -189,6 +355,7 @@ class SessionStoreFile:
                 return None
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(self._path, flags)
+            transferred = False
             try:
                 file_stat = os.fstat(fd)
                 if not stat.S_ISREG(file_stat.st_mode):
@@ -198,10 +365,11 @@ class SessionStoreFile:
                     self._log.warning("[Session] Session token file exceeds maximum size.")
                     return None
                 handle = os.fdopen(fd, "rb")
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                raise
+                transferred = True
+            finally:
+                if not transferred:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
             with handle:
                 raw_bytes = handle.read(_MAX_SESSION_TOKEN_BYTES + 1)
         except FileNotFoundError:
@@ -362,6 +530,70 @@ def _extract_error_detail(response: httpx.Response) -> str:
     return cleaned[:_MAX_ERROR_DETAIL_CHARS] if cleaned else f"HTTP {response.status_code}"
 
 
+def _is_h2_available() -> bool:
+    """Return ``True`` when the optional ``h2`` package is installed for HTTP/2."""
+    return importlib.util.find_spec("h2") is not None
+
+
+def _validate_epoch(epoch: int, *, name: str = "expected_epoch") -> int:
+    if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return epoch
+
+
+def _validate_rev(rev: int) -> int:
+    if isinstance(rev, bool) or not isinstance(rev, int) or rev < 0:
+        raise ValueError("Snapshot revision 'rev' must be a non-negative integer.")
+    return rev
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header (delta-seconds or IMF-fixdate) into seconds."""
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        seconds = float(cleaned)
+    except ValueError:
+        pass
+    else:
+        if math.isfinite(seconds) and seconds >= 0.0:
+            return seconds
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(cleaned)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return max(0.0, dt.timestamp() - time.time())
+
+
+def _extract_epoch_stale(response: httpx.Response) -> int | None:
+    """Return ``current_epoch`` if an HTTP 409 JSON body signals ``EPOCH_STALE``."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    candidate: dict[str, Any] | None = None
+    if payload.get("code") == "EPOCH_STALE":
+        candidate = payload
+    elif isinstance(payload.get("detail"), dict) and payload["detail"].get("code") == "EPOCH_STALE":
+        candidate = payload["detail"]
+    if candidate is None:
+        return None
+    raw_epoch = candidate.get("current_epoch", 0)
+    if isinstance(raw_epoch, bool) or not isinstance(raw_epoch, int) or raw_epoch < 0:
+        return 0
+    return raw_epoch
+
+
 def _raise_for_status(response: httpx.Response, *, action: str) -> None:
     """Map non-success HTTP status codes explicitly to domain exceptions."""
     code = response.status_code
@@ -376,13 +608,128 @@ def _raise_for_status(response: httpx.Response, *, action: str) -> None:
         raise ForbiddenError(message, status_code=code)
     if code == 404:
         raise NotFoundError(message, status_code=code)
+    if code == 408:
+        raise NetworkError(message, status_code=code)
     if code == 409:
+        stale_epoch = _extract_epoch_stale(response)
+        if stale_epoch is not None:
+            raise EpochStaleError(message, status_code=code, current_epoch=stale_epoch)
         raise ConflictError(message, status_code=code)
     if code == 413:
         raise PayloadTooLargeError(message, status_code=code)
+    if code == 429:
+        retry_after = _parse_retry_after(response.headers.get("retry-after"))
+        raise RateLimitedError(message, status_code=code, retry_after=retry_after)
     if 500 <= code <= 599:
         raise ServerError(message, status_code=code)
     raise CoordinatorError(message, status_code=code)
+
+
+def _raise_zstd_limit_error(*, ratio_cap: int, size_cap: int, wire_len: int) -> None:
+    if ratio_cap <= size_cap:
+        raise IntegrityError(
+            f"PHB1 zstd frame exceeded decompression ratio guard "
+            f"(max {ratio_cap} bytes for {wire_len}-byte wire payload)."
+        )
+    raise PayloadTooLargeError(
+        f"PHB1 zstd frame exceeded raw size cap ({size_cap} bytes)."
+    )
+
+
+def _decompress_zstd_strict(wire: bytes, *, ratio_cap: int, size_cap: int) -> bytes:
+    """Decompress exactly one zstd frame with strict size, ratio, and zero-junk guards."""
+    if not wire:
+        raise IntegrityError("PHB1 zstd frame payload must not be empty.")
+    if ratio_cap < 0 or size_cap < 0:
+        _raise_zstd_limit_error(ratio_cap=ratio_cap, size_cap=size_cap, wire_len=len(wire))
+    try:
+        return _phb1.decompress_zstd_strict(
+            wire,
+            max_raw_bytes=min(ratio_cap, size_cap),
+            max_window_bytes=_MAX_ZSTD_WINDOW_BYTES,
+            ratio_floor_bytes=ratio_cap,
+            max_ratio=1,
+        )
+    except _phb1.Phb1TooLargeError as exc:
+        if ratio_cap <= size_cap:
+            raise IntegrityError(
+                f"PHB1 zstd frame exceeded decompression ratio guard "
+                f"(max {ratio_cap} bytes for {len(wire)}-byte wire payload)."
+            ) from exc
+        raise PayloadTooLargeError(str(exc)) from exc
+    except _phb1.Phb1Error as exc:
+        raise IntegrityError(str(exc)) from exc
+
+
+def encode_blob_batch(
+    items: Iterable[tuple[str, bytes, bool]],
+    *,
+    max_wire_bytes: int = DEFAULT_MAX_BATCH_WIRE_BYTES,
+    max_raw_bytes: int = DEFAULT_MAX_BATCH_RAW_BYTES,
+    max_blob_bytes: int = MAX_PHB1_BLOB_BYTES,
+    max_frames: int = MAX_PHB1_FRAMES,
+    zstd_level: int = 3,
+) -> bytes:
+    """Encode ``(blake3_hex, raw_bytes, compress_zstd)`` entries into a ``PHB1`` stream.
+
+    Delegates to :func:`peerhost.shared.phb1.encode_blob_batch`, falling back to
+    raw frames whenever zstd does not strictly shrink the payload or exceeds
+    ``max_blob_bytes``.
+    """
+    _validate_positive_limit(max_wire_bytes, name="max_wire_bytes")
+    _validate_positive_limit(max_raw_bytes, name="max_raw_bytes")
+    _validate_positive_limit(max_blob_bytes, name="max_blob_bytes")
+    _validate_positive_limit(max_frames, name="max_frames")
+    try:
+        return _phb1.encode_blob_batch(
+            items,
+            zstd_level=zstd_level,
+            max_frames=max_frames,
+            max_blob_bytes=max_blob_bytes,
+            max_wire_bytes=max_wire_bytes,
+            max_raw_bytes=max_raw_bytes,
+        )
+    except _phb1.Phb1TooLargeError as exc:
+        raise PayloadTooLargeError(str(exc)) from exc
+
+
+def decode_blob_batch(
+    data: bytes | bytearray | memoryview,
+    *,
+    verify_hashes: bool = True,
+    max_wire_bytes: int = DEFAULT_MAX_BATCH_WIRE_BYTES,
+    max_raw_bytes: int = DEFAULT_MAX_BATCH_RAW_BYTES,
+    max_blob_bytes: int = MAX_PHB1_BLOB_BYTES,
+    max_frames: int = MAX_PHB1_FRAMES,
+    expected_hashes: AbstractSet[str] | None = None,
+) -> list[tuple[str, bytes]]:
+    """Decode and strictly verify a ``PHB1`` binary blob batch stream.
+
+    Delegates to :func:`peerhost.shared.phb1.decode_blob_batch` and maps framing,
+    zstd ratio/magic/dictionary/trailing, unexpected-digest, and BLAKE3 errors to
+    :class:`IntegrityError`, and size-limit errors to :class:`PayloadTooLargeError`.
+    """
+    _validate_positive_limit(max_wire_bytes, name="max_wire_bytes")
+    _validate_positive_limit(max_raw_bytes, name="max_raw_bytes")
+    _validate_positive_limit(max_blob_bytes, name="max_blob_bytes")
+    _validate_positive_limit(max_frames, name="max_frames")
+    try:
+        return _phb1.decode_blob_batch(
+            data,
+            verify_hashes=verify_hashes,
+            max_frames=max_frames,
+            max_blob_bytes=max_blob_bytes,
+            max_wire_bytes=max_wire_bytes,
+            max_raw_bytes=max_raw_bytes,
+            max_window_bytes=_MAX_ZSTD_WINDOW_BYTES,
+            ratio_floor_bytes=PHB1_ZSTD_RATIO_FLOOR_BYTES,
+            max_ratio=PHB1_ZSTD_MAX_RATIO,
+            expected_hashes=expected_hashes,
+        )
+    except _phb1.Phb1TooLargeError as exc:
+        raise PayloadTooLargeError(str(exc)) from exc
+    except _phb1.Phb1Error as exc:
+        raise IntegrityError(str(exc)) from exc
 
 
 _ModelT = TypeVar("_ModelT")
@@ -421,32 +768,135 @@ def _validate_positive_limit(value: int, *, name: str) -> int:
     return value
 
 
+async def _iter_bounded_sse_lines(
+    response: httpx.Response,
+    *,
+    max_line_bytes: int,
+    action: str,
+) -> AsyncIterator[str]:
+    """Yield UTF-8 SSE lines from ``response`` while enforcing ``max_line_bytes`` per line."""
+    buf = bytearray()
+    pending_cr = False
+    first_line = True
+    chunk_size = min(HASH_CHUNK_SIZE, max(1, max_line_bytes))
+    async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+        if not chunk:
+            continue
+        pos = 0
+        chunk_len = len(chunk)
+        if pending_cr:
+            pending_cr = False
+            if chunk[0] == 10:  # '\n' following trailing '\r'
+                pos = 1
+        while pos < chunk_len:
+            lf_idx = chunk.find(b"\n", pos)
+            cr_idx = chunk.find(b"\r", pos)
+            if lf_idx == -1 and cr_idx == -1:
+                remaining = chunk_len - pos
+                if len(buf) + remaining > max_line_bytes:
+                    raise PayloadTooLargeError(
+                        f"{action} line exceeded max_line_bytes ({max_line_bytes}).",
+                        status_code=response.status_code,
+                    )
+                buf.extend(chunk[pos:])
+                break
+            if lf_idx == -1:
+                idx = cr_idx
+            elif cr_idx == -1:
+                idx = lf_idx
+            else:
+                idx = min(lf_idx, cr_idx)
+            seg_len = idx - pos
+            if len(buf) + seg_len > max_line_bytes:
+                raise PayloadTooLargeError(
+                    f"{action} line exceeded max_line_bytes ({max_line_bytes}).",
+                    status_code=response.status_code,
+                )
+            if buf:
+                buf.extend(chunk[pos:idx])
+                raw_line = bytes(buf)
+                buf.clear()
+            else:
+                raw_line = chunk[pos:idx]
+            text = raw_line.decode("utf-8", errors="replace")
+            if first_line:
+                first_line = False
+                if text.startswith("\ufeff"):
+                    text = text[1:]
+            yield text
+            if chunk[idx] == 13:  # '\r'
+                if idx + 1 < chunk_len and chunk[idx + 1] == 10:
+                    pos = idx + 2
+                elif idx + 1 == chunk_len:
+                    pending_cr = True
+                    pos = idx + 1
+                else:
+                    pos = idx + 1
+            else:
+                pos = idx + 1
+    if buf:
+        text = bytes(buf).decode("utf-8", errors="replace")
+        if first_line and text.startswith("\ufeff"):
+            text = text[1:]
+        yield text
+
+
 class HttpxCoordinatorAdapter:
-    """Production :class:`CoordinatorPort` backed by a single pooled ``httpx.AsyncClient``."""
+    """Production :class:`DeltaCoordinatorPort` backed by a pooled ``httpx.AsyncClient``."""
 
     def __init__(
         self,
         server_url: str,
         *,
         api_key: str = "",
+        node_id: str | None = None,
         request_timeout: float = 30.0,
         transfer_timeout: float = 300.0,
         allow_insecure_http: bool = False,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
         max_manifest_bytes: int = DEFAULT_MAX_MANIFEST_BYTES,
+        use_http2: bool = True,
+        keepalive_expiry_seconds: float = 60.0,
+        max_connections: int = 100,
+        max_keepalive_connections: int = 20,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = validate_server_url(server_url, allow_insecure_http=allow_insecure_http)
         self._api_key = api_key.strip()
         if _CONTROL_CHAR_RE.search(self._api_key):
             raise ValueError("api_key must not contain control characters.")
+        self._node_id: str | None = None
+        if node_id is not None:
+            if not isinstance(node_id, str):
+                raise ValueError("node_id must be a string.")
+            cleaned_node_id = node_id.strip()
+            if cleaned_node_id:
+                self._node_id = validate_safe_identifier(cleaned_node_id, name="node_id")
         if request_timeout <= 0 or transfer_timeout <= 0:
             raise ValueError("Timeouts must be positive numbers.")
+        if (
+            isinstance(keepalive_expiry_seconds, bool)
+            or not isinstance(keepalive_expiry_seconds, (int, float))
+            or not math.isfinite(keepalive_expiry_seconds)
+            or keepalive_expiry_seconds <= 0
+        ):
+            raise ValueError("keepalive_expiry_seconds must be a positive finite number.")
         self._max_download_bytes = _validate_positive_limit(
             max_download_bytes, name="max_download_bytes"
         )
         self._max_manifest_bytes = _validate_positive_limit(
             max_manifest_bytes, name="max_manifest_bytes"
+        )
+        self._max_connections = _validate_positive_limit(max_connections, name="max_connections")
+        self._max_keepalive_connections = _validate_positive_limit(
+            max_keepalive_connections, name="max_keepalive_connections"
+        )
+        self._use_http2 = bool(use_http2)
+        self._keepalive_expiry_seconds = float(keepalive_expiry_seconds)
+        self._limits = httpx.Limits(
+            max_connections=self._max_connections,
+            max_keepalive_connections=self._max_keepalive_connections,
+            keepalive_expiry=self._keepalive_expiry_seconds,
         )
         connect_timeout = min(10.0, request_timeout)
         self._request_timeout = httpx.Timeout(
@@ -461,8 +911,15 @@ class HttpxCoordinatorAdapter:
             write=transfer_timeout,
             pool=request_timeout,
         )
+        self._sse_timeout = httpx.Timeout(
+            connect=connect_timeout,
+            read=None,
+            write=request_timeout,
+            pool=request_timeout,
+        )
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        self._http2_active: bool = False
 
     @classmethod
     def from_settings(
@@ -475,11 +932,14 @@ class HttpxCoordinatorAdapter:
         return cls(
             settings.server_url,
             api_key=settings.api_key,
+            node_id=settings.host_id,
             request_timeout=settings.request_timeout,
             transfer_timeout=settings.transfer_timeout,
             allow_insecure_http=settings.allow_insecure_http,
             max_download_bytes=settings.max_download_bytes,
             max_manifest_bytes=settings.max_manifest_bytes,
+            use_http2=settings.use_http2,
+            keepalive_expiry_seconds=settings.keepalive_expiry_seconds,
             transport=transport,
         )
 
@@ -487,6 +947,29 @@ class HttpxCoordinatorAdapter:
     def base_url(self) -> str:
         """Normalized base URL (without trailing slash)."""
         return self._base_url
+
+    @property
+    def node_id(self) -> str | None:
+        """Optional validated peer identifier sent via ``X-PeerHost-Node-Id``."""
+        return self._node_id
+
+    @property
+    def http2_active(self) -> bool:
+        """Return ``True`` when the active ``httpx.AsyncClient`` negotiated HTTP/2 support."""
+        return self._http2_active
+
+    @property
+    def limits(self) -> httpx.Limits:
+        """Configured pooled connection and keepalive limits."""
+        return self._limits
+
+    def _should_enable_http2(self) -> bool:
+        if not self._use_http2 or self._transport is not None:
+            return False
+        if not _is_h2_available():
+            logger.debug("[API] Optional 'h2' package unavailable; falling back to HTTP/1.1.")
+            return False
+        return True
 
     def _default_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -504,19 +987,24 @@ class HttpxCoordinatorAdapter:
         """Initialize the pooled :class:`httpx.AsyncClient` if not already open."""
         if self._client is not None and not self._client.is_closed:
             return
+        enable_http2 = self._should_enable_http2()
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             headers=self._default_headers(),
             timeout=self._request_timeout,
+            limits=self._limits,
+            http2=enable_http2,
             follow_redirects=False,
             transport=self._transport,
         )
+        self._http2_active = enable_http2
 
     async def close(self) -> None:
         """Close the pooled :class:`httpx.AsyncClient`."""
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
         self._client = None
+        self._http2_active = False
 
     async def __aenter__(self) -> HttpxCoordinatorAdapter:
         await self.open()
@@ -546,7 +1034,7 @@ class HttpxCoordinatorAdapter:
         expected_statuses: tuple[int, ...],
         json_body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
-        content: AsyncIterator[bytes] | None = None,
+        content: bytes | AsyncIterator[bytes] | None = None,
         timeout: httpx.Timeout | None = None,
         max_response_bytes: int = _DEFAULT_MAX_CONTROL_RESPONSE_BYTES,
     ) -> httpx.Response:
@@ -575,6 +1063,13 @@ class HttpxCoordinatorAdapter:
                     )
                     _raise_for_status(err_resp, action=action)
 
+                if response.status_code in (204, 304):
+                    return httpx.Response(
+                        status_code=response.status_code,
+                        headers=safe_headers,
+                        content=b"",
+                    )
+
                 body = await _read_bounded_bytes(
                     response,
                     max_bytes=max_response_bytes,
@@ -591,69 +1086,12 @@ class HttpxCoordinatorAdapter:
         except httpx.HTTPError as exc:
             raise NetworkError(f"{action} network error: {type(exc).__name__}") from exc
 
-    async def claim_session(self, host_id: str) -> SessionClaimResponse:
-        payload = SessionCreate(host_id=host_id).model_dump()
-        response = await self._request(
-            "POST",
-            ROUTE_WORLD_SESSION,
-            action="Claim session",
-            expected_statuses=(200, 201),
-            json_body=payload,
-        )
-        return _parse_json_model(response, SessionClaimResponse, action="Claim session")
-
-    async def heartbeat(self, token: str) -> SessionHeartbeatResponse:
-        response = await self._request(
-            "POST",
-            ROUTE_WORLD_SESSION_HEARTBEAT,
-            action="Heartbeat",
-            expected_statuses=(200,),
-            headers=self._auth_headers(token),
-        )
-        return _parse_json_model(response, SessionHeartbeatResponse, action="Heartbeat")
-
-    async def get_session_status(self) -> SessionStatusResponse:
-        response = await self._request(
-            "GET",
-            ROUTE_WORLD_SESSION,
-            action="Get session status",
-            expected_statuses=(200,),
-        )
-        return _parse_json_model(response, SessionStatusResponse, action="Get session status")
-
-    async def release_session(self, token: str) -> None:
-        await self._request(
-            "DELETE",
-            ROUTE_WORLD_SESSION,
-            action="Release session",
-            expected_statuses=(200, 204),
-            headers=self._auth_headers(token),
-        )
-
-    async def get_world_config(self) -> WorldSyncConfigResponse:
-        response = await self._request(
-            "GET",
-            ROUTE_WORLD_CONFIG,
-            action="Get world config",
-            expected_statuses=(200,),
-        )
-        return _parse_json_model(response, WorldSyncConfigResponse, action="Get world config")
-
-    async def get_world_manifest(self) -> WorldManifestResponse:
-        response = await self._request(
-            "GET",
-            ROUTE_WORLD_MANIFEST,
-            action="Get world manifest",
-            expected_statuses=(200,),
-            max_response_bytes=self._max_manifest_bytes,
-        )
-        return _parse_json_model(response, WorldManifestResponse, action="Get world manifest")
-
-    async def download_world_file(
+    async def _stream_download(
         self,
-        relative_path: str,
+        url_path: str,
         dest: DownloadSink,
         *,
+        action: str,
         token: str | None = None,
         max_bytes: int | None = None,
     ) -> int:
@@ -662,11 +1100,9 @@ class HttpxCoordinatorAdapter:
         ):
             raise ValueError("max_bytes must be a non-negative integer.")
         effective_max = self._max_download_bytes if max_bytes is None else max_bytes
-
-        encoded = encode_url_path(relative_path)
-        url_path = f"{ROUTE_WORLD_FILES}/{encoded}"
-        headers = self._auth_headers(token) if token else None
-        action = f"Download '{relative_path}'"
+        headers: dict[str, str] = {"Accept-Encoding": "identity"}
+        if token:
+            headers.update(self._auth_headers(token))
         client = await self._ensure_client()
         total_bytes = 0
         try:
@@ -713,20 +1149,166 @@ class HttpxCoordinatorAdapter:
             raise NetworkError(f"{action} network error: {type(exc).__name__}") from exc
         return total_bytes
 
+    async def claim_session(self, host_id: str) -> SessionClaimResponse:
+        payload = SessionCreate(host_id=host_id).model_dump()
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_SESSION,
+            action="Claim session",
+            expected_statuses=(200, 201),
+            json_body=payload,
+        )
+        return _parse_json_model(response, SessionClaimResponse, action="Claim session")
+
+    async def heartbeat(
+        self,
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> SessionHeartbeatResponse:
+        headers = self._auth_headers(token)
+        if expected_epoch is not None:
+            headers[EPOCH_HEADER] = str(_validate_epoch(expected_epoch))
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_SESSION_HEARTBEAT,
+            action="Heartbeat",
+            expected_statuses=(200,),
+            headers=headers,
+        )
+        return _parse_json_model(response, SessionHeartbeatResponse, action="Heartbeat")
+
+    async def request_handoff(
+        self,
+        token: str,
+        *,
+        target_host_id: str | None = None,
+        reason: str = "",
+        expected_epoch: int | None = None,
+    ) -> HandoffStateResponse:
+        """Initiate a coordinated Lease Lock handoff via ``POST /world/session/handoff``."""
+        validated_epoch = (
+            _validate_epoch(expected_epoch) if expected_epoch is not None else None
+        )
+        payload = HandoffRequest(
+            target_host_id=target_host_id,
+            reason=reason,
+            expected_epoch=validated_epoch,
+        ).model_dump(exclude_none=True)
+        headers = self._auth_headers(token)
+        if validated_epoch is not None:
+            headers[EPOCH_HEADER] = str(validated_epoch)
+        response = await self._request(
+            "POST",
+            f"{ROUTE_WORLD_SESSION}/handoff",
+            action="Request handoff",
+            expected_statuses=(200,),
+            headers=headers,
+            json_body=payload,
+            timeout=self._transfer_timeout,
+        )
+        return _parse_json_model(response, HandoffStateResponse, action="Request handoff")
+
+    async def get_session_status(self) -> SessionStatusResponse:
+        response = await self._request(
+            "GET",
+            ROUTE_WORLD_SESSION,
+            action="Get session status",
+            expected_statuses=(200,),
+        )
+        return _parse_json_model(response, SessionStatusResponse, action="Get session status")
+
+    async def release_session(self, token: str) -> None:
+        await self._request(
+            "DELETE",
+            ROUTE_WORLD_SESSION,
+            action="Release session",
+            expected_statuses=(200, 204),
+            headers=self._auth_headers(token),
+        )
+
+    async def get_world_config(self) -> WorldSyncConfigResponse:
+        response = await self._request(
+            "GET",
+            ROUTE_WORLD_CONFIG,
+            action="Get world config",
+            expected_statuses=(200,),
+        )
+        return _parse_json_model(response, WorldSyncConfigResponse, action="Get world config")
+
+    async def get_world_manifest(self) -> WorldManifestResponse:
+        response = await self._request(
+            "GET",
+            ROUTE_WORLD_MANIFEST,
+            action="Get world manifest",
+            expected_statuses=(200,),
+            max_response_bytes=self._max_manifest_bytes,
+        )
+        return _parse_json_model(response, WorldManifestResponse, action="Get world manifest")
+
+    async def get_world_manifest_cached(
+        self,
+        *,
+        if_none_match: str | None = None,
+    ) -> tuple[WorldManifestResponse | None, str | None]:
+        """Fetch World manifest with ``If-None-Match``, returning ``(None, etag)`` on HTTP 304."""
+        headers: dict[str, str] | None = None
+        if if_none_match is not None:
+            cleaned = if_none_match.strip()
+            if cleaned and not _CONTROL_CHAR_RE.search(cleaned):
+                headers = {"If-None-Match": cleaned}
+        response = await self._request(
+            "GET",
+            ROUTE_WORLD_MANIFEST,
+            action="Get world manifest",
+            expected_statuses=(200, 304),
+            headers=headers,
+            max_response_bytes=self._max_manifest_bytes,
+        )
+        etag = response.headers.get("etag")
+        if response.status_code == 304:
+            return None, etag or (headers["If-None-Match"] if headers else None)
+        manifest = _parse_json_model(response, WorldManifestResponse, action="Get world manifest")
+        return manifest, etag
+
+    async def download_world_file(
+        self,
+        relative_path: str,
+        dest: DownloadSink,
+        *,
+        token: str | None = None,
+        max_bytes: int | None = None,
+    ) -> int:
+        encoded = encode_url_path(relative_path)
+        url_path = f"{ROUTE_WORLD_FILES}/{encoded}"
+        return await self._stream_download(
+            url_path,
+            dest,
+            action=f"Download '{relative_path}'",
+            token=token,
+            max_bytes=max_bytes,
+        )
+
     async def upload_world_file(
         self,
         relative_path: str,
         file_path: Path,
         file_hash: str,
         token: str,
+        *,
+        expected_epoch: int | None = None,
     ) -> FileUploadResponse:
         encoded = encode_url_path(relative_path)
         url_path = f"{ROUTE_WORLD_FILES}/{encoded}"
-        headers = {
+        file_stat = await anyio.to_thread.run_sync(file_path.stat)
+        headers: dict[str, str] = {
             **self._auth_headers(token),
             FILE_HASH_HEADER: file_hash.lower(),
             "Content-Type": "application/octet-stream",
+            "Content-Length": str(file_stat.st_size),
         }
+        if expected_epoch is not None:
+            headers[EPOCH_HEADER] = str(_validate_epoch(expected_epoch))
         response = await self._request(
             "POST",
             url_path,
@@ -744,19 +1326,327 @@ class HttpxCoordinatorAdapter:
             action=f"Upload '{relative_path}'",
         )
 
+    async def delete_world_file(
+        self,
+        relative_path: str,
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> None:
+        """Delete a single World file under the active Host Lease Lock."""
+        encoded = encode_url_path(relative_path)
+        url_path = f"{ROUTE_WORLD_FILES}/{encoded}"
+        headers = self._auth_headers(token)
+        if expected_epoch is not None:
+            headers[EPOCH_HEADER] = str(_validate_epoch(expected_epoch))
+        await self._request(
+            "DELETE",
+            url_path,
+            action=f"Delete '{relative_path}'",
+            expected_statuses=(200, 204),
+            headers=headers,
+        )
+
+    async def find_missing_blobs(
+        self,
+        hashes: Sequence[str],
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> BlobsMissingResponse:
+        """Query which BLAKE3 hashes are absent from the Coordinator CAS store."""
+        payload = BlobsMissingRequest(hashes=list(hashes)).model_dump()
+        headers = self._auth_headers(token)
+        if expected_epoch is not None:
+            headers[EPOCH_HEADER] = str(_validate_epoch(expected_epoch))
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_BLOBS_MISSING,
+            action="Find missing blobs",
+            expected_statuses=(200,),
+            headers=headers,
+            json_body=payload,
+        )
+        return _parse_json_model(response, BlobsMissingResponse, action="Find missing blobs")
+
+    async def upload_blob_batch(
+        self,
+        items: Iterable[tuple[str, bytes, bool]],
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> BlobBatchUploadResponse:
+        """Encode and upload a ``PHB1`` binary blob batch to ``POST /world/blobs/batch``."""
+        wire = await anyio.to_thread.run_sync(lambda: encode_blob_batch(items))
+        headers: dict[str, str] = {
+            **self._auth_headers(token),
+            "Content-Type": BLOB_BATCH_CONTENT_TYPE,
+            "Content-Length": str(len(wire)),
+        }
+        if expected_epoch is not None:
+            headers[EPOCH_HEADER] = str(_validate_epoch(expected_epoch))
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_BLOBS_BATCH,
+            action="Upload blob batch",
+            expected_statuses=(200, 201),
+            headers=headers,
+            content=wire,
+            timeout=self._transfer_timeout,
+        )
+        return _parse_json_model(response, BlobBatchUploadResponse, action="Upload blob batch")
+
+    async def fetch_blob_batch(
+        self,
+        hashes: Sequence[str],
+        *,
+        zstd_hashes: Sequence[str] = (),
+        token: str | None = None,
+    ) -> dict[str, bytes]:
+        """Fetch, decompress, and BLAKE3-verify a ``PHB1`` blob batch."""
+        payload = BlobsFetchRequest(
+            hashes=list(hashes),
+            zstd_hashes=list(zstd_hashes),
+        ).model_dump()
+        expected_hashes = set(payload["hashes"])
+        headers: dict[str, str] = {
+            "Accept": BLOB_BATCH_CONTENT_TYPE,
+            "Accept-Encoding": "identity",
+        }
+        if token:
+            headers.update(self._auth_headers(token))
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_BLOBS_FETCH,
+            action="Fetch blob batch",
+            expected_statuses=(200,),
+            headers=headers,
+            json_body=payload,
+            timeout=self._transfer_timeout,
+            max_response_bytes=DEFAULT_MAX_BATCH_WIRE_BYTES,
+        )
+        frames = await anyio.to_thread.run_sync(
+            lambda: decode_blob_batch(
+                response.content,
+                verify_hashes=True,
+                expected_hashes=expected_hashes,
+            )
+        )
+        return dict(frames)
+
+    async def commit_snapshot(
+        self,
+        request: SnapshotCommitRequest,
+        token: str,
+    ) -> SnapshotSummary:
+        """Atomically commit a new World Snapshot revision via ``POST /world/snapshots``."""
+        headers = {
+            **self._auth_headers(token),
+            EPOCH_HEADER: str(_validate_epoch(request.expected_epoch)),
+        }
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_SNAPSHOTS,
+            action="Commit snapshot",
+            expected_statuses=(200, 201),
+            headers=headers,
+            json_body=request.model_dump(mode="json"),
+        )
+        try:
+            raw_payload = response.json()
+        except ValueError as exc:
+            raise CoordinatorError(
+                f"Commit snapshot returned invalid JSON (HTTP {response.status_code}).",
+                status_code=response.status_code,
+            ) from exc
+        if isinstance(raw_payload, dict) and isinstance(raw_payload.get("summary"), dict):
+            return _parse_json_model(
+                response, SnapshotDetailResponse, action="Commit snapshot"
+            ).summary
+        return _parse_json_model(response, SnapshotSummary, action="Commit snapshot")
+
+    async def get_snapshot(
+        self,
+        rev: int | None = None,
+        *,
+        if_none_match: str | None = None,
+        token: str | None = None,
+    ) -> tuple[SnapshotDetailResponse | None, str | None]:
+        """Fetch snapshot ``rev`` (or ``latest``) with optional ``If-None-Match`` / ``304``."""
+        segment = "latest" if rev is None else str(_validate_rev(rev))
+        url_path = f"{ROUTE_WORLD_SNAPSHOTS}/{segment}"
+        headers: dict[str, str] = {}
+        if self._node_id:
+            headers[NODE_ID_HEADER] = self._node_id
+        if token:
+            headers.update(self._auth_headers(token))
+        if if_none_match is not None:
+            cleaned = if_none_match.strip()
+            if cleaned and not _CONTROL_CHAR_RE.search(cleaned):
+                headers["If-None-Match"] = cleaned
+        response = await self._request(
+            "GET",
+            url_path,
+            action=f"Get snapshot {segment}",
+            expected_statuses=(200, 304),
+            headers=headers or None,
+            max_response_bytes=self._max_manifest_bytes,
+        )
+        etag = response.headers.get("etag")
+        if response.status_code == 304:
+            return None, etag or headers.get("If-None-Match")
+        detail = _parse_json_model(
+            response,
+            SnapshotDetailResponse,
+            action=f"Get snapshot {segment}",
+        )
+        return detail, etag or detail.summary.etag or None
+
+    async def download_cold_archive(
+        self,
+        dest: DownloadSink,
+        *,
+        rev: int | None = None,
+        token: str | None = None,
+        max_bytes: int | None = None,
+    ) -> int:
+        """Stream a ``zstd`` tar cold-clone archive into ``dest``."""
+        segment = "latest" if rev is None else str(_validate_rev(rev))
+        url_path = f"{ROUTE_WORLD_SNAPSHOTS}/{segment}/archive"
+        return await self._stream_download(
+            url_path,
+            dest,
+            action=f"Download cold archive ({segment})",
+            token=token,
+            max_bytes=max_bytes,
+        )
+
+    async def stream_events(
+        self,
+        *,
+        last_event_id: int | str | None = None,
+        token: str | None = None,
+        max_event_bytes: int = _DEFAULT_MAX_SSE_EVENT_BYTES,
+        max_line_bytes: int = _MAX_SSE_LINE_BYTES,
+    ) -> AsyncIterator[SseEvent]:
+        """Stream parsed Server-Sent Events from ``GET /world/events``."""
+        _validate_positive_limit(max_event_bytes, name="max_event_bytes")
+        _validate_positive_limit(max_line_bytes, name="max_line_bytes")
+        headers: dict[str, str] = {
+            "Accept": "text/event-stream",
+            "Accept-Encoding": "identity",
+        }
+        if self._node_id:
+            headers[NODE_ID_HEADER] = self._node_id
+        if token:
+            headers.update(self._auth_headers(token))
+        if last_event_id is not None:
+            raw_id = str(last_event_id).strip()
+            if _CONTROL_CHAR_RE.search(raw_id):
+                raise ValueError("last_event_id must not contain control characters.")
+            if raw_id:
+                headers["Last-Event-ID"] = raw_id
+
+        action = "Stream world events"
+        client = await self._ensure_client()
+        try:
+            async with client.stream(
+                "GET",
+                ROUTE_WORLD_EVENTS,
+                headers=headers,
+                timeout=self._sse_timeout,
+            ) as response:
+                if response.status_code != 200:
+                    err_body = await _read_bounded_bytes(
+                        response,
+                        max_bytes=_MAX_ERROR_BODY_BYTES,
+                        action=action,
+                        truncate=True,
+                    )
+                    err_resp = httpx.Response(
+                        status_code=response.status_code,
+                        headers=_copy_decoded_headers(response.headers),
+                        content=err_body,
+                    )
+                    _raise_for_status(err_resp, action=action)
+
+                event_name = "message"
+                event_id: str | None = None
+                data_lines: list[str] = []
+                buffered_bytes = 0
+
+                async for line in _iter_bounded_sse_lines(
+                    response,
+                    max_line_bytes=max_line_bytes,
+                    action=action,
+                ):
+                    if not line:
+                        if data_lines:
+                            yield SseEvent(
+                                id=event_id,
+                                event=event_name,
+                                data="\n".join(data_lines),
+                            )
+                            data_lines = []
+                        event_name = "message"
+                        buffered_bytes = 0
+                        continue
+                    if line.startswith(":"):
+                        continue
+                    buffered_bytes += len(line.encode("utf-8"))
+                    if buffered_bytes > max_event_bytes:
+                        raise PayloadTooLargeError(
+                            f"{action} frame exceeded max_event_bytes ({max_event_bytes}).",
+                            status_code=response.status_code,
+                        )
+                    field, sep, value = line.partition(":")
+                    if sep and value.startswith(" "):
+                        value = value[1:]
+                    if field == "event":
+                        event_name = value or "message"
+                    elif field == "data":
+                        data_lines.append(value)
+                    elif field == "id" and not _CONTROL_CHAR_RE.search(value):
+                        event_id = value
+
+                if data_lines:
+                    yield SseEvent(
+                        id=event_id,
+                        event=event_name,
+                        data="\n".join(data_lines),
+                    )
+        except CoordinatorError:
+            raise
+        except httpx.HTTPError as exc:
+            raise NetworkError(f"{action} network error: {type(exc).__name__}") from exc
+
 
 __all__ = [
+    "DEFAULT_MAX_BATCH_RAW_BYTES",
+    "DEFAULT_MAX_BATCH_WIRE_BYTES",
+    "MAX_PHB1_BLOB_BYTES",
+    "MAX_PHB1_FRAMES",
+    "PHB1_FRAME_STRUCT",
+    "PHB1_HEADER_STRUCT",
+    "PHB1_ZSTD_MAX_RATIO",
+    "PHB1_ZSTD_RATIO_FLOOR_BYTES",
     "ConflictError",
     "CoordinatorError",
     "CoordinatorPort",
+    "DeltaCoordinatorPort",
     "DownloadSink",
+    "EpochStaleError",
     "ForbiddenError",
     "HttpxCoordinatorAdapter",
     "IntegrityError",
     "NetworkError",
     "NotFoundError",
     "PayloadTooLargeError",
+    "RateLimitedError",
     "ServerError",
     "SessionStoreFile",
+    "SseEvent",
     "UnauthorizedError",
+    "decode_blob_batch",
+    "encode_blob_batch",
 ]

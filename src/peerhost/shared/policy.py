@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from peerhost.shared.paths import PathTraversalError, normalize_rel_path
@@ -25,6 +25,7 @@ DEFAULT_RESTRICTED_PATTERNS: tuple[str, ...] = (
     "eula.txt",
     "server.jar",
     "*.jar",
+    "*.jar.disabled",
     "*.war",
     "*.class",
     "*.exe",
@@ -36,6 +37,11 @@ DEFAULT_RESTRICTED_PATTERNS: tuple[str, ...] = (
     "*.cmd",
     "*.ps1",
     "fabric-server-launcher.properties",
+    "spigot.yml",
+    "bukkit.yml",
+    "commands.yml",
+    "purpur.yml",
+    "config/paper-world-defaults.yml",
     "user_jvm_args.txt",
     "cache/*",
     ".env",
@@ -70,6 +76,14 @@ DEFAULT_IGNORED_PATTERNS: tuple[str, ...] = (
     "desktop.ini",
     ".DS_Store",
     "Thumbs.db",
+    "*.dat_old",
+    "*.dat_new",
+    ".fabric/*",
+    ".mixin.out/*",
+    ".cache/*",
+    "backups/*",
+    "simplebackups/*",
+    "ftbbackups*/*",
 )
 
 DEFAULT_USER_SAFE_PATTERNS: tuple[str, ...] = (
@@ -116,7 +130,44 @@ DEFAULT_HOST_CREDENTIAL_PATTERNS: tuple[str, ...] = (
     "server_tunnel/*",
     ".env",
     ".env.*",
+    "rathole*.toml",
+    "frpc*.toml",
+    "frpc*.ini",
+    "frps*.toml",
+    "frps*.ini",
+    "forwarding.secret",
+    "config/paper-global.yml",
+    "paper.yml",
+    "config/FabricProxy-Lite.toml",
+    "config/pcf-*.toml",
+    "config/proxy-compatible-forge*.toml",
+    "velocity.toml",
+    "gate.yml",
+    "picolimbo.toml",
+    "plugins/peerhost-standby/*.yml",
+    "plugins/PeerHostStandby/*.yml",
+    "standby.secret",
 )
+
+# Native executables, OS scripts, and non-JAR Java bytecode disallowed even for
+# authenticated Admin Console uploads.
+DEFAULT_ADMIN_BLOCKED_EXECUTABLE_PATTERNS: tuple[str, ...] = (
+    "*.exe",
+    "*.dll",
+    "*.so",
+    "*.dylib",
+    "*.sh",
+    "*.bat",
+    "*.cmd",
+    "*.ps1",
+    "*.war",
+    "*.class",
+)
+
+_ADMIN_BLOCKED_EXECUTABLES_FOLDED: tuple[str, ...] = tuple(
+    p.casefold() for p in DEFAULT_ADMIN_BLOCKED_EXECUTABLE_PATTERNS
+)
+_ADMIN_ADDON_DIRS: frozenset[str] = frozenset({"plugins", "mods"})
 
 # Root-only credential filenames (avoids hiding unrelated nested mod configs
 # such as `plugins/MyPlugin/config.yaml` from World sync while still protecting
@@ -205,6 +256,42 @@ def _matches_any(folded_path: str, parts: list[str], patterns: tuple[str, ...]) 
     return False
 
 
+def _compile_folded_patterns(
+    patterns: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split case-folded patterns into basename-only and slash-containing tuples."""
+    base_pats: list[str] = []
+    path_pats: list[str] = []
+    for raw_pattern in patterns:
+        pat = raw_pattern.casefold()
+        if "/" in pat:
+            path_pats.append(pat)
+        else:
+            base_pats.append(pat)
+    return tuple(base_pats), tuple(path_pats)
+
+
+def _matches_folded(
+    folded_path: str,
+    basename: str,
+    compiled: tuple[tuple[str, ...], tuple[str, ...]],
+) -> bool:
+    """Match a pre-folded POSIX path against pre-compiled basename and path globs."""
+    base_pats, path_pats = compiled
+    for pat in base_pats:
+        if fnmatch.fnmatchcase(folded_path, pat) or fnmatch.fnmatchcase(basename, pat):
+            return True
+    for pat in path_pats:
+        if fnmatch.fnmatchcase(folded_path, pat) or fnmatch.fnmatchcase(folded_path, f"*/{pat}"):
+            return True
+    return False
+
+
+_ADMIN_BLOCKED_COMPILED: tuple[tuple[str, ...], tuple[str, ...]] = _compile_folded_patterns(
+    _ADMIN_BLOCKED_EXECUTABLES_FOLDED
+)
+
+
 def _prepare(rel_path: str) -> tuple[str, list[str]]:
     normalized = normalize_rel_path(rel_path)
     folded = normalized.casefold()
@@ -220,20 +307,41 @@ class SyncPolicy:
     ignored: tuple[str, ...] = DEFAULT_IGNORED_PATTERNS
     user_safe: tuple[str, ...] = DEFAULT_USER_SAFE_PATTERNS
     host_credentials: tuple[str, ...] = DEFAULT_HOST_CREDENTIAL_PATTERNS
+    _restricted_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
+        init=False, repr=False, compare=False
+    )
+    _readonly_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
+        init=False, repr=False, compare=False
+    )
+    _ignored_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
+        init=False, repr=False, compare=False
+    )
+    _user_safe_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
+        init=False, repr=False, compare=False
+    )
+    _host_credentials_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
+        init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "restricted", _dedupe_patterns(self.restricted, field_name="restricted")
+        restricted = _dedupe_patterns(self.restricted, field_name="restricted")
+        readonly = _dedupe_patterns(self.readonly, field_name="readonly")
+        ignored = _dedupe_patterns(self.ignored, field_name="ignored")
+        user_safe = _dedupe_patterns(self.user_safe, field_name="user_safe")
+        host_credentials = _dedupe_patterns(
+            self.host_credentials, field_name="host_credentials"
         )
-        object.__setattr__(self, "readonly", _dedupe_patterns(self.readonly, field_name="readonly"))
-        object.__setattr__(self, "ignored", _dedupe_patterns(self.ignored, field_name="ignored"))
+        object.__setattr__(self, "restricted", restricted)
+        object.__setattr__(self, "readonly", readonly)
+        object.__setattr__(self, "ignored", ignored)
+        object.__setattr__(self, "user_safe", user_safe)
+        object.__setattr__(self, "host_credentials", host_credentials)
+        object.__setattr__(self, "_restricted_folded", _compile_folded_patterns(restricted))
+        object.__setattr__(self, "_readonly_folded", _compile_folded_patterns(readonly))
+        object.__setattr__(self, "_ignored_folded", _compile_folded_patterns(ignored))
+        object.__setattr__(self, "_user_safe_folded", _compile_folded_patterns(user_safe))
         object.__setattr__(
-            self, "user_safe", _dedupe_patterns(self.user_safe, field_name="user_safe")
-        )
-        object.__setattr__(
-            self,
-            "host_credentials",
-            _dedupe_patterns(self.host_credentials, field_name="host_credentials"),
+            self, "_host_credentials_folded", _compile_folded_patterns(host_credentials)
         )
 
     def with_extra_restricted(self, patterns: Iterable[str]) -> SyncPolicy:
@@ -263,29 +371,29 @@ class SyncPolicy:
     def is_restricted(self, rel_path: str) -> bool:
         """Return ``True`` if ``rel_path`` is server-owned and cannot be modified by a Host."""
         folded, parts = _prepare(rel_path)
-        return _matches_any(folded, parts, self.restricted)
+        return _matches_folded(folded, parts[-1], self._restricted_folded)
 
     def is_readonly(self, rel_path: str) -> bool:
         """Return ``True`` if ``rel_path`` is download-only infrastructure."""
         folded, parts = _prepare(rel_path)
-        return _matches_any(folded, parts, self.readonly)
+        return _matches_folded(folded, parts[-1], self._readonly_folded)
 
     def is_ignored(self, rel_path: str) -> bool:
         """Return ``True`` if ``rel_path`` is transient/ignored garbage or lock state."""
         folded, parts = _prepare(rel_path)
-        return _matches_any(folded, parts, self.ignored)
+        return _matches_folded(folded, parts[-1], self._ignored_folded)
 
     def is_user_safe(self, rel_path: str) -> bool:
         """Return ``True`` if ``rel_path`` is preserved locally during mirror-sync pruning."""
         folded, parts = _prepare(rel_path)
-        return _matches_any(folded, parts, self.user_safe)
+        return _matches_folded(folded, parts[-1], self._user_safe_folded)
 
     def is_host_credential_path(self, rel_path: str) -> bool:
         """Return ``True`` if ``rel_path`` holds host Tunnel certificates or credentials."""
         folded, parts = _prepare(rel_path)
         if len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES:
             return True
-        return _matches_any(folded, parts, self.host_credentials)
+        return _matches_folded(folded, parts[-1], self._host_credentials_folded)
 
     def can_upload(self, rel_path: str) -> tuple[bool, str | None]:
         """Return ``(allowed, rejection_reason)`` for a Host uploading ``rel_path``."""
@@ -296,18 +404,98 @@ class SyncPolicy:
 
         folded = normalized.casefold()
         parts = folded.split("/")
+        basename = parts[-1]
         if "meta" in parts:
             return False, f"Access to meta folder is restricted: '{normalized}'."
-        if (len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES) or _matches_any(
-            folded, parts, self.host_credentials
+        if (len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES) or _matches_folded(
+            folded, basename, self._host_credentials_folded
         ):
             return False, f"File '{normalized}' is a protected host credential."
-        if _matches_any(folded, parts, self.restricted):
+        if _matches_folded(folded, basename, self._restricted_folded):
             return False, f"File '{normalized}' is restricted and cannot be modified by client."
-        if _matches_any(folded, parts, self.readonly):
+        if _matches_folded(folded, basename, self._readonly_folded):
             return False, f"File '{normalized}' is read-only and cannot be uploaded by client."
-        if _matches_any(folded, parts, self.ignored):
+        if _matches_folded(folded, basename, self._ignored_folded):
             return False, f"File '{normalized}' is ignored by server policy."
+        return True, None
+
+    def can_admin_access(self, rel_path: str) -> tuple[bool, str | None]:
+        """Return ``(allowed, rejection_reason)`` for an Admin Console reading/listing ``rel_path``.
+
+        Hard-denies ``meta`` segments, top-level ``blobs`` storage, ``cloudflared-tunnel``,
+        and all :meth:`is_host_credential_path` patterns even for authenticated VPS admins.
+        """
+        try:
+            normalized = normalize_rel_path(rel_path)
+        except PathTraversalError as exc:
+            return False, f"Invalid file path: {exc}"
+
+        folded = normalized.casefold()
+        parts = folded.split("/")
+        if "meta" in parts:
+            return False, f"Access to meta folder is restricted: '{normalized}'."
+        if parts[0] == "blobs":
+            return False, f"Access to blobs folder is restricted: '{normalized}'."
+        if parts[0] == "cloudflared-tunnel":
+            return False, f"File '{normalized}' is a protected host credential."
+        if (len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES) or _matches_folded(
+            folded, parts[-1], self._host_credentials_folded
+        ):
+            return False, f"File '{normalized}' is a protected host credential."
+        return True, None
+
+    def can_admin_upload(
+        self,
+        rel_path: str,
+        *,
+        server_jar: str = "server.jar",
+    ) -> tuple[bool, str | None]:
+        """Return ``(allowed, rejection_reason)`` for an Admin Console writing ``rel_path``.
+
+        Enforces all :meth:`can_admin_access` hard-denies, blocks native executables,
+        OS scripts, and loose Java class/war files, and permits ``.jar`` /
+        ``.jar.disabled`` files strictly inside direct ``plugins/``, direct ``mods/``,
+        or the configured ``server_jar`` path (exact ``.jar`` match).
+        """
+        allowed, reason = self.can_admin_access(rel_path)
+        if not allowed:
+            return False, reason
+
+        normalized = normalize_rel_path(rel_path)
+        folded = normalized.casefold()
+        parts = folded.split("/")
+        basename = parts[-1]
+
+        if _matches_folded(folded, basename, _ADMIN_BLOCKED_COMPILED):
+            return (
+                False,
+                f"Executable or script file is disallowed for admin upload: '{normalized}'.",
+            )
+
+        is_disabled_jar = basename.endswith(".jar.disabled")
+        is_jar = basename.endswith(".jar")
+        if is_jar or is_disabled_jar:
+            stem = basename.removesuffix(".disabled").removesuffix(".jar")
+            if not stem:
+                return False, f"Invalid JAR filename: '{normalized}'."
+
+            server_jar_folded: str | None = None
+            if isinstance(server_jar, str) and server_jar.strip():
+                try:
+                    server_jar_folded = normalize_rel_path(server_jar.strip()).casefold()
+                except PathTraversalError:
+                    server_jar_folded = None
+
+            if is_jar and server_jar_folded is not None and folded == server_jar_folded:
+                return True, None
+            if len(parts) == 2 and parts[0] in _ADMIN_ADDON_DIRS:
+                return True, None
+            return (
+                False,
+                "JAR files may only be uploaded directly under 'plugins/', 'mods/', "
+                f"or the configured server_jar path: '{normalized}'.",
+            )
+
         return True, None
 
     def should_include_in_manifest(self, rel_path: str) -> bool:
@@ -316,13 +504,14 @@ class SyncPolicy:
             folded, parts = _prepare(rel_path)
         except PathTraversalError:
             return False
+        basename = parts[-1]
         if "meta" in parts:
             return False
-        if (len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES) or _matches_any(
-            folded, parts, self.host_credentials
+        if (len(parts) == 1 and parts[0] in _ROOT_HOST_CREDENTIAL_NAMES) or _matches_folded(
+            folded, basename, self._host_credentials_folded
         ):
             return False
-        return not _matches_any(folded, parts, self.ignored)
+        return not _matches_folded(folded, basename, self._ignored_folded)
 
     @classmethod
     def from_server_config(cls, config: Mapping[str, Any] | Any) -> SyncPolicy:
@@ -420,6 +609,7 @@ DEFAULT_SYNC_POLICY: SyncPolicy = SyncPolicy()
 DEFAULT_DISTRIBUTION_POLICY: DistributionPolicy = DistributionPolicy()
 
 __all__ = [
+    "DEFAULT_ADMIN_BLOCKED_EXECUTABLE_PATTERNS",
     "DEFAULT_DISTRIBUTION_POLICY",
     "DEFAULT_DIST_EXCLUDED_DIRS",
     "DEFAULT_DIST_EXCLUDED_FILES",

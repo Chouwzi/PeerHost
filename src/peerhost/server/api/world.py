@@ -1,32 +1,85 @@
-"""HTTP endpoints for World file uploads/downloads, sync config, and manifests."""
+"""HTTP, SSE, and WebSocket endpoints for World files, CAS blobs, and atomic snapshots."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
+import os
+import time
+from collections.abc import AsyncIterator, Mapping
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+import anyio
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Path,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    status,
+)
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
+from pydantic import ValidationError
+from starlette.types import Message, Send
 
 from peerhost.server.api.deps import (
     check_download_rate_limit,
     check_rate_limit,
+    decode_and_check_revoked_bearer,
+    enforce_jti_batch_rate_limit,
     enforce_jti_rate_limit,
+    etag_matches,
+    extract_bearer_token,
+    extract_client_ip,
     get_auth_failure_limiter,
     get_client_ip,
+    get_event_bus,
     get_rate_limiter,
     get_session_store,
     get_settings,
+    get_snapshot_store,
     get_world_store,
+    get_ws_hub,
+    parse_optional_epoch_header,
+    prepend_first_chunk,
     record_auth_failure,
+    record_recent_event,
+    require_bearer_token,
     require_host_session,
     require_read_auth,
-    stream_file_response,
+    stream_fd_response,
 )
-from peerhost.server.auth import VerifiedToken
+from peerhost.server.auth import TokenService, VerifiedToken
 from peerhost.server.config import ServerSettings
+from peerhost.server.event_bus import (
+    BusEvent,
+    EventBus,
+    EventBusCapacityError,
+    parse_last_event_id,
+)
 from peerhost.server.rate_limit import RateLimiter
-from peerhost.server.session_store import SessionStore, SessionUnauthorizedError
+from peerhost.server.session_store import EpochStaleError, SessionStore, SessionUnauthorizedError
+from peerhost.server.snapshot_store import (
+    BaseRevMismatchError,
+    BlobFormatError,
+    BlobHashMismatchError,
+    BlobNotFoundError,
+    BlobQuotaExceededError,
+    BlobTooLargeError,
+    InvalidBlobHashError,
+    MissingBlobsError,
+    SnapshotNotFoundError,
+    SnapshotPolicyError,
+    SnapshotStore,
+    SnapshotValidationError,
+)
 from peerhost.server.world_store import (
     IntegrityMismatchError,
     InvalidWorldPathError,
@@ -38,17 +91,279 @@ from peerhost.server.world_store import (
     WorldFileNotFoundError,
     WorldStore,
 )
+from peerhost.server.ws_hub import WsHub
+from peerhost.shared.paths import validate_safe_identifier
 from peerhost.shared.protocol import (
+    API_KEY_HEADER,
+    BLOB_BATCH_CONTENT_TYPE,
+    EPOCH_HEADER,
     FILE_HASH_HEADER,
+    MAX_SQLITE_INT64,
+    NODE_ID_HEADER,
+    ROUTE_WORLD_BLOBS,
+    ROUTE_WORLD_BLOBS_BATCH,
+    ROUTE_WORLD_BLOBS_FETCH,
+    ROUTE_WORLD_BLOBS_MISSING,
     ROUTE_WORLD_CONFIG,
+    ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
     ROUTE_WORLD_MANIFEST,
+    ROUTE_WORLD_SNAPSHOTS,
+    ROUTE_WORLD_WS_CONTROL,
+    BlobBatchUploadResponse,
+    BlobsFetchRequest,
+    BlobsMissingRequest,
+    BlobsMissingResponse,
     FileUploadResponse,
+    SnapshotCommitRequest,
+    SnapshotDetailResponse,
+    SnapshotDiffResponse,
+    SnapshotListResponse,
+    SnapshotSummary,
     WorldManifestResponse,
     WorldSyncConfigResponse,
 )
 
+_ALLOWED_BLOB_BATCH_MEDIA_TYPES: frozenset[str] = frozenset(
+    {BLOB_BATCH_CONTENT_TYPE, "application/octet-stream"}
+)
+_ZSTD_MEDIA_TYPE: str = "application/zstd"
+
 router = APIRouter(tags=["world"])
+
+
+async def _record_peer_snapshot_sync(
+    *,
+    node_id: str | None,
+    rev: int,
+    settings: ServerSettings,
+    session_store: SessionStore,
+    ws_hub: WsHub,
+    x_api_key: str | None,
+    authorization: str | None,
+) -> None:
+    """Record server-verified ``last_synced_rev`` only for authenticated snapshot reads."""
+    if node_id is None or not node_id.strip():
+        return
+    try:
+        safe_peer_id = validate_safe_identifier(node_id.strip(), name="node_id")
+    except ValueError:
+        return
+
+    if settings.api_key and TokenService.verify_api_key(x_api_key, settings.api_key):
+        ws_hub.record_synced_rev(safe_peer_id, rev)
+        return
+
+    token = extract_bearer_token(authorization)
+    if token is not None:
+        try:
+            active_host = await session_store.verify_active_host(token)
+        except (SessionUnauthorizedError, EpochStaleError):
+            return
+        if active_host == safe_peer_id:
+            ws_hub.record_synced_rev(safe_peer_id, rev)
+
+
+async def _subscribe_world_events(
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
+    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
+) -> AsyncIterator[AsyncIterator[BusEvent]]:
+    """Enter the world ``EventBus`` subscription before streaming so capacity returns HTTP 503."""
+    parsed_last_id = parse_last_event_id(last_event_id)
+    safe_peer_id: str | None = None
+    if node_id is not None and node_id.strip():
+        with contextlib.suppress(ValueError):
+            safe_peer_id = validate_safe_identifier(node_id.strip(), name="node_id")
+    try:
+        async with event_bus.subscribe(
+            "world",
+            client_ip,
+            peer_id=safe_peer_id,
+            last_event_id=parsed_last_id,
+        ) as stream:
+            yield stream
+    except EventBusCapacityError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+
+class BoundedStreamingResponse(StreamingResponse):
+    """``StreamingResponse`` bounding each ASGI ``send()`` and chunk read by idle & total deadlines.
+
+    Ensures stalled TCP readers terminate promptly and shield-close ``body_iterator`` so
+    shared cold-archive concurrency permits and GC revision pins cannot be held indefinitely.
+    """
+
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        *,
+        idle_timeout_seconds: float | None = None,
+        max_duration_seconds: float | None = None,
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+        media_type: str | None = None,
+    ) -> None:
+        super().__init__(
+            content,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+        self._idle_timeout_seconds = idle_timeout_seconds
+        self._max_duration_seconds = max_duration_seconds
+
+    def _next_timeout(self, deadline: float | None) -> float | None:
+        rem_deadline: float | None = None
+        if deadline is not None:
+            rem_deadline = deadline - time.monotonic()
+            if rem_deadline <= 0:
+                raise TimeoutError("Cold archive stream maximum duration exceeded.")
+        if self._idle_timeout_seconds is None:
+            return rem_deadline
+        if rem_deadline is None:
+            return self._idle_timeout_seconds
+        return min(self._idle_timeout_seconds, rem_deadline)
+
+    async def stream_response(self, send: Send) -> None:
+        deadline = (
+            time.monotonic() + self._max_duration_seconds
+            if self._max_duration_seconds is not None
+            else None
+        )
+
+        async def _bounded_send(message: Message) -> None:
+            timeout = self._next_timeout(deadline)
+            if timeout is not None:
+                with anyio.fail_after(timeout):
+                    await send(message)
+            else:
+                await send(message)
+
+        body_iter = self.body_iterator.__aiter__()
+        try:
+            await _bounded_send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+            while True:
+                timeout = self._next_timeout(deadline)
+                try:
+                    if timeout is not None:
+                        with anyio.fail_after(timeout):
+                            chunk = await body_iter.__anext__()
+                    else:
+                        chunk = await body_iter.__anext__()
+                except StopAsyncIteration:
+                    break
+                if not isinstance(chunk, (bytes, memoryview)):
+                    chunk = chunk.encode(self.charset)
+                await _bounded_send(
+                    {
+                        "type": "http.response.body",
+                        "body": chunk,
+                        "more_body": True,
+                    }
+                )
+            await _bounded_send(
+                {
+                    "type": "http.response.body",
+                    "body": b"",
+                    "more_body": False,
+                }
+            )
+        finally:
+            aclose = getattr(body_iter, "aclose", None)
+            if callable(aclose):
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                    await aclose()
+
+
+async def _close_async_iter(iterator: AsyncIterator[bytes]) -> None:
+    aclose = getattr(iterator, "aclose", None)
+    if callable(aclose):
+        with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+            await aclose()
+
+
+def _is_wildcard_if_none_match(if_none_match: str | None) -> bool:
+    """Return ``True`` when ``If-None-Match`` contains the RFC 9110 ``*`` wildcard token."""
+    if not if_none_match:
+        return False
+    return any(part.strip() == "*" for part in if_none_match.split(","))
+
+
+async def _start_archive_stream(
+    snapshot_store: SnapshotStore,
+    rev: int | None,
+    *,
+    filename: str,
+) -> StreamingResponse:
+    """Pre-fetch the first compressed chunk so missing snapshots return clean HTTP 404."""
+    started_at = time.monotonic()
+    idle_timeout = snapshot_store.cold_archive_idle_timeout_seconds
+    max_duration = snapshot_store.cold_archive_max_duration_seconds
+    iterator = snapshot_store.stream_cold_archive(rev).__aiter__()
+    try:
+        first_chunk = await iterator.__anext__()
+    except StopAsyncIteration:
+        first_chunk = b""
+    except SnapshotNotFoundError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (BlobNotFoundError, SnapshotValidationError, ValueError) as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Cold archive stream busy or timed out; please retry.",
+            headers={"Retry-After": "5"},
+        ) from exc
+    except BlobHashMismatchError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Snapshot blob integrity verification failed.",
+        ) from exc
+    except BaseException:
+        await _close_async_iter(iterator)
+        raise
+
+    remaining_max: float | None = None
+    if max_duration is not None:
+        remaining_max = max_duration - (time.monotonic() - started_at)
+        if remaining_max <= 0:
+            await _close_async_iter(iterator)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Cold archive stream timed out; please retry.",
+                headers={"Retry-After": "5"},
+            )
+
+    return BoundedStreamingResponse(
+        prepend_first_chunk(first_chunk, iterator),
+        idle_timeout_seconds=idle_timeout,
+        max_duration_seconds=remaining_max,
+        media_type=_ZSTD_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# v2 World files + v3 DELETE /world/files/{relative_path:path}
+# ---------------------------------------------------------------------------
 
 
 @router.post(
@@ -67,6 +382,7 @@ async def upload_world_file(
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
     x_file_hash: Annotated[str | None, Header(alias=FILE_HASH_HEADER)] = None,
     content_length: Annotated[str | None, Header(alias="Content-Length")] = None,
+    expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> FileUploadResponse:
     """Stream an uploaded World file from the active Host with SHA-256 verification."""
     token, verified = host_session
@@ -99,7 +415,12 @@ async def upload_world_file(
                 ),
             )
 
-    commit_guard = functools.partial(session_store.run_if_active_host, token)
+    commit_guard = functools.partial(
+        session_store.run_if_active_host,
+        token,
+        expected_epoch=expected_epoch,
+        verified=verified,
+    )
     try:
         await world_store.save_stream(
             relative_path,
@@ -107,6 +428,9 @@ async def upload_world_file(
             request.stream(),
             commit_guard=commit_guard,
         )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
     except SessionUnauthorizedError as exc:
         record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
         raise HTTPException(
@@ -148,9 +472,9 @@ async def download_world_file(
     relative_path: str,
     world_store: Annotated[WorldStore, Depends(get_world_store)],
 ) -> StreamingResponse:
-    """Stream a World file in 64 KiB chunks after containment and policy checks."""
+    """Stream a World file via an ``O_NOFOLLOW`` fd pinned off the event loop."""
     try:
-        target_path, size = world_store.open_download(relative_path)
+        fd, size = await world_store.open_download_handle(relative_path)
     except InvalidWorldPathError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except PolicyViolationError as exc:
@@ -158,7 +482,57 @@ async def download_world_file(
     except WorldFileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
-    return stream_file_response(target_path, size)
+    return stream_fd_response(fd, size)
+
+
+@router.delete(
+    f"{ROUTE_WORLD_FILES}/{{file_path:path}}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
+async def delete_world_file(
+    file_path: str,
+    host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    world_store: Annotated[WorldStore, Depends(get_world_store)],
+    rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+    auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
+) -> Response:
+    """Delete a single policy-allowed World file as the active Host (idempotent 204)."""
+    token, verified = host_session
+    enforce_jti_rate_limit(rate_limiter, "upload", verified.jti)
+
+    commit_guard = functools.partial(
+        session_store.run_if_active_host,
+        token,
+        expected_epoch=expected_epoch,
+        verified=verified,
+    )
+    try:
+        await world_store.delete_file(file_path, commit_guard=commit_guard)
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
+    except SessionUnauthorizedError as exc:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except PolicyViolationError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except InvalidWorldPathError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------------------
+# v2 World config & cached ETag manifest
+# ---------------------------------------------------------------------------
 
 
 @router.get(
@@ -174,7 +548,7 @@ async def get_world_config(
     settings: Annotated[ServerSettings, Depends(get_settings)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
 ) -> WorldSyncConfigResponse:
-    """Return active Sync Policy rules and declarative launch/tunnel configuration."""
+    """Return active Sync Policy rules and declarative launch/tunnel/v3 sync configuration."""
     return settings.to_sync_config(world_store.policy)
 
 
@@ -188,10 +562,561 @@ async def get_world_config(
     ],
 )
 async def get_world_manifest(
+    response: Response,
     world_store: Annotated[WorldStore, Depends(get_world_store)],
-) -> WorldManifestResponse:
-    """Return the deterministically sorted SHA-256 manifest of synchronized World files."""
-    return await world_store.build_manifest()
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+) -> WorldManifestResponse | Response:
+    """Return the deterministically sorted SHA-256 manifest with ETag / 304 support."""
+    if "build_manifest" in world_store.__dict__:
+        manifest = await world_store.build_manifest()
+        digest = hashlib.sha256()
+        for entry in manifest.files:
+            digest.update(f"{entry.path}\0{entry.hash}\0{entry.size}\n".encode())
+        etag = f'"{digest.hexdigest()[:32]}"'
+    else:
+        manifest, etag = await world_store.build_manifest_with_etag()
+    if etag_matches(if_none_match, etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+    response.headers["ETag"] = etag
+    return manifest
 
 
-__all__ = ["router"]
+# ---------------------------------------------------------------------------
+# v3 CAS BLAKE3 blob endpoints (static routes strictly before /{blob_hash})
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    ROUTE_WORLD_BLOBS_MISSING,
+    status_code=status.HTTP_200_OK,
+    response_model=BlobsMissingResponse,
+)
+async def find_missing_blobs(
+    payload: BlobsMissingRequest,
+    host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+) -> BlobsMissingResponse:
+    """Return which lowercase 64-hex BLAKE3 digests are absent from the CAS store."""
+    _, verified = host_session
+    enforce_jti_batch_rate_limit(rate_limiter, settings, "blob_batch", verified.jti)
+    try:
+        missing = await snapshot_store.find_missing_blobs(payload.hashes)
+    except InvalidBlobHashError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return BlobsMissingResponse(missing=missing)
+
+
+@router.post(
+    ROUTE_WORLD_BLOBS_BATCH,
+    status_code=status.HTTP_201_CREATED,
+    response_model=BlobBatchUploadResponse,
+)
+async def upload_blob_batch(
+    request: Request,
+    host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+    auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    content_type: Annotated[str | None, Header(alias="Content-Type")] = None,
+    content_length: Annotated[str | None, Header(alias="Content-Length")] = None,
+    expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
+) -> BlobBatchUploadResponse:
+    """Ingest a ``PHB1`` binary blob batch atomically under active Host epoch fencing."""
+    token, verified = host_session
+    enforce_jti_batch_rate_limit(rate_limiter, settings, "blob_batch", verified.jti)
+
+    if content_type is not None and content_type.strip():
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        if media_type not in _ALLOWED_BLOB_BATCH_MEDIA_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=f"Expected Content-Type '{BLOB_BATCH_CONTENT_TYPE}'.",
+            )
+
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            declared = -1
+        if declared > settings.max_batch_wire_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Blob batch exceeds maximum wire size "
+                    f"({settings.max_batch_wire_bytes} bytes)."
+                ),
+            )
+
+    commit_guard = functools.partial(
+        session_store.run_if_active_host,
+        token,
+        expected_epoch=expected_epoch,
+        verified=verified,
+    )
+    try:
+        return await snapshot_store.put_blob_batch(
+            request.stream(),
+            commit_guard=commit_guard,
+            max_wire_bytes=settings.max_batch_wire_bytes,
+            max_raw_bytes=settings.max_batch_raw_bytes,
+        )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
+    except SessionUnauthorizedError as exc:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except (InvalidBlobHashError, BlobFormatError, BlobHashMismatchError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except BlobTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except BlobQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail=str(exc),
+        ) from exc
+
+
+@router.post(
+    ROUTE_WORLD_BLOBS_FETCH,
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(check_download_rate_limit("blob_fetch")),
+        Depends(require_read_auth),
+    ],
+)
+async def fetch_blob_batch(
+    payload: BlobsFetchRequest,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+) -> StreamingResponse:
+    """Stream requested CAS blobs as a framed ``PHB1`` binary batch."""
+    iterator = snapshot_store.iter_blobs_batch(
+        payload.hashes,
+        zstd_hashes=payload.zstd_hashes,
+        max_response_bytes=settings.max_batch_wire_bytes,
+    ).__aiter__()
+    try:
+        first_chunk = await iterator.__anext__()
+    except StopAsyncIteration:
+        first_chunk = b""
+    except (InvalidBlobHashError, BlobFormatError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except BlobNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except BlobTooLargeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=str(exc),
+        ) from exc
+    except BaseException:
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                await aclose()
+        raise
+
+    return StreamingResponse(
+        prepend_first_chunk(first_chunk, iterator),
+        media_type=BLOB_BATCH_CONTENT_TYPE,
+    )
+
+
+@router.get(
+    f"{ROUTE_WORLD_BLOBS}/{{blob_hash}}",
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(check_download_rate_limit("blob_download")),
+        Depends(require_read_auth),
+    ],
+)
+async def get_blob(
+    blob_hash: str,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+) -> Response:
+    """Stream a single immutable uncompressed BLAKE3 blob via an ``O_NOFOLLOW`` descriptor."""
+    try:
+        fd, size = await snapshot_store.open_blob_handle(blob_hash)
+    except InvalidBlobHashError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except BlobNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    etag = f'"{blob_hash}"'
+    cache_visibility = "public" if settings.allow_anonymous_read else "private"
+    headers = {
+        "Cache-Control": f"{cache_visibility}, max-age=31536000, immutable",
+        "ETag": etag,
+    }
+    if etag_matches(if_none_match, etag):
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+    return stream_fd_response(fd, size, headers=headers)
+
+
+# ---------------------------------------------------------------------------
+# v3 Atomic snapshot endpoints (static /latest* strictly before /{rev:int})
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    ROUTE_WORLD_SNAPSHOTS,
+    status_code=status.HTTP_200_OK,
+    response_model=SnapshotListResponse,
+    dependencies=[
+        Depends(check_rate_limit("manifest")),
+        Depends(require_read_auth),
+    ],
+)
+async def list_world_snapshots(
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0, le=MAX_SQLITE_INT64)] = 0,
+) -> SnapshotListResponse:
+    """Return newest-first paginated snapshot summaries."""
+    return await snapshot_store.list_snapshots(limit=limit, offset=offset)
+
+
+@router.post(
+    ROUTE_WORLD_SNAPSHOTS,
+    status_code=status.HTTP_201_CREATED,
+    response_model=SnapshotSummary,
+)
+async def commit_world_snapshot(
+    request: Request,
+    response: Response,
+    token: Annotated[str, Depends(require_bearer_token)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+    auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    header_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
+) -> SnapshotSummary | JSONResponse:
+    """Atomically commit a new Snapshot inside ``SessionStore.run_if_active_host``."""
+    # DRA-01: Run Bearer auth, revocation, active-host fencing, and JTI rate limit
+    # strictly BEFORE buffering or parsing up to 32 MiB of JSON request body.
+    verified = decode_and_check_revoked_bearer(
+        token, session_store, auth_failure_limiter, client_ip
+    )
+    enforce_jti_batch_rate_limit(rate_limiter, settings, "snapshot_commit", verified.jti)
+    try:
+        await session_store.verify_active_host_claims(
+            token,
+            expected_epoch=verified.epoch,
+            verified=verified,
+        )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
+    except SessionUnauthorizedError as exc:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+    raw_body = await request.body()
+    try:
+        payload = await anyio.to_thread.run_sync(
+            SnapshotCommitRequest.model_validate_json, raw_body
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=jsonable_encoder(exc.errors(include_url=False)),
+        ) from exc
+
+    if header_epoch is not None and header_epoch != payload.expected_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{EPOCH_HEADER} header conflicts with expected_epoch in request body.",
+        )
+
+    # Amendment #2 global lock order:
+    # SessionStore._async_lock -> .session.lock -> SnapshotStore._write_lock
+    commit_guard = functools.partial(
+        session_store.run_if_active_host,
+        token,
+        expected_epoch=payload.expected_epoch,
+        verified=verified,
+    )
+    try:
+        detail = await snapshot_store.commit_snapshot(
+            base_rev=payload.base_rev,
+            host_epoch=payload.expected_epoch,
+            host_id=verified.subject,
+            files=payload.files,
+            deleted=payload.deleted,
+            actor=verified.subject,
+            kind="commit",
+            note=payload.note,
+            raw_bytes_equivalent=payload.raw_bytes_equivalent,
+            uploaded_bytes=payload.uploaded_bytes,
+            commit_guard=commit_guard,
+        )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
+    except SessionUnauthorizedError as exc:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except BaseRevMismatchError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": str(exc),
+                "code": "BASE_REV_MISMATCH",
+                "head_rev": exc.head_rev,
+            },
+        )
+    except MissingBlobsError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={
+                "detail": str(exc),
+                "code": "MISSING_BLOBS",
+                "missing": exc.missing,
+            },
+        )
+    except BlobQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail=str(exc),
+        ) from exc
+    except SnapshotPolicyError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except (SnapshotValidationError, InvalidBlobHashError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    summary = detail.summary
+    request.app.state.head_rev = summary.rev
+    ws_hub.record_synced_rev(verified.subject, summary.rev)
+    standby_id = ws_hub.election.designated_standby(verified.subject, summary.rev)
+    event_payload = {
+        "rev": summary.rev,
+        "parent_rev": summary.parent_rev,
+        "host_epoch": summary.host_epoch,
+        "host_id": summary.host_id,
+        "kind": summary.kind,
+        "tree_digest": summary.tree_digest,
+        "file_count": summary.file_count,
+        "total_raw_bytes": summary.total_raw_bytes,
+        "uploaded_bytes": summary.uploaded_bytes,
+        "changed_files": summary.changed_files,
+        "deleted_files": summary.deleted_files,
+        "ts": summary.created_at,
+    }
+    event_id = event_bus.publish(
+        "snapshot_committed",
+        event_payload,
+        channel="world",
+        priority_peer_id=standby_id,
+    )
+    record_recent_event(
+        request.app.state, event_id=event_id, event="snapshot_committed", data=event_payload
+    )
+
+    if summary.etag:
+        response.headers["ETag"] = summary.etag
+    response.headers[EPOCH_HEADER] = str(summary.host_epoch)
+    return summary
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/latest",
+    status_code=status.HTTP_200_OK,
+    response_model=SnapshotDetailResponse,
+    dependencies=[
+        Depends(check_rate_limit("manifest")),
+        Depends(require_read_auth),
+    ],
+)
+async def get_latest_world_snapshot(
+    response: Response,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> SnapshotDetailResponse | Response:
+    """Return the latest committed Snapshot revision with ETag / 304 support."""
+    try:
+        detail, etag = await snapshot_store.get_snapshot(None)
+    except SnapshotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    is_not_modified = etag_matches(if_none_match, etag)
+    if not (is_not_modified and _is_wildcard_if_none_match(if_none_match)):
+        await _record_peer_snapshot_sync(
+            node_id=node_id,
+            rev=detail.summary.rev,
+            settings=settings,
+            session_store=session_store,
+            ws_hub=ws_hub,
+            x_api_key=x_api_key,
+            authorization=authorization,
+        )
+    if is_not_modified:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+    response.headers["ETag"] = etag
+    return detail
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/latest/archive",
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(check_download_rate_limit("snapshot_archive")),
+        Depends(require_read_auth),
+    ],
+)
+async def download_latest_world_snapshot_archive(
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+) -> StreamingResponse:
+    """Stream the latest Snapshot revision as a linear ``zstd``-compressed POSIX tar."""
+    return await _start_archive_stream(snapshot_store, None, filename="world-latest.tar.zst")
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/{{rev_a:int}}/diff/{{rev_b:int}}",
+    status_code=status.HTTP_200_OK,
+    response_model=SnapshotDiffResponse,
+    dependencies=[
+        Depends(check_rate_limit("manifest")),
+        Depends(require_read_auth),
+    ],
+)
+async def diff_world_snapshots(
+    rev_a: Annotated[int, Path(ge=0, le=MAX_SQLITE_INT64)],
+    rev_b: Annotated[int, Path(ge=0, le=MAX_SQLITE_INT64)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+) -> SnapshotDiffResponse:
+    """Compute file/chunk diff and estimated delta bytes between two Snapshot revisions."""
+    try:
+        return await snapshot_store.diff_snapshots(rev_a, rev_b)
+    except SnapshotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (SnapshotValidationError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/{{rev:int}}/archive",
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(check_download_rate_limit("snapshot_archive")),
+        Depends(require_read_auth),
+    ],
+)
+async def download_world_snapshot_archive(
+    rev: Annotated[int, Path(ge=1, le=MAX_SQLITE_INT64)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+) -> StreamingResponse:
+    """Stream Snapshot ``rev`` as a linear ``zstd``-compressed POSIX tar archive."""
+    return await _start_archive_stream(snapshot_store, rev, filename=f"world-rev-{rev}.tar.zst")
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/{{rev:int}}",
+    status_code=status.HTTP_200_OK,
+    response_model=SnapshotDetailResponse,
+    dependencies=[
+        Depends(check_rate_limit("manifest")),
+        Depends(require_read_auth),
+    ],
+)
+async def get_world_snapshot(
+    rev: Annotated[int, Path(ge=1, le=MAX_SQLITE_INT64)],
+    response: Response,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> SnapshotDetailResponse | Response:
+    """Return full Snapshot detail for ``rev`` with ETag / 304 support."""
+    try:
+        detail, etag = await snapshot_store.get_snapshot(rev)
+    except SnapshotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    is_not_modified = etag_matches(if_none_match, etag)
+    if not (is_not_modified and _is_wildcard_if_none_match(if_none_match)):
+        await _record_peer_snapshot_sync(
+            node_id=node_id,
+            rev=detail.summary.rev,
+            settings=settings,
+            session_store=session_store,
+            ws_hub=ws_hub,
+            x_api_key=x_api_key,
+            authorization=authorization,
+        )
+    if is_not_modified:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+    response.headers["ETag"] = etag
+    return detail
+
+
+# ---------------------------------------------------------------------------
+# v3 Native FastAPI SSE event stream & WebSocket control plane
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    ROUTE_WORLD_EVENTS,
+    response_class=EventSourceResponse,
+    dependencies=[
+        Depends(check_rate_limit("world_events")),
+        Depends(require_read_auth),
+    ],
+)
+async def stream_world_events(
+    stream: Annotated[AsyncIterator[BusEvent], Depends(_subscribe_world_events)],
+) -> AsyncIterator[ServerSentEvent]:
+    """Stream isolated ``world``-channel SSE events with ``Last-Event-ID`` replay."""
+    yield ServerSentEvent(comment="connected")
+    async for ev in stream:
+        yield ServerSentEvent(data=ev.data, event=ev.event, id=str(ev.id))
+
+
+@router.websocket(ROUTE_WORLD_WS_CONTROL)
+async def ws_world_control(websocket: WebSocket) -> None:
+    """Serve the bidirectional peer failover/heartbeat WebSocket control plane."""
+    settings: ServerSettings = websocket.app.state.settings
+    ws_hub: WsHub = websocket.app.state.ws_hub
+    client_ip = extract_client_ip(websocket, settings)
+    await ws_hub.handle_connection(websocket, client_ip=client_ip)
+
+
+__all__ = ["BoundedStreamingResponse", "router"]

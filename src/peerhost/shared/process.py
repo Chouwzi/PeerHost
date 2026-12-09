@@ -33,6 +33,9 @@ CREATE_TIME_TOLERANCE_SECONDS: float = 1.0
 _JAVA_ENV_VARS: frozenset[str] = frozenset(
     {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"}
 )
+_STRIPPED_ENV_VARS: frozenset[str] = frozenset(
+    {"TUNNEL_TOKEN", "RCON_PASSWORD", "FRP_AUTH_TOKEN", "RATHOLE_TOKEN"}
+)
 
 
 def sanitized_subprocess_env(
@@ -43,16 +46,18 @@ def sanitized_subprocess_env(
 ) -> dict[str, str]:
     """Return a child-process environment stripped of PeerHost secrets and tokens.
 
-    Removes every variable whose uppercased name starts with ``PEERHOST_`` or equals
-    ``TUNNEL_TOKEN``. When ``strip_java_opts=True``, also removes JVM option/classpath
-    injection variables (``JAVA_TOOL_OPTIONS``, ``_JAVA_OPTIONS``, ``JDK_JAVA_OPTIONS``,
-    ``CLASSPATH``). Overlays ``extra`` last when provided.
+    Removes every variable whose uppercased name starts with ``PEERHOST_`` or matches
+    one of the bare credential variables (``TUNNEL_TOKEN``, ``RCON_PASSWORD``,
+    ``FRP_AUTH_TOKEN``, ``RATHOLE_TOKEN``). When ``strip_java_opts=True``, also
+    removes JVM option/classpath injection variables (``JAVA_TOOL_OPTIONS``,
+    ``_JAVA_OPTIONS``, ``JDK_JAVA_OPTIONS``, ``CLASSPATH``). Overlays ``extra`` last
+    when provided.
     """
     source = os.environ if base_env is None else base_env
     cleaned: dict[str, str] = {}
     for key, value in source.items():
         upper_key = key.upper()
-        if upper_key.startswith("PEERHOST_") or upper_key == "TUNNEL_TOKEN":
+        if upper_key.startswith("PEERHOST_") or upper_key in _STRIPPED_ENV_VARS:
             continue
         if strip_java_opts and upper_key in _JAVA_ENV_VARS:
             continue

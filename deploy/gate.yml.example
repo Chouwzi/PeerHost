@@ -1,0 +1,89 @@
+# Minekube Gate configuration template for PeerHost v3 (FULL PROXY MODE).
+#
+# Copy to `deploy/gate.yml` (chmod 600). Never commit `deploy/gate.yml` with a real secret.
+# Gate reads `GATE_VELOCITY_SECRET` from the environment automatically (configured in
+# deploy/docker-compose.yml), or you may substitute `${PEERHOST_VELOCITY_SECRET}` with `envsubst`.
+#
+# IMPORTANT: Keep `lite.enabled: false` (full proxy mode). Gate Lite performs raw TCP
+# splicing and CANNOT retain connected players in PicoLimbo during host failover or crash.
+
+config:
+  # Public Minecraft Java Edition proxy listener (the ONLY public Gate port).
+  bind: 0.0.0.0:25565
+
+  # Authenticate players against Mojang session servers at the proxy edge.
+  onlineMode: true
+
+  # Initial static server list. The active PeerHost game server slot (host-<id>-e<epoch>
+  # at 127.0.0.1:25600..25631) is registered and unregistered dynamically by the Coordinator
+  # over Gate's loopback ConnectRPC API.
+  servers:
+    limbo: 127.0.0.1:25570
+
+  # Fallback order when players first join (with no active host) or drop from a backend.
+  try:
+    - limbo
+
+  # Move active players back to `limbo` automatically instead of kicking them to the menu
+  # when the active Minecraft host crashes or closes its tunnel.
+  failoverOnUnexpectedServerDisconnect: true
+
+  # Player IP and UUID forwarding to backend servers.
+  # - velocity: Required for Paper 1.13.2+, Purpur, Folia, Fabric (FabricProxy-Lite), and
+  #   NeoForge/Forge (Proxy Compatible Forge). Backend must set `online-mode=false` and share
+  #   the exact same Velocity secret (store OUTSIDE synced world_dir; never leak to peers).
+  # - none: Use ONLY for pure unmodified Vanilla `server.jar` (which lacks Velocity forwarding
+  #   support). WARNING: `forwarding.mode: none` forces offline UUIDs on the backend server;
+  #   also set `[forwarding] method = "NONE"` in `picolimbo.toml`.
+  forwarding:
+    mode: velocity
+    velocitySecret: "${PEERHOST_VELOCITY_SECRET}"
+
+  # Keep Lite mode disabled so Gate terminates the Minecraft protocol and preserves sessions.
+  lite:
+    enabled: false
+
+  # Timeouts.
+  # Note: readTimeout stays at 30s to tolerate brief GC pauses on modded/Paper backends.
+  # On sudden host power cut, the PeerHost Coordinator proactively calls ConnectPlayer(p, "limbo")
+  # and UnregisterServer(...) to trigger immediate (<100ms) failover instead of waiting 30s.
+  connectionTimeout: 5s
+  readTimeout: 30s
+  writeTimeout: 10s
+
+  compression:
+    threshold: 256
+    level: -1
+
+  status:
+    motd: |
+      PeerHost Minecraft Network
+      Auto-failover proxy enabled
+    showMaxPlayers: 20
+    logPingRequests: false
+    announceForge: false
+
+  brandSuffix: " (PeerHost)"
+  acceptTransfers: false
+
+  # Disable legacy BungeeCord plugin messaging channel (not used by Velocity modern forwarding).
+  bungeePluginChannelEnabled: false
+
+  # Require explicit permissions for builtin proxy commands (/server, /send, /glist) in production.
+  builtinCommands: true
+  requireBuiltinCommandPermissions: true
+  announceProxyCommands: false
+
+  forceKeyAuthentication: true
+  onlineModeKickExistingPlayers: false
+  debug: false
+
+  shutdownReason: |
+    Proxy is restarting.
+    Please reconnect in a moment.
+
+# Gate ConnectRPC HTTP/1.1 JSON + h2c API (NO built-in authentication!).
+# SECURITY: MUST remain bound strictly to 127.0.0.1:8080. NEVER set 0.0.0.0:8080.
+api:
+  enabled: true
+  bind: 127.0.0.1:8080

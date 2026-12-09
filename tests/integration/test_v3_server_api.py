@@ -254,7 +254,7 @@ class TestV3ServerSettings:
     def test_defaults_and_repr_hides_admin_key(self, tmp_path: Path) -> None:
         settings = _make_settings(tmp_path)
         assert settings.resolved_blobs_dir == (tmp_path / "storage" / "blobs").resolve()
-        assert settings.tunnel_provider == "cloudflared"
+        assert settings.tunnel_provider == "frp"
         assert settings.proxy_enabled is False
         assert settings.limbo_server == "limbo"
         assert settings.retain_snapshots == 5
@@ -1394,7 +1394,7 @@ class TestV3AdminDashboardApis:
             assert fo.status_code == 200
             fo_body = fo.json()
             assert fo_body["proxy"]["enabled"] is False
-            assert fo_body["tunnel"]["provider"] == "cloudflared"
+            assert fo_body["tunnel"]["provider"] == "frp"
             assert fo_body["ws_clients"] == 0
 
             rel = await client.post(

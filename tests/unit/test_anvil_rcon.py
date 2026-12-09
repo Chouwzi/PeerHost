@@ -644,7 +644,7 @@ class TestProtocolV3:
         cfg = WorldSyncConfigResponse(restricted=[], ignored=[], readonly=[])
         assert cfg.protocol_version == 3
         assert cfg.delta_sync_enabled is True
-        assert cfg.tunnel_provider == "cloudflared"
+        assert cfg.tunnel_provider == "frp"
         assert cfg.proxy_enabled is False
         assert cfg.snapshot_interval_seconds == 60
         assert cfg.ws_heartbeat_interval == 1.0

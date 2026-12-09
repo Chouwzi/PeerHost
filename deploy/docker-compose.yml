@@ -216,7 +216,7 @@ services:
       PEERHOST_TRUSTED_PROXY_IPS: "127.0.0.1/32,::1/128"
       PEERHOST_PROXY_ENABLED: "true"
       PEERHOST_GATE_API_URL: "http://127.0.0.1:8080"
-      PEERHOST_TUNNEL_PROVIDER: "${PEERHOST_TUNNEL_PROVIDER:-rathole}"
+      PEERHOST_TUNNEL_PROVIDER: "${PEERHOST_TUNNEL_PROVIDER:-frp}"
       PEERHOST_GAME_HOSTNAME: "${PEERHOST_GAME_HOSTNAME:-mc.example.com}"
       # Optional: set PEERHOST_ADMIN_KEY (>= 24 chars, distinct from SECRET_KEY & API_KEY)
       # to enable the /admin web dashboard; leave empty to keep /admin fail-closed (404).

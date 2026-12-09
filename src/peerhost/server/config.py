@@ -219,7 +219,7 @@ class ServerSettings(BaseSettings):
     )
     gate_api_url: str = Field(default="")
     allow_remote_gate_api: bool = Field(default=False)
-    tunnel_provider: TunnelProvider = Field(default="cloudflared")
+    tunnel_provider: TunnelProvider = Field(default="frp")
     proxy_enabled: bool = Field(default=False)
     limbo_server: str = Field(default=DEFAULT_LIMBO_SERVER)
     slot_port_start: int = Field(default=DEFAULT_SLOT_PORT_START, ge=1024, le=65535)

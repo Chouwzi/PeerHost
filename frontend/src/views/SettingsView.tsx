@@ -14,10 +14,10 @@ import { useI18n } from "../lib/i18n";
 import { parseJvmMemoryMb } from "../lib/validators";
 
 const TUNNEL_OPTIONS: ReadonlyArray<TunnelProvider> = [
-  "cloudflared",
-  "rathole",
   "frp",
+  "rathole",
   "none",
+  "cloudflared",
 ];
 
 function parseOptionalInt(raw: string): number | null {

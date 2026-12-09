@@ -214,15 +214,16 @@ To enable direct player connections (`mc.example.com:25565`) and seamless failov
   - `--profile frp`: TLS-enforced `frps` with dynamic per-epoch ports (`:7000`, `127.0.0.1:25600-25631`, dashboard disabled).
 - Uses `network_mode: host` so internal sockets stay strictly on Linux loopback (`127.0.0.1`) without Docker bridge firewall bypasses.
 
-Set `PEERHOST_PROXY_ENABLED=true`, `PEERHOST_GATE_API_URL=http://127.0.0.1:8080`, and `PEERHOST_TUNNEL_PROVIDER=rathole` (or `frp`) on the Coordinator. See [`deploy/README.md`](deploy/README.md) for secret generation, `envsubst` rendering, `systemd`, Caddy TLS, and `ufw` rules.
+Set `PEERHOST_PROXY_ENABLED=true`, `PEERHOST_GATE_API_URL=http://127.0.0.1:8080`, and `PEERHOST_TUNNEL_PROVIDER=frp` (default, or `rathole` / `none`) on the Coordinator. See [`deploy/README.md`](deploy/README.md) for secret generation, `envsubst` rendering, `systemd`, Caddy TLS, and `ufw` rules.
 
 ### 3. Pluggable Client Tunnel Setup (Credential Isolation)
 
-Active **Host** clients support `PEERHOST_TUNNEL_PROVIDER=cloudflared | rathole | frp | none`:
+Active **Host** clients support `PEERHOST_TUNNEL_PROVIDER=frp | rathole | none | cloudflared`:
 
-- **`cloudflared`** (default): supply a narrow-scoped run token via `PEERHOST_TUNNEL_TOKEN` (passed via env var, never CLI argv) or external config files strictly outside `PEERHOST_WATCH_DIR`. Optionally pin a binary hash with `PEERHOST_CLOUDFLARED_SHA256`. Synced `watch_dir/cloudflared-tunnel/` binaries are disabled by default (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`).
-- **`rathole` / `frp`**: configure `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, and (for `rathole`) `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY`. Optionally pin the binary digest via `PEERHOST_TUNNEL_BIN_SHA256`.
-- **`none`**: skips spawning a tunnel process (e.g., LAN or externally managed overlay network).
+- **`frp`** (default — best balance of direct low latency, dynamic per-epoch Gate failover slots, active security maintenance, and CA-verified TLS/mTLS): configure `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, and `PEERHOST_FRP_TLS_TRUSTED_CA_FILE`. Optionally pin the binary digest via `PEERHOST_TUNNEL_BIN_SHA256`.
+- **`rathole`** (ultra-low ~3–5 MB VPS RAM, Noise X25519 pinned public key without TLS certs): configure `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, and `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` (uses static `slot-0`..`slot-31` in `deploy/rathole-server.toml.example`).
+- **`none`**: skips spawning a reverse-tunnel daemon (lowest possible latency when Host PCs connect over WireGuard/Tailscale or LAN).
+- **`cloudflared`** (legacy v2 compatibility): supply a narrow-scoped run token via `PEERHOST_TUNNEL_TOKEN` (passed via env var, never CLI argv) or external config files strictly outside `PEERHOST_WATCH_DIR`. Optionally pin a binary hash with `PEERHOST_CLOUDFLARED_SHA256`. Synced `watch_dir/cloudflared-tunnel/` binaries are disabled by default (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`).
 
 > [!IMPORTANT]
 > Never place `cert.pem`, `config.yaml`, `forwarding.secret`, `paper-global.yml`, `rathole*.toml`, `frp*.toml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*`, or `<tunnel-uuid>.json` inside `app/storage/world_data/` or `watch_dir`. `SyncPolicy` blocks host credentials from manifests and downloads.
@@ -327,7 +328,7 @@ All settings use the `PEERHOST_` prefix and override JSON templates. See [`.env.
 | `PEERHOST_WS_LOCAL_LEASE_TIMEOUT` | Client | Asymmetric local Host watchdog `T_local` (must be `< T_coord`). | `4.0` |
 | `PEERHOST_PROXY_ENABLED` | Server | Enable Minekube Gate ConnectRPC integration. | `false` |
 | `PEERHOST_GATE_API_URL` | Server | Loopback Gate ConnectRPC URL (e.g. `http://127.0.0.1:8080`). | `""` |
-| `PEERHOST_TUNNEL_PROVIDER` | Server / Client | Outbound reverse tunnel (`cloudflared` \| `rathole` \| `frp` \| `none`). | `cloudflared` |
+| `PEERHOST_TUNNEL_PROVIDER` | Server / Client | Outbound reverse tunnel (`frp` \| `rathole` \| `none` \| `cloudflared`). | `frp` |
 | `PEERHOST_SLOT_PORT_START` / `_COUNT` | Server | Loopback backend port pool registered with Gate. | `25600` / `32` |
 | `PEERHOST_DELTA_SYNC_ENABLED` | Client | Enable v3 Anvil chunk-slot CAS delta sync. | `true` |
 | `PEERHOST_USE_HTTP2` | Client | Enable HTTP/2 multiplexing when `h2` is installed. | `true` |

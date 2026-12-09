@@ -214,15 +214,16 @@ curl -fsS http://127.0.0.1:8000/health
   - `--profile frp`: `frps` ép buộc TLS, mở cổng động theo từng epoch (`:7000`, `127.0.0.1:25600-25631`, tắt sẵn dashboard).
 - Stack dùng `network_mode: host` để toàn bộ cổng nội bộ chỉ nằm trên `127.0.0.1`, tránh việc Docker bridge tự vượt tường lửa `ufw`.
 
-Trên Coordinator, bật `PEERHOST_PROXY_ENABLED=true`, `PEERHOST_GATE_API_URL=http://127.0.0.1:8080` và `PEERHOST_TUNNEL_PROVIDER=rathole` (hoặc `frp`). Xem chi tiết từng lệnh tạo khóa, render `envsubst`, `systemd`, Caddy HTTPS và `ufw` tại [`deploy/README.md`](deploy/README.md).
+Trên Coordinator, bật `PEERHOST_PROXY_ENABLED=true`, `PEERHOST_GATE_API_URL=http://127.0.0.1:8080` và `PEERHOST_TUNNEL_PROVIDER=frp` (mặc định, hoặc `rathole` / `none`). Xem chi tiết từng lệnh tạo khóa, render `envsubst`, `systemd`, Caddy HTTPS và `ufw` tại [`deploy/README.md`](deploy/README.md).
 
 ### 3. Cấu hình Tunnel trên máy Host (tách biệt khóa bí mật)
 
-Máy **Host** chọn loại tunnel qua `PEERHOST_TUNNEL_PROVIDER=cloudflared | rathole | frp | none`:
+Máy **Host** chọn loại tunnel qua `PEERHOST_TUNNEL_PROVIDER=frp | rathole | none | cloudflared`:
 
-- **`cloudflared`** (mặc định): dùng token riêng cấp cho Host qua `PEERHOST_TUNNEL_TOKEN` (truyền bằng biến môi trường, không hiện trên dòng lệnh) hoặc file cấu hình nằm ngoài `PEERHOST_WATCH_DIR`. Có thể ghim SHA-256 qua `PEERHOST_CLOUDFLARED_SHA256`. Mặc định chặn chạy file `cloudflared` nằm trong `watch_dir/cloudflared-tunnel/` (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`).
-- **`rathole` / `frp`**: điền `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, và `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` (nếu dùng `rathole`). Có thể ghim mã băm file chạy qua `PEERHOST_TUNNEL_BIN_SHA256`.
-- **`none`**: không tự mở tunnel (phù hợp mạng LAN hoặc mạng riêng đã cấu hình sẵn).
+- **`frp`** (mặc định — độ trễ thấp đi thẳng về VPS, mở cổng động theo từng lượt đổi Host với Gate, được bảo trì và vá bảo mật thường xuyên): điền `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN` và bật xác thực CA qua `PEERHOST_FRP_TLS_TRUSTED_CA_FILE`. Có thể ghim mã băm file chạy qua `PEERHOST_TUNNEL_BIN_SHA256`.
+- **`rathole`** (cực nhẹ ~3–5 MB RAM trên VPS yếu `<= 512 MB`, mã hóa Noise bằng khóa công khai không cần tạo chứng chỉ TLS): điền `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN` và `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` (dùng 32 slot cố định `slot-0`..`slot-31`).
+- **`none`**: không tự mở tunnel (độ trễ thấp nhất nếu máy Host kết nối sẵn với VPS qua WireGuard/Tailscale hoặc mạng LAN).
+- **`cloudflared`** (giữ tương thích ngược v2): dùng token riêng cấp cho Host qua `PEERHOST_TUNNEL_TOKEN` (truyền bằng biến môi trường, không hiện trên dòng lệnh) hoặc file cấu hình nằm ngoài `PEERHOST_WATCH_DIR`. Có thể ghim SHA-256 qua `PEERHOST_CLOUDFLARED_SHA256`. Mặc định chặn chạy file `cloudflared` nằm trong `watch_dir/cloudflared-tunnel/` (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`).
 
 > [!IMPORTANT]
 > Tuyệt đối không đặt `cert.pem`, `config.yaml`, `forwarding.secret`, `paper-global.yml`, `rathole*.toml`, `frp*.toml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*` hay `<tunnel-uuid>.json` vào trong `app/storage/world_data/` hoặc `watch_dir`. `SyncPolicy` của server sẽ chặn các file khóa này khỏi danh sách đồng bộ để người chơi khác không tải được.
@@ -327,7 +328,7 @@ Mọi biến môi trường đều bắt đầu bằng `PEERHOST_` và ưu tiên
 | `PEERHOST_WS_LOCAL_LEASE_TIMEOUT` | Client | Thời gian tự hạ quyền phía Host `T_local` (nhỏ hơn `T_coord`). | `4.0` |
 | `PEERHOST_PROXY_ENABLED` | Server | Bật điều khiển proxy Minekube Gate qua ConnectRPC. | `false` |
 | `PEERHOST_GATE_API_URL` | Server | Địa chỉ API Gate trên loopback (ví dụ `http://127.0.0.1:8080`). | `""` |
-| `PEERHOST_TUNNEL_PROVIDER` | Server / Client | Loại tunnel (`cloudflared` \| `rathole` \| `frp` \| `none`). | `cloudflared` |
+| `PEERHOST_TUNNEL_PROVIDER` | Server / Client | Loại tunnel (`frp` \| `rathole` \| `none` \| `cloudflared`). | `frp` |
 | `PEERHOST_SLOT_PORT_START` / `_COUNT` | Server | Dải cổng loopback đăng ký backend với Gate. | `25600` / `32` |
 | `PEERHOST_DELTA_SYNC_ENABLED` | Client | Bật đồng bộ chunk Anvil v3. | `true` |
 | `PEERHOST_USE_HTTP2` | Client | Bật HTTP/2 khi đã cài gói `h2`. | `true` |

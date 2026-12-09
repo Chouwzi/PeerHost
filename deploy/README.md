@@ -55,8 +55,8 @@ PEERHOST_API_KEY=<generated-api-key>
 PEERHOST_ADMIN_KEY=
 PEERHOST_GAME_HOSTNAME=mc.example.com
 
-# Choose ONE tunnel provider:
-PEERHOST_TUNNEL_PROVIDER=rathole
+# Choose ONE tunnel provider (frp is the default; rathole is available for <= 512 MB VPS):
+PEERHOST_TUNNEL_PROVIDER=frp
 
 # rathole secrets (required for --profile rathole)
 PEERHOST_RATHOLE_PORT=2333
@@ -148,16 +148,16 @@ Then:
 
 ## 3. Start the Proxy + Tunnel Stack
 
-With **rathole** (lowest RAM, Noise encryption with pinned server public key):
-
-```bash
-docker compose --profile rathole up -d
-```
-
-Or with **frps** (dynamic per-epoch proxy names without pre-declaring slots — configure CA-verified TLS above for production):
+With **frps** (default — dynamic per-epoch proxy names, active upstream maintenance; configure CA-verified TLS above for production):
 
 ```bash
 docker compose --profile frp up -d
+```
+
+Or with **rathole** (lowest ~3–5 MB RAM on <= 512 MB VPS, Noise encryption with pinned server public key across `slot-0`..`slot-31`):
+
+```bash
+docker compose --profile rathole up -d
 ```
 
 To also run the Coordinator in Docker (if you have >= 768 MB RAM and a pre-built `.venv`), ensure `../app/storage` is writable by `PEERHOST_UID:PEERHOST_GID` (default `1000:1000`). The `coordinator` container runs as non-root with `read_only: true`, a `noexec,nosuid` `/tmp` tmpfs, read-only mounts for `../src`, `../app/main.py`, and `../.venv`, and read-write access **only** to `../app/storage`:
@@ -165,7 +165,7 @@ To also run the Coordinator in Docker (if you have >= 768 MB RAM and a pre-built
 ```bash
 sudo chown -R "${PEERHOST_UID:-1000}:${PEERHOST_GID:-1000}" ../app/storage
 chmod 750 ../app/storage
-docker compose --profile rathole --profile coordinator up -d
+docker compose --profile frp --profile coordinator up -d
 ```
 
 ### Production Image Digest Pinning

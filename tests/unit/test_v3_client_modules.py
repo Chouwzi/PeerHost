@@ -192,7 +192,7 @@ class TestV3ClientSettings:
         assert settings.opt_in_host is True
         assert settings.reported_upload_mbps == 20.0
         assert settings.allow_remote_console is False
-        assert settings.tunnel_provider == "cloudflared"
+        assert settings.tunnel_provider == "frp"
         assert settings.tunnel_server_addr == ""
         assert settings.tunnel_auth_token == ""
         assert settings.rathole_remote_public_key == ""

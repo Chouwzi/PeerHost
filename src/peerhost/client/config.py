@@ -308,8 +308,8 @@ class ClientSettings(BaseSettings):
         ),
     )
     tunnel_provider: TunnelProvider = Field(
-        default="cloudflared",
-        description="Reverse tunnel provider used in Host mode (cloudflared|rathole|frp|none).",
+        default="frp",
+        description="Reverse tunnel provider used in Host mode (frp|rathole|none|cloudflared).",
     )
     tunnel_server_addr: str = Field(
         default="",

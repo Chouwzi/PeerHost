@@ -228,7 +228,7 @@ class WorldSyncConfigResponse(BaseModel):
     server_jar: str = "server.jar"
     protocol_version: int = Field(default=3, ge=1)
     delta_sync_enabled: bool = True
-    tunnel_provider: str = "cloudflared"
+    tunnel_provider: str = "frp"
     proxy_enabled: bool = False
     snapshot_interval_seconds: int = Field(default=60, ge=1)
     ws_heartbeat_interval: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)

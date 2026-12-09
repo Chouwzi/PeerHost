@@ -8,7 +8,7 @@ const SGR_REGEX = /\x1b\[([0-9;]*)m/g;
 const STRIP_STRING_SEQ =
   /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x9d[^\x07\x9c\x1b]*(?:\x07|\x9c|\x1b\\|$)|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[\s\S]*?(?:\x1b\\|\x9c|$)/g;
 const STRIP_OTHER_CTRL =
-  /\x1b\[[0-9;?]*[ -/]*[@-~]|\x9b[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]/g;
+  /\x1b\[[0-9;?]*[ -/]*[@-~]|\x9b[0-9;?]*[ -/]*[@-~]|\x1b[ -/]+[@-~]|\x1b[@-Z\\-_c]|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 const STRIP_LINE_BREAKS = /[\r\n]+/g;
 
 /**

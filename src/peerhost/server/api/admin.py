@@ -355,6 +355,10 @@ class AdminSaveFileContentRequest(BaseModel):
     @field_validator("expected_mtime_ns", mode="before")
     @classmethod
     def _no_bool_mtime(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            if not value.isascii() or not value.isdigit() or len(value) > 20:
+                raise ValueError("expected_mtime_ns string must contain ASCII digits only.")
+            return int(value)
         return _reject_bool(value)
 
 
@@ -2083,7 +2087,9 @@ async def admin_get_file_content(
         content = await anyio.to_thread.run_sync(admin_files.read_text_file, path)
     except AdminFileError as exc:
         _raise_from_admin_file_error(exc)
-    return content.to_dict()
+    body = content.to_dict()
+    body["mtime_ns_str"] = str(content.mtime_ns)
+    return body
 
 
 @router.put(f"{ROUTE_ADMIN_API_PREFIX}/files/content", status_code=status.HTTP_200_OK)
@@ -2129,6 +2135,7 @@ async def admin_save_file_content(
         "path": res.path,
         "size_bytes": res.size_bytes,
         "mtime_ns": res.mtime_ns,
+        "mtime_ns_str": str(res.mtime_ns),
         "rev": None,
     }
 

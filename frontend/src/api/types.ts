@@ -358,6 +358,7 @@ export interface FileContentResponse {
   content: string;
   size_bytes: number;
   mtime_ns: number;
+  mtime_ns_str?: string;
   encoding: string;
   policy: FilePolicyKind;
   format: TextFileFormat;
@@ -367,7 +368,7 @@ export interface FileContentResponse {
 export interface SaveFileContentRequest {
   path: string;
   content: string;
-  expected_mtime_ns?: number | null;
+  expected_mtime_ns?: string | number | null;
   force?: boolean;
 }
 
@@ -375,6 +376,7 @@ export interface SaveFileContentResponse {
   path: string;
   size_bytes: number;
   mtime_ns: number;
+  mtime_ns_str?: string;
   rev: number | null;
 }
 

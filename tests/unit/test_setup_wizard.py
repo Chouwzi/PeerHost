@@ -1499,3 +1499,58 @@ class TestDifferentialReviewV2Hardening:
         # 7) resolve_target_identity handles non-root and direct-root paths cleanly.
         uid, gid, user, group, is_root = resolve_target_identity()
         assert uid >= 0 and gid >= 0 and user and group and isinstance(is_root, bool)
+
+    def test_pre_release_review_fixes(self, tmp_path: Path) -> None:
+        from peerhost.setup.cli import build_arg_parser
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.probe import parse_env_file
+        from peerhost.setup.render import write_setup_files
+
+        # Important #1: argparse must disable flag abbreviation so --repo cannot bypass --repo-root.
+        parser = build_arg_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--repo", str(tmp_path)])
+        with pytest.raises(SystemExit):
+            parser.parse_args([f"--repo={tmp_path}"])
+
+        setup_sh = (Path(__file__).resolve().parents[2] / "setup.sh").read_text(encoding="utf-8")
+        assert "--repo*)" in setup_sh
+        assert '${PASS_ARGS[@]+"${PASS_ARGS[@]}"}' in setup_sh
+
+        # Minor #1: Switching frp+velocity -> rathole+vanilla removes stale onboarding secrets.
+        repo = tmp_path / "repo"
+        (repo / "deploy").mkdir(parents=True)
+        frp_plan = SetupPlan(
+            public_mode="ip_sslip",
+            public_ipv4="203.0.113.10",
+            tunnel_provider="frp",
+            backend_kind="velocity",
+            coordinator_runtime="manual",
+            configure_ufw=False,
+        )
+        frp_secrets = generate_secrets(frp_plan)
+        frp_rendered = write_setup_files(repo, frp_plan, frp_secrets)
+        assert (frp_rendered.onboarding_dir / "ca.crt").is_file()
+        assert (frp_rendered.onboarding_dir / "velocity-forwarding.secret").is_file()
+
+        rh_plan = SetupPlan(
+            public_mode="ip_sslip",
+            public_ipv4="203.0.113.10",
+            tunnel_provider="rathole",
+            backend_kind="vanilla",
+            coordinator_runtime="manual",
+            configure_ufw=False,
+        )
+        rh_secrets = generate_secrets(rh_plan, existing=frp_rendered.env_map)
+        rh_rendered = write_setup_files(repo, rh_plan, rh_secrets)
+        assert not (rh_rendered.onboarding_dir / "ca.crt").exists()
+        assert not (rh_rendered.onboarding_dir / "velocity-forwarding.secret").exists()
+
+        # Minor #3: parse_env_file must reject symlinked .env files instead of following them.
+        outside_secret = tmp_path / "outside.env"
+        outside_secret.write_text("PEERHOST_SECRET_KEY=leaked\n", encoding="utf-8")
+        link_env = tmp_path / "link.env"
+        link_env.symlink_to(outside_secret)
+        assert parse_env_file(link_env) == {}
+

@@ -743,6 +743,13 @@ def write_setup_files(
     )
     written.append(host_settings_path)
 
+    def _remove_stale_onboarding_file(filename: str) -> None:
+        stale = onboarding_dir / filename
+        if stale.is_symlink():
+            raise ValueError(f"Refusing to traverse symlink at {stale}")
+        if stale.exists():
+            stale.unlink()
+
     if pki_result is not None:
         onboarding_ca = safe_atomic_write_bytes(
             onboarding_dir,
@@ -753,6 +760,8 @@ def write_setup_files(
             gid=gid,
         )
         written.append(onboarding_ca)
+    else:
+        _remove_stale_onboarding_file("ca.crt")
 
     velocity_secret_path: Path | None = None
     if plan.uses_velocity_forwarding:
@@ -765,6 +774,8 @@ def write_setup_files(
             gid=gid,
         )
         written.append(velocity_secret_path)
+    else:
+        _remove_stale_onboarding_file("velocity-forwarding.secret")
 
     guide_path = safe_atomic_write_bytes(
         onboarding_dir,

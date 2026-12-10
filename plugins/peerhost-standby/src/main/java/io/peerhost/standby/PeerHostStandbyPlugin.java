@@ -79,7 +79,7 @@ public final class PeerHostStandbyPlugin extends JavaPlugin implements Listener,
     private LocalControlServer controlServer;
     private Path worldRoot;
     private Path worldContainerReal;
-    private volatile String dummyWorldName = "world";
+    private volatile String dummyWorldName = "peerhost_void_standby";
     private volatile String activeWorldName;
     private long syncTimeoutSeconds = DEFAULT_SYNC_TIMEOUT_SECONDS;
 
@@ -632,7 +632,7 @@ public final class PeerHostStandbyPlugin extends JavaPlugin implements Listener,
         if (!worlds.isEmpty()) {
             return PathGuards.validateWorldName(worlds.get(0).getName());
         }
-        return "world";
+        return "peerhost_void_standby";
     }
 
     private int parseControlPort() {

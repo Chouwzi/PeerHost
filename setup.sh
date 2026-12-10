@@ -27,7 +27,7 @@ for arg in "$@"; do
             NON_INTERACTIVE=1
             PASS_ARGS+=("$arg")
             ;;
-        --repo-root|--repo-root=*)
+        --repo*)
             if [ "${IS_ROOT}" -eq 1 ]; then
                 echo "Error: --repo-root override is disallowed when running setup.sh as root." >&2
                 exit 2
@@ -147,6 +147,6 @@ if [ "${REINSTALL}" -eq 1 ] || [ ! -x "${VENV_DIR}/bin/peerhost-setup" ]; then
 fi
 
 if [ -n "${RUN_AS_USER}" ]; then
-    exec sudo -u "${RUN_AS_USER}" -- "${VENV_DIR}/bin/peerhost-setup" --repo-root "${REPO_ROOT}" "${PASS_ARGS[@]}"
+    exec sudo -u "${RUN_AS_USER}" -- "${VENV_DIR}/bin/peerhost-setup" --repo-root "${REPO_ROOT}" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}
 fi
-exec "${VENV_DIR}/bin/peerhost-setup" --repo-root "${REPO_ROOT}" "${PASS_ARGS[@]}"
+exec "${VENV_DIR}/bin/peerhost-setup" --repo-root "${REPO_ROOT}" ${PASS_ARGS[@]+"${PASS_ARGS[@]}"}

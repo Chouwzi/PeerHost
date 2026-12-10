@@ -48,7 +48,7 @@ Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decis
 3. **Paper 1.21+ Hot-Standby Plugin (Phase 3)**
    - Optional `standby_mode = "hot_paper"` companion plugin under [`plugins/peerhost-standby/`](plugins/peerhost-standby/README.md) keeps a Paper JVM warm on an empty void dummy world and loads the synced survival world in ~2–5s over an HMAC-SHA256 authenticated loopback control endpoint (`127.0.0.1:25590`).
 4. **Fail-Closed VPS Admin Console (`/admin`)**
-   - Prebuilt Preact 10 + TypeScript + Vite SPA (~51.6 KiB gzipped JS+CSS, committed under `src/peerhost/server/static/` — zero Node.js required on the VPS).
+   - Prebuilt Preact 10 + TypeScript + Vite SPA (~52.4 KiB gzipped JS+CSS, committed under `src/peerhost/server/static/` — zero Node.js required on the VPS).
    - 8 bilingual (**EN / VI**) views (`Overview`, `Failover`, `Snapshots`, `Files`, `Addons`, `Players`, `Console`, `Settings`) plus `Ctrl/Cmd+K` jump palette, Light/Dark/System flat WCAG 2.1 AA/AAA palette, strict CSP (zero inline `style=` or `<script>`), and zero emojis.
    - Completely hidden (**HTTP 404** on all `/admin` and `/admin/api/*` routes) whenever `PEERHOST_ADMIN_KEY` is unset.
 
@@ -59,7 +59,7 @@ Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decis
 Run the interactive setup wizard on a Linux VPS to auto-generate all secrets and TLS/Noise tunnel keys, enable zero-kick failover (`Gate + PicoLimbo + frp/rathole`) by default, configure direct-to-VPS HTTPS via Caddy (supporting both custom domains and IP-only `<ip>.sslip.io` with full speed), and export a ready-to-share client onboarding bundle:
 
 ```bash
-git clone -b develop https://github.com/Chouwzi/PeerHost.git
+git clone https://github.com/Chouwzi/PeerHost.git
 cd PeerHost
 ./setup.sh
 ```
@@ -168,6 +168,7 @@ Synced flat requirement files (`requirements.txt` for server, `client/requiremen
 
 | Role | Console Script | Preserved Compatibility Shim |
 | :--- | :--- | :--- |
+| **VPS Setup Wizard** | `peerhost-setup` | `./setup.sh` |
 | **Coordinator Server** | `peerhost-server` | `uvicorn app.main:app --host 0.0.0.0 --port 8000 --ws-max-size 65536 --limit-concurrency 256` |
 | **Client** | `peerhost-client` | `python client/client.py` |
 | **Launcher** | `peerhost-launcher` | `python client_launcher/launcher.py` |
@@ -244,7 +245,7 @@ Active **Host** clients support `PEERHOST_TUNNEL_PROVIDER=frp | rathole | none |
 For ~2–5s world promotion on Paper 1.21+ standby machines (~400–700 MB idle RAM):
 
 1. Build `plugins/peerhost-standby` with Java 21 + Maven (`mvn -B clean package` -> `target/peerhost-standby-3.0.0.jar`) and copy the JAR into the standby Paper server's `plugins/` folder.
-2. Configure the empty void generator (`generator: PeerHostStandby`) for the dummy primary world in `bukkit.yml`, keep Velocity forwarding secrets outside `world_dir`, and set `PEERHOST_STANDBY_MODE=hot_paper` on the standby client.
+2. Configure the empty void generator (`generator: PeerHostStandby`) for the standby dummy world (`peerhost_void_standby` by default) in `bukkit.yml`, keep `server.properties` pointing at your real survival world (`level-name=world`), keep Velocity forwarding secrets outside `world_dir`, and set `PEERHOST_STANDBY_MODE=hot_paper` on the standby client.
 3. On startup, `ClientApp` automatically injects an ephemeral 32-byte random `PEERHOST_STANDBY_SECRET` into the Paper child process environment for HMAC-SHA256 loopback authentication (`127.0.0.1:25590`).
 
 For Fabric, NeoForge, Forge, Vanilla, or zero idle RAM, use `PEERHOST_STANDBY_MODE=warm` (or `off`). See [`plugins/peerhost-standby/README.md`](plugins/peerhost-standby/README.md) for the full wire contract and security tests.
@@ -350,7 +351,7 @@ All settings use the `PEERHOST_` prefix and override JSON templates. See [`.env.
 | `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` | Client | Noise NK X25519 remote public key for `rathole`. | *(blank)* |
 | `PEERHOST_TUNNEL_BIN_SHA256` | Client | Optional 64-hex SHA-256 pin verified before spawning tunnel binary. | *(blank)* |
 | `PEERHOST_STANDBY_MODE` | Client | Standby prewarm mode (`off` \| `warm` \| `hot_paper`). | `off` |
-| `PEERHOST_STANDBY_CONTROL_PORT` / `_DUMMY_WORLD` | Client | Loopback port &amp; protected void world for `PeerHostStandby`. | `25590` / `world` |
+| `PEERHOST_STANDBY_CONTROL_PORT` / `_DUMMY_WORLD` | Client | Loopback port &amp; protected void world for `PeerHostStandby`. | `25590` / `peerhost_void_standby` |
 
 ---
 
@@ -364,9 +365,10 @@ PeerHost/
 │   │   ├── anvil.py                  # Lossless Anvil .mca chunk-slot & fixed 4 KiB chunker
 │   │   ├── files.py                  # Streaming SHA-256 / BLAKE3, StatCache, atomic writes
 │   │   ├── paths.py                  # Safe path resolution, loopback/hostname/command validators
+│   │   ├── phb1.py                   # PHB1 batched blob framing & selective zstd codec
 │   │   ├── policy.py                 # SyncPolicy & DistributionPolicy (credential isolation)
 │   │   ├── process.py                # Process-tree termination, stream draining, ProcessTracker
-│   │   ├── protocol.py               # Route/header constants, PHB1 codec & Pydantic v2 schemas
+│   │   ├── protocol.py               # Route/header constants & Pydantic v2 schemas
 │   │   └── rcon.py                   # Minimal loopback Source RCON client for save quiescing
 │   ├── server/                       # Coordinator Server
 │   │   ├── admin_auth.py             # Fail-closed Admin key check, cookie & CSRF token service

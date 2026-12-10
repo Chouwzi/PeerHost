@@ -261,6 +261,35 @@ def _parse_legacy_start_command(
     return _ensure_no_argfile_tokens(validated_args)
 
 
+_WORLD_OVERRIDE_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", re.ASCII)
+_WINDOWS_RESERVED_WORLD_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _validate_world_override(world_override: str) -> str:
+    """Validate an allowlisted ``--world`` override name (e.g. standby dummy void world)."""
+    if (
+        not isinstance(world_override, str)
+        or not world_override
+        or _CONTROL_CHAR_RE.search(world_override)
+        or world_override.endswith(".")
+        or _WORLD_OVERRIDE_RE.fullmatch(world_override) is None
+    ):
+        raise CommandValidationError(f"Unsafe world_override value: {world_override!r}.")
+    stem = world_override.split(".", 1)[0].casefold()
+    if stem in _WINDOWS_RESERVED_WORLD_NAMES:
+        raise CommandValidationError(f"Reserved world_override name: {world_override!r}.")
+    return world_override
+
+
 def build_java_command(
     config: WorldSyncConfigResponse,
     world_dir: Path,
@@ -268,6 +297,7 @@ def build_java_command(
     *,
     allow_legacy_start_command: bool = False,
     extra_jvm_flags: Sequence[str] = (),
+    world_override: str | None = None,
 ) -> list[str]:
     """Build a safe ``argv`` list for starting the Minecraft Java server.
 
@@ -278,12 +308,21 @@ def build_java_command(
     ``config.start_command`` when ``allow_legacy_start_command=True`` (still enforcing
     shell-metacharacter rejection, ``java`` allowlist, flag allowlist, and
     :func:`resolve_within` on the JAR path).
+
+    When ``world_override`` is provided (used exclusively by ``hot_paper`` standby
+    prewarm to boot the empty void world without locking the synced survival world),
+    appends ``["--world", <validated_name>]`` after server arguments.
     """
     if not java_executable or _CONTROL_CHAR_RE.search(java_executable):
         raise CommandValidationError("Invalid java executable path.")
 
+    extra_server_args: list[str] = []
+    if world_override is not None:
+        extra_server_args = ["--world", _validate_world_override(world_override)]
+
     if allow_legacy_start_command and config.start_command and config.start_command.strip():
-        return _parse_legacy_start_command(config.start_command.strip(), world_dir, java_executable)
+        argv = _parse_legacy_start_command(config.start_command.strip(), world_dir, java_executable)
+        return _ensure_no_argfile_tokens([*argv, *extra_server_args])
 
     min_mem = validate_memory_spec(config.jvm_min_memory, field_name="jvm_min_memory")
     max_mem = validate_memory_spec(config.jvm_max_memory, field_name="jvm_max_memory")
@@ -309,6 +348,7 @@ def build_java_command(
             "-jar",
             jar_rel,
             "nogui",
+            *extra_server_args,
         ]
     )
 
@@ -516,6 +556,7 @@ class GameServerManager:
         java_executable: str | None = None,
         extra_jvm_flags: Sequence[str] = (),
         extra_env: Mapping[str, str] | None = None,
+        world_override: str | None = None,
     ) -> bool:
         """Launch the Minecraft server using validated structured (or opt-in legacy) args."""
         if self.is_running():
@@ -533,6 +574,7 @@ class GameServerManager:
             java_exe,
             allow_legacy_start_command=self._allow_legacy_start_command,
             extra_jvm_flags=extra_jvm_flags,
+            world_override=world_override,
         )
         self._last_config = config
 

@@ -517,3 +517,125 @@ class TestTask4RenderAndValidation:
             assert "--no-proxy-headers" in unit_text
         else:
             assert rendered.service_path is None
+
+
+class TestTask5ApplierAndHealth:
+    """Task 5: Docker Compose, systemd, SSH-first safe UFW, port conflict & health probes."""
+
+    def test_build_ufw_commands_allows_ssh_first_and_excludes_loopback(self) -> None:
+        from peerhost.setup.apply import build_ufw_commands
+        from peerhost.setup.models import SetupPlan
+
+        plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            tunnel_provider="frp",
+            configure_ufw=True,
+        )
+        cmds = build_ufw_commands(plan, ssh_port=2222, use_sudo=True)
+        joined = [" ".join(c) for c in cmds]
+        ssh_idx = next(i for i, line in enumerate(joined) if "allow 2222/tcp" in line)
+        enable_idx = next(i for i, line in enumerate(joined) if "--force enable" in line)
+        assert ssh_idx < enable_idx
+        assert all(c[0] == "sudo" for c in cmds)
+        full_text = "\n".join(joined)
+        for forbidden in ("8000/tcp", "8080/tcp", "25570/tcp", "25600/tcp"):
+            assert forbidden not in full_text
+
+    def test_apply_setup_dry_run_vs_live_execution_and_sudo_fallback(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        from peerhost.setup.apply import HealthCheckResult, apply_setup
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan, SystemProbe
+        from peerhost.setup.render import write_setup_files
+
+        plan = SetupPlan(
+            public_mode="ip_sslip",
+            public_ipv4="203.0.113.42",
+            anti_kick=True,
+            tunnel_provider="frp",
+            backend_kind="velocity",
+            coordinator_runtime="systemd",
+            configure_ufw=True,
+        )
+        probe = SystemProbe(
+            total_ram_mib=1024,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=True,
+            has_docker_compose=True,
+            docker_needs_sudo=True,
+            has_systemd=True,
+            has_ufw=True,
+            ssh_port=2222,
+            existing_env_path=None,
+            existing_env={},
+            detected_public_ipv4="203.0.113.42",
+        )
+        rendered = write_setup_files(tmp_path, plan, generate_secrets(plan))
+
+        executed: list[list[str]] = []
+
+        def fake_runner(
+            argv: list[str] | tuple[str, ...],
+            _cwd: Path | None,
+        ) -> subprocess.CompletedProcess[str]:
+            cmd = list(argv)
+            executed.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        dry_report = apply_setup(
+            tmp_path,
+            plan,
+            probe,
+            rendered,
+            dry_run=True,
+            runner=fake_runner,
+            check_ports=False,
+        )
+        assert executed == []
+        assert len(dry_report.commands_planned) >= 5
+        assert dry_report.commands_executed == ()
+
+        live_report = apply_setup(
+            tmp_path,
+            plan,
+            probe,
+            rendered,
+            dry_run=False,
+            runner=fake_runner,
+            check_ports=False,
+            health_probe=lambda _p: HealthCheckResult(
+                coordinator_ok=True,
+                gate_ok=True,
+                public_https_ok=True,
+                details="all green",
+            ),
+        )
+        assert len(executed) == len(live_report.commands_planned)
+        assert executed[0][:3] == ["sudo", "docker", "compose"]
+        assert "--remove-orphans" in executed[0]
+        assert any("systemctl" in c for c in executed)
+        assert any("ufw" in c for c in executed)
+        assert live_report.health is not None and live_report.health.coordinator_ok is True
+
+    def test_detect_port_conflicts_catches_bound_socket(self) -> None:
+        import socket
+
+        from peerhost.setup.apply import detect_port_conflicts
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+            bound_port = sock.getsockname()[1]
+            assert bound_port in detect_port_conflicts([bound_port])
+        finally:
+            sock.close()

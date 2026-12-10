@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import subprocess  # nosec B404
 import time
@@ -57,6 +58,16 @@ def _with_sudo(cmd: list[str], *, use_sudo: bool) -> list[str]:
     return ["sudo", *cmd] if use_sudo else cmd
 
 
+def _is_ufw_command(cmd: Sequence[str]) -> bool:
+    idx = 1 if (len(cmd) >= 2 and cmd[0] == "sudo") else 0
+    return len(cmd) > idx and cmd[idx] == "ufw"
+
+
+def _is_ufw_allow_command(cmd: Sequence[str]) -> bool:
+    idx = 1 if (len(cmd) >= 2 and cmd[0] == "sudo") else 0
+    return len(cmd) > idx + 1 and cmd[idx] == "ufw" and cmd[idx + 1] == "allow"
+
+
 def detect_port_conflicts(ports: Sequence[int], *, timeout: float = 0.15) -> list[int]:
     """Return any TCP ports in ``ports`` that already accept local loopback connections."""
     conflicts: list[int] = []
@@ -78,7 +89,11 @@ def build_docker_compose_command(
     *,
     use_sudo: bool = False,
 ) -> list[str] | None:
-    """Build the ``docker compose up -d --remove-orphans`` argv for generated services."""
+    """Build ``docker compose up -d --remove-orphans --force-recreate`` for generated stack.
+
+    ``--force-recreate`` ensures containers reload atomically replaced single-file bind mounts
+    (``Caddyfile``, ``frps.toml``, ``rathole-server.toml``, ``gate.yml``, ``server.crt``).
+    """
     if rendered.compose_path is None:
         return None
     base = [
@@ -91,6 +106,7 @@ def build_docker_compose_command(
         "up",
         "-d",
         "--remove-orphans",
+        "--force-recreate",
     ]
     return _with_sudo(base, use_sudo=use_sudo)
 
@@ -120,11 +136,8 @@ def build_ufw_commands(
     *,
     use_sudo: bool = False,
 ) -> list[list[str]]:
-    """Build UFW rules with SSH strictly allowed before enabling incoming deny."""
-    cmds: list[list[str]] = [
-        _with_sudo(["ufw", "default", "deny", "incoming"], use_sudo=use_sudo),
-        _with_sudo(["ufw", "default", "allow", "outgoing"], use_sudo=use_sudo),
-    ]
+    """Build UFW rules with all ``allow`` rules (SSH first) strictly before deny/enable."""
+    cmds: list[list[str]] = []
     for port_spec, comment in plan.required_ufw_ports(ssh_port=ssh_port):
         cmds.append(
             _with_sudo(
@@ -132,6 +145,8 @@ def build_ufw_commands(
                 use_sudo=use_sudo,
             )
         )
+    cmds.append(_with_sudo(["ufw", "default", "deny", "incoming"], use_sudo=use_sudo))
+    cmds.append(_with_sudo(["ufw", "default", "allow", "outgoing"], use_sudo=use_sudo))
     cmds.append(_with_sudo(["ufw", "--force", "enable"], use_sudo=use_sudo))
     return cmds
 
@@ -163,7 +178,11 @@ def probe_health(
                     coord_ok = False
             if plan.anti_kick and not gate_ok:
                 try:
-                    r = client.post(gate_url, json={})
+                    r = client.post(
+                        gate_url,
+                        json={},
+                        headers={"Connect-Protocol-Version": "1"},
+                    )
                     gate_ok = r.status_code == 200
                 except httpx.HTTPError:
                     gate_ok = False
@@ -201,7 +220,8 @@ def apply_setup(
 ) -> ApplyReport:
     """Plan and (unless ``dry_run``) execute Docker, systemd, UFW, and health checks."""
     exec_fn = runner or _default_runner
-    need_sudo_sys = not probe.is_direct_root
+    is_root_euid = hasattr(os, "geteuid") and os.geteuid() == 0
+    need_sudo_sys = not is_root_euid
     warnings: list[str] = []
     errors: list[str] = []
     planned: list[list[str]] = []
@@ -214,7 +234,7 @@ def apply_setup(
         if probe.has_docker and probe.has_docker_compose:
             compose_cmd = build_docker_compose_command(
                 rendered,
-                use_sudo=probe.docker_needs_sudo and not probe.is_direct_root,
+                use_sudo=probe.docker_needs_sudo and not is_root_euid,
             )
             if compose_cmd is not None:
                 planned.append(compose_cmd)
@@ -247,13 +267,23 @@ def apply_setup(
 
     executed: list[tuple[str, ...]] = []
     deploy_cwd = repo_root.resolve() / "deploy"
+    ufw_aborted = False
     for cmd in planned:
+        if ufw_aborted and _is_ufw_command(cmd):
+            continue
         proc = exec_fn(cmd, deploy_cwd)
         executed.append(tuple(cmd))
         if proc.returncode != 0:
             err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
             summary = err_tail[-1] if err_tail else f"exit code {proc.returncode}"
             errors.append(f"{' '.join(cmd[:3])}: {summary}")
+            # Never proceed to `ufw default deny incoming` / `ufw --force enable`
+            # if an `ufw allow` rule (especially SSH) failed!
+            if _is_ufw_allow_command(cmd):
+                ufw_aborted = True
+                errors.append(
+                    "UFW enable aborted because an allow rule failed (SSH lockout protection)."
+                )
 
     health_fn = health_probe or probe_health
     health = health_fn(plan)

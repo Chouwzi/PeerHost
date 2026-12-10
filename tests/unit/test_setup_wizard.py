@@ -791,3 +791,367 @@ class TestTask6CliAndBootstrap:
         for file_path in targets:
             content = file_path.read_text(encoding="utf-8")
             assert not emoji_re.search(content), f"Emoji found in {file_path}"
+
+
+class TestReviewHardeningRegressions:
+    """Regression tests pinning every CRITICAL/HIGH/MEDIUM/LOW security review finding."""
+
+    def test_c1_sudo_setup_chowns_all_written_files_and_skips_redundant_sudo(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import os
+
+        from peerhost.setup import apply as apply_mod
+        from peerhost.setup import crypto as crypto_mod
+        from peerhost.setup import render as render_mod
+        from peerhost.setup.apply import HealthCheckResult, apply_setup
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan, SystemProbe
+        from peerhost.setup.render import write_setup_files
+
+        chowned: list[tuple[Path, int, int]] = []
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(
+            os,
+            "chown",
+            lambda p, uid, gid: chowned.append((Path(p), int(uid), int(gid))),
+        )
+        # Ensure module references see patched os.geteuid/chown.
+        assert render_mod.os is os and crypto_mod.os is os and apply_mod.os is os
+
+        plan = SetupPlan(
+            public_mode="ip_sslip",
+            public_ipv4="203.0.113.42",
+            anti_kick=True,
+            tunnel_provider="frp",
+            backend_kind="velocity",
+            coordinator_runtime="systemd",
+            configure_ufw=True,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+        )
+        rendered = write_setup_files(tmp_path, plan, generate_secrets(plan))
+        chowned_paths = {p for p, uid, gid in chowned if uid == 1000 and gid == 1000}
+        assert (tmp_path / "deploy" / ".env") in chowned_paths
+        assert (tmp_path / "deploy" / "gate.yml") in chowned_paths
+        assert (tmp_path / "deploy" / "certs" / "server.key") in chowned_paths
+        assert (tmp_path / "deploy" / "secrets" / "ca.key") in chowned_paths
+        assert (tmp_path / "deploy" / "runtime" / "gate_cache") in chowned_paths
+        assert (tmp_path / "app" / "storage") in chowned_paths
+        assert rendered.onboarding_dir in chowned_paths
+
+        # When euid == 0 (sudo ./setup.sh), apply_setup must NOT prepend redundant `sudo`.
+        probe = SystemProbe(
+            total_ram_mib=1024,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=True,
+            has_docker_compose=True,
+            docker_needs_sudo=True,
+            has_systemd=True,
+            has_ufw=True,
+            ssh_port=22,
+            existing_env_path=None,
+            existing_env={},
+        )
+        seen: list[list[str]] = []
+
+        def ok_runner(
+            argv: list[str] | tuple[str, ...],
+            _cwd: Path | None,
+        ) -> subprocess.CompletedProcess[str]:
+            seen.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 0, stdout="ok", stderr="")
+
+        apply_setup(
+            tmp_path,
+            plan,
+            probe,
+            rendered,
+            dry_run=False,
+            check_ports=False,
+            runner=ok_runner,
+            health_probe=lambda _p: HealthCheckResult(True, True, True),
+        )
+        assert seen
+        assert all(cmd[0] != "sudo" for cmd in seen)
+
+    def test_c2_ufw_allow_before_deny_abort_on_ssh_failure_and_sshd_dropin(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        from peerhost.setup.apply import HealthCheckResult, apply_setup, build_ufw_commands
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan, SystemProbe
+        from peerhost.setup.probe import detect_ssh_port
+        from peerhost.setup.render import write_setup_files
+
+        # sshd_config.d drop-in takes precedence over sshd_config.
+        ssh_dir = tmp_path / "ssh"
+        dropin = ssh_dir / "sshd_config.d"
+        dropin.mkdir(parents=True)
+        (ssh_dir / "sshd_config").write_text("Port 22\n", encoding="utf-8")
+        (dropin / "50-custom.conf").write_text("Port 2299\n", encoding="utf-8")
+        assert detect_ssh_port("", sshd_config=ssh_dir / "sshd_config") == 2299
+
+        plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            tunnel_provider="frp",
+            coordinator_runtime="manual",
+            configure_ufw=True,
+        )
+        cmds = build_ufw_commands(plan, ssh_port=2299, use_sudo=False)
+        joined = [" ".join(c) for c in cmds]
+        ssh_idx = next(i for i, s in enumerate(joined) if "allow 2299/tcp" in s)
+        deny_idx = next(i for i, s in enumerate(joined) if "default deny incoming" in s)
+        enable_idx = next(i for i, s in enumerate(joined) if "--force enable" in s)
+        assert ssh_idx == 0
+        assert ssh_idx < deny_idx < enable_idx
+
+        # Failing `ufw allow` MUST abort `default deny incoming` and `--force enable`.
+        rendered = write_setup_files(tmp_path, plan, generate_secrets(plan))
+        probe = SystemProbe(
+            total_ram_mib=1024,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=False,
+            has_docker_compose=False,
+            docker_needs_sudo=False,
+            has_systemd=False,
+            has_ufw=True,
+            ssh_port=2299,
+            existing_env_path=None,
+            existing_env={},
+        )
+        executed: list[list[str]] = []
+
+        def fail_ssh_allow(
+            argv: list[str] | tuple[str, ...],
+            _cwd: Path | None,
+        ) -> subprocess.CompletedProcess[str]:
+            cmd = list(argv)
+            executed.append(cmd)
+            if "allow" in cmd and "2299/tcp" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="lock error")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        report = apply_setup(
+            tmp_path,
+            plan,
+            probe,
+            rendered,
+            dry_run=False,
+            check_ports=False,
+            runner=fail_ssh_allow,
+            health_probe=lambda _p: HealthCheckResult(True, True, True),
+        )
+        executed_text = "\n".join(" ".join(c) for c in executed)
+        assert "--force enable" not in executed_text
+        assert "default deny incoming" not in executed_text
+        assert any("SSH lockout protection" in e for e in report.errors)
+
+    def test_h1_h2_h4_h5_m1_m2_m3_m4_l2_l3_hardening(self, tmp_path: Path) -> None:
+        from peerhost.client.tunnel import ClientTunnelManager
+        from peerhost.setup.apply import build_docker_compose_command
+        from peerhost.setup.crypto import ensure_frp_pki, generate_secrets
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.probe import parse_env_file
+        from peerhost.setup.render import (
+            render_env_file,
+            render_run_coordinator_script,
+            render_systemd_unit,
+            write_setup_files,
+        )
+
+        # H1: Reject shell metacharacters and admin placeholders when reusing secrets.
+        plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            api_domain="api.example.com",
+            anti_kick=True,
+            tunnel_provider="frp",
+            enable_admin=True,
+        )
+        poisoned_env = {
+            "PEERHOST_SECRET_KEY": "valid_prefix_$(id)_12345678901234567890",
+            "PEERHOST_API_KEY": "valid_prefix_a;rm -rf /_123456789012345",
+            "PEERHOST_ADMIN_KEY": "your-admin-key-12345678901234567890",
+            "PEERHOST_FRPS_TOKEN": "tok$VAR_12345678901234567890123456",
+        }
+        sec = generate_secrets(plan, existing=poisoned_env, rotate=False)
+        assert sec.reused_keys == ()
+        assert "$(" not in sec.secret_key
+        assert ";" not in sec.api_key
+        assert "your-admin-key" not in sec.admin_key
+        assert "$" not in sec.frps_token
+
+        with pytest.raises(ValueError, match="unsafe"):
+            render_env_file({"PEERHOST_ADMIN_KEY": "bad$(cmd)value"})
+
+        # H2: Compose command always passes --force-recreate to refresh single-file bind mounts.
+        rendered = write_setup_files(tmp_path, plan, sec)
+        compose_cmd = build_docker_compose_command(rendered, use_sudo=False)
+        assert compose_cmd is not None
+        assert "--force-recreate" in compose_cmd
+
+        # H4: LAN + frp + hostname lan_host succeeds without crashing ipaddress.ip_address.
+        lan_frp_plan = SetupPlan(
+            public_mode="lan",
+            lan_host="mybox.local",
+            anti_kick=True,
+            tunnel_provider="frp",
+            coordinator_runtime="manual",
+        )
+        lan_root = tmp_path / "lan_frp"
+        write_setup_files(lan_root, lan_frp_plan, generate_secrets(lan_frp_plan))
+        assert (lan_root / "deploy" / "certs" / "server.crt").is_file()
+
+        # H5: run-coordinator.sh changes into $REPO_ROOT before launching uvicorn.
+        run_sh = render_run_coordinator_script(tmp_path / "My Server", lan_frp_plan)
+        assert 'cd "$REPO_ROOT"' in run_sh
+
+        # M1: systemd unit escapes `%` and quotes paths with spaces; invalid target_user rejected.
+        unit = render_systemd_unit(tmp_path / "My 100% Server", plan)
+        assert "100%%" in unit
+        assert '"/' in unit
+        with pytest.raises(ValueError, match="Unix user/group"):
+            SetupPlan(public_mode="lan", target_user="root\nExecStart=/bin/evil")
+
+        # M2 & L2: bare IPv6 rejected in lan_host; internal port collisions rejected.
+        with pytest.raises(ValueError, match="IPv6"):
+            SetupPlan(public_mode="lan", lan_host="::1")
+        with pytest.raises(ValueError, match="mc_port"):
+            SetupPlan(public_mode="lan", anti_kick=True, mc_port=25570)
+        with pytest.raises(ValueError, match="Tunnel port"):
+            SetupPlan(public_mode="lan", anti_kick=True, tunnel_provider="frp", frps_port=25605)
+
+        # M3: PureWindowsPath accepted by both ClientSettings and ClientTunnelManager.__init__.
+        win_path = PureWindowsPath(r"C:\Users\bob\peerhost\ca.crt")
+        cs = ClientSettings.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            frp_tls_trusted_ca_file=win_path,  # type: ignore[arg-type]
+        )
+        assert cs.frp_tls_trusted_ca_file.endswith("C:/Users/bob/peerhost/ca.crt")
+        mgr = ClientTunnelManager(
+            tmp_path / "world",
+            cache_dir=tmp_path / "cache",
+            provider="frp",
+            server_addr="vps.example.com:7000",
+            auth_token="clean-token",
+            trusted_ca_file=win_path,
+        )
+        assert mgr._trusted_ca_file is not None
+        assert "\\" not in mgr._trusted_ca_file.as_posix()
+
+        # M4: Corrupted / mismatched server.key triggers server cert regeneration.
+        pki_dir = tmp_path / "pki_m4"
+        res_a = ensure_frp_pki(
+            pki_dir / "certs",
+            pki_dir / "secrets",
+            dns_names=["mc.example.com"],
+            ip_addrs=[],
+        )
+        res_a.server_key_path.write_text("CORRUPTED KEY", encoding="utf-8")
+        res_b = ensure_frp_pki(
+            pki_dir / "certs",
+            pki_dir / "secrets",
+            dns_names=["mc.example.com"],
+            ip_addrs=[],
+            force=False,
+        )
+        assert res_b.regenerated_ca is False
+        assert res_b.regenerated_server_cert is True
+
+        # L3: Inline unquoted `#` comments stripped cleanly by parse_env_file.
+        inline_env = tmp_path / "inline.env"
+        inline_env.write_text("PEERHOST_GAME_HOSTNAME=mc.example.com # comment\n", encoding="utf-8")
+        assert parse_env_file(inline_env)["PEERHOST_GAME_HOSTNAME"] == "mc.example.com"
+
+    def test_cli_unreadable_env_fails_fast_and_check_mode_works(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from peerhost.setup import cli
+        from peerhost.setup.apply import HealthCheckResult
+        from peerhost.setup.models import SystemProbe
+
+        env_path = tmp_path / "deploy" / ".env"
+        env_path.parent.mkdir(parents=True)
+        env_path.write_text("PEERHOST_PORT=8000\n", encoding="utf-8")
+
+        unreadable_probe = SystemProbe(
+            total_ram_mib=1024,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=True,
+            has_docker_compose=True,
+            docker_needs_sudo=False,
+            has_systemd=True,
+            has_ufw=False,
+            ssh_port=22,
+            existing_env_path=env_path,
+            existing_env={},
+            existing_env_unreadable=True,
+        )
+        monkeypatch.setattr(cli, "probe_system", lambda _r, detect_ip=False: unreadable_probe)
+        out: list[str] = []
+        rc_unreadable = cli.main(
+            ["--lang", "en", "--dry-run", "--repo-root", str(tmp_path)],
+            print_fn=out.append,
+        )
+        assert rc_unreadable == 1
+        assert any("Permission error" in line for line in out)
+
+        readable_probe = SystemProbe(
+            total_ram_mib=1024,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=True,
+            has_docker_compose=True,
+            docker_needs_sudo=False,
+            has_systemd=True,
+            has_ufw=False,
+            ssh_port=22,
+            existing_env_path=env_path,
+            existing_env={
+                "PEERHOST_CADDY_SITE": "mc.example.com",
+                "PEERHOST_GAME_HOSTNAME": "mc.example.com",
+                "PEERHOST_PROXY_ENABLED": "true",
+                "PEERHOST_TUNNEL_PROVIDER": "frp",
+                "PEERHOST_PORT": "8000",
+            },
+            existing_env_unreadable=False,
+        )
+        monkeypatch.setattr(cli, "probe_system", lambda _r, detect_ip=False: readable_probe)
+        monkeypatch.setattr(
+            cli,
+            "probe_health",
+            lambda _p, retries=1: HealthCheckResult(True, True, True),
+        )
+        out_check: list[str] = []
+        rc_check = cli.main(
+            ["--check", "--lang", "en", "--repo-root", str(tmp_path)],
+            print_fn=out_check.append,
+        )
+        assert rc_check == 0
+        assert any("OK" in line for line in out_check)

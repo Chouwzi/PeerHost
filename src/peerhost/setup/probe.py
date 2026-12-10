@@ -61,16 +61,33 @@ def parse_env_file(path: Path) -> dict[str, str]:
         val = value.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
             val = val[1:-1]
+        elif "#" in val:
+            # Strip unquoted inline comments (e.g., `KEY=val # note`).
+            val = val.split("#", 1)[0].strip()
         result[key] = val
     return result
+
+
+def _scan_sshd_file_for_port(path: Path) -> int | None:
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            match = _SSHD_PORT_RE.match(line)
+            if match is not None:
+                port = int(match.group(1))
+                if 1 <= port <= 65535:
+                    return port
+    except OSError:
+        return None
+    return None
 
 
 def detect_ssh_port(
     ssh_connection: str | None = None,
     *,
     sshd_config: Path | None = Path("/etc/ssh/sshd_config"),
+    sshd_config_dir: Path | None = None,
 ) -> int:
-    """Detect the active SSH port from ``SSH_CONNECTION``, ``sshd_config``, or default 22."""
+    """Detect active SSH port from SSH_CONNECTION, sshd_config.d, sshd_config, or 22."""
     conn_val = os.environ.get("SSH_CONNECTION") if ssh_connection is None else ssh_connection
     if conn_val:
         parts = conn_val.strip().split()
@@ -79,16 +96,26 @@ def detect_ssh_port(
             if 1 <= port <= 65535:
                 return port
 
-    if sshd_config is not None:
+    # Ubuntu 22.04/24.04 cloud-init & hardening drop-ins live in sshd_config.d/*.conf
+    # and take first-match precedence over /etc/ssh/sshd_config.
+    dropin_dir = (
+        sshd_config_dir
+        if sshd_config_dir is not None
+        else (sshd_config.parent / "sshd_config.d" if sshd_config is not None else None)
+    )
+    if dropin_dir is not None and dropin_dir.is_dir():
         try:
-            for line in sshd_config.read_text(encoding="utf-8", errors="replace").splitlines():
-                match = _SSHD_PORT_RE.match(line)
-                if match is not None:
-                    port = int(match.group(1))
-                    if 1 <= port <= 65535:
-                        return port
+            for conf in sorted(dropin_dir.glob("*.conf")):
+                found = _scan_sshd_file_for_port(conf)
+                if found is not None:
+                    return found
         except OSError:
             pass
+
+    if sshd_config is not None:
+        found = _scan_sshd_file_for_port(sshd_config)
+        if found is not None:
+            return found
     return 22
 
 
@@ -178,7 +205,14 @@ def probe_system(repo_root: Path, *, detect_ip: bool = False) -> SystemProbe:
 
     env_path = repo_root / "deploy" / ".env"
     existing_env_path = env_path if env_path.is_file() else None
-    existing_env = parse_env_file(env_path) if existing_env_path is not None else {}
+    existing_env_unreadable = (
+        existing_env_path is not None and not os.access(existing_env_path, os.R_OK)
+    )
+    existing_env = (
+        parse_env_file(env_path)
+        if (existing_env_path is not None and not existing_env_unreadable)
+        else {}
+    )
 
     public_ip = detect_public_ipv4() if detect_ip else None
     return SystemProbe(
@@ -197,4 +231,5 @@ def probe_system(repo_root: Path, *, detect_ip: bool = False) -> SystemProbe:
         existing_env_path=existing_env_path,
         existing_env=existing_env,
         detected_public_ipv4=public_ip,
+        existing_env_unreadable=existing_env_unreadable,
     )

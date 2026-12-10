@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -27,6 +28,8 @@ DEFAULT_LIMBO_PORT: int = 25570
 DEFAULT_SLOT_START: int = 25600
 DEFAULT_SLOT_COUNT: int = 32
 
+_UNIX_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
 
 def ipv4_to_sslip_hostname(ip: str) -> str:
     """Convert a strict IPv4 address into its direct-mapping ``sslip.io`` DNS hostname."""
@@ -48,14 +51,20 @@ def _validate_ipv4(value: str, *, field_name: str) -> str:
         raise ValueError(f"Invalid {field_name}: {value!r}") from exc
 
 
-def _validate_host_or_ip(value: str, *, field_name: str) -> str:
+def validate_lan_host(value: str) -> str:
+    """Validate a LAN host as strict IPv4 or RFC 1123 hostname (rejecting URLs/bare IPv6)."""
     cleaned = value.strip()
     if not cleaned:
-        raise ValueError(f"{field_name} must not be empty.")
+        raise ValueError("lan_host must not be empty.")
     try:
-        return str(ipaddress.ip_address(cleaned))
+        return str(ipaddress.IPv4Address(cleaned))
     except ValueError:
-        return validate_hostname(cleaned, name=field_name)
+        pass
+    try:
+        ipaddress.IPv6Address(cleaned)
+    except ValueError:
+        return validate_hostname(cleaned.lower().rstrip("."), name="lan_host")
+    raise ValueError("lan_host must be an IPv4 address or hostname (bare IPv6 is not supported).")
 
 
 class SetupPlan(BaseModel):
@@ -117,7 +126,20 @@ class SetupPlan(BaseModel):
             return "127.0.0.1"
         if not isinstance(value, str):
             raise ValueError("lan_host must be a string.")
-        return _validate_host_or_ip(value, field_name="lan_host")
+        return validate_lan_host(value)
+
+    @field_validator("target_user", "target_group", mode="before")
+    @classmethod
+    def _validate_unix_name(cls, value: object) -> str:
+        if not isinstance(value, str):
+            raise ValueError("Unix user/group name must be a string.")
+        cleaned = value.strip()
+        if not cleaned or not _UNIX_NAME_RE.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid Unix user/group identifier: {value!r} "
+                "(only ASCII letters, digits, '.', '_', '-' allowed)."
+            )
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> SetupPlan:
@@ -131,18 +153,21 @@ class SetupPlan(BaseModel):
         if self.anti_kick:
             reserved_internal = {DEFAULT_GATE_API_PORT, DEFAULT_LIMBO_PORT}
             slot_ports = set(range(DEFAULT_SLOT_START, DEFAULT_SLOT_START + DEFAULT_SLOT_COUNT))
-            if self.coordinator_port in reserved_internal or self.coordinator_port in slot_ports:
+            reserved_all = reserved_internal | slot_ports
+            if self.coordinator_port in reserved_all:
                 raise ValueError(
                     f"coordinator_port {self.coordinator_port} conflicts with internal proxy ports."
+                )
+            if self.mc_port in reserved_all:
+                raise ValueError(
+                    f"mc_port {self.mc_port} conflicts with internal proxy/slot ports."
                 )
             if self.mc_port == self.coordinator_port:
                 raise ValueError("mc_port must differ from coordinator_port.")
             active_tunnel_port = self.active_tunnel_port
-            if active_tunnel_port is not None and active_tunnel_port in (
-                self.coordinator_port,
-                self.mc_port,
-                DEFAULT_GATE_API_PORT,
-                DEFAULT_LIMBO_PORT,
+            if active_tunnel_port is not None and (
+                active_tunnel_port in reserved_all
+                or active_tunnel_port in (self.coordinator_port, self.mc_port)
             ):
                 raise ValueError(f"Tunnel port {active_tunnel_port} conflicts with another port.")
         return self
@@ -284,6 +309,7 @@ class SystemProbe:
     existing_env_path: Path | None
     existing_env: dict[str, str] = field(default_factory=dict)
     detected_public_ipv4: str | None = None
+    existing_env_unreadable: bool = False
 
     @property
     def recommended_tunnel(self) -> TunnelChoice:

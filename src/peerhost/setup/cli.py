@@ -23,6 +23,7 @@ from peerhost.setup.models import (
     SetupPlan,
     SystemProbe,
     TunnelChoice,
+    validate_lan_host,
 )
 from peerhost.setup.probe import probe_system
 from peerhost.setup.render import RenderedSetup, write_setup_files
@@ -401,7 +402,7 @@ def _prompt_interactive_plan(
         public_mode = "lan"
         lan_host = _ask_validated_text(
             tr("lan_host_prompt", lang),
-            lambda s: s,
+            validate_lan_host,
             lang,
             default="127.0.0.1",
             input_fn=input_fn,
@@ -610,6 +611,10 @@ def main(
         or args.mode in ("domain", "lan")
     )
     probe = probe_system(repo_root, detect_ip=should_detect_ip)
+
+    if probe.existing_env_unreadable and probe.existing_env_path is not None:
+        emit(tr("env_unreadable_err", lang, path=str(probe.existing_env_path)))
+        return 1
 
     if args.check:
         if probe.existing_env_path is None:

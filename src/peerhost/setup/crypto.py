@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from peerhost.server.admin_auth import _default_is_placeholder as _is_admin_placeholder
 from peerhost.server.config import (
     MIN_API_KEY_LENGTH,
     MIN_SECRET_KEY_LENGTH,
@@ -35,7 +36,10 @@ from peerhost.server.config import (
 from peerhost.setup.models import GeneratedSecrets, SetupPlan
 from peerhost.shared.files import atomic_write_bytes
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
+# Reject shell, Compose, systemd, and TOML metacharacters on reused secrets so
+# `deploy/.env`, `run-coordinator.sh`, and TOML/YAML renders remain injection-free.
+_FORBIDDEN_ENV_CHARS = frozenset({"$", "`", "'", '"', "\\", ";", "#"})
 _FORBIDDEN_TOML_CHARS = frozenset({"\r", "\n", '"', "[", "]", "\\", "{", "}"})
 _CA_VALIDITY_DAYS = 3650
 _SERVER_CERT_VALIDITY_DAYS = 825
@@ -54,18 +58,37 @@ class FrpPkiResult:
     regenerated_server_cert: bool
 
 
+def _chown_if_root(path: Path, uid: int | None, gid: int | None) -> None:
+    if (
+        os.name == "posix"
+        and uid is not None
+        and gid is not None
+        and hasattr(os, "geteuid")
+        and os.geteuid() == 0
+        and (uid != 0 or gid != 0)
+    ):
+        os.chown(path, uid, gid)
+
+
 def _is_usable_secret(
     value: str | None,
     *,
     min_length: int,
     forbid_toml_chars: bool = False,
+    check_admin_placeholder: bool = False,
 ) -> bool:
     if not value or not isinstance(value, str):
         return False
     cleaned = value.strip()
     if len(cleaned) < min_length:
         return False
-    if _CONTROL_CHAR_RE.search(cleaned) or _is_placeholder_secret(cleaned):
+    if _CONTROL_OR_SPACE_RE.search(cleaned):
+        return False
+    if any(ch in _FORBIDDEN_ENV_CHARS for ch in cleaned):
+        return False
+    if _is_placeholder_secret(cleaned):
+        return False
+    if check_admin_placeholder and _is_admin_placeholder(cleaned):
         return False
     return not (forbid_toml_chars and any(ch in _FORBIDDEN_TOML_CHARS for ch in cleaned))
 
@@ -125,6 +148,7 @@ def generate_secrets(
         nbytes: int,
         distinct_from_primary: bool = False,
         forbid_toml_chars: bool = False,
+        check_admin_placeholder: bool = False,
     ) -> str:
         candidate = src.get(env_key, "").strip()
         if (
@@ -132,6 +156,7 @@ def generate_secrets(
                 candidate,
                 min_length=min_length,
                 forbid_toml_chars=forbid_toml_chars,
+                check_admin_placeholder=check_admin_placeholder,
             )
             and (not distinct_from_primary or candidate not in used_primary)
         ):
@@ -156,14 +181,17 @@ def generate_secrets(
         nbytes=32,
         distinct_from_primary=True,
     )
-    admin_key = ""
-    if plan.enable_admin:
-        admin_key = _pick(
+    admin_key = (
+        _pick(
             "PEERHOST_ADMIN_KEY",
             min_length=MIN_API_KEY_LENGTH,
             nbytes=32,
             distinct_from_primary=True,
+            check_admin_placeholder=True,
         )
+        if plan.enable_admin
+        else ""
+    )
 
     velocity_secret = (
         _pick(
@@ -257,6 +285,13 @@ def _normalize_san_inputs(
     return sorted(dns_set), sorted(ip_set, key=str)
 
 
+def _ed25519_pub_matches(private_key: Ed25519PrivateKey, cert: x509.Certificate) -> bool:
+    cert_pub = cert.public_key()
+    if not isinstance(cert_pub, Ed25519PublicKey):
+        return False
+    return private_key.public_key().public_bytes_raw() == cert_pub.public_bytes_raw()
+
+
 def _load_valid_ca(
     ca_key_path: Path,
     ca_cert_path: Path,
@@ -271,6 +306,8 @@ def _load_valid_ca(
             return None
         ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
         if ca_cert.not_valid_after_utc <= now + datetime.timedelta(days=_RENEW_THRESHOLD_DAYS):
+            return None
+        if not _ed25519_pub_matches(loaded_key, ca_cert):
             return None
         return loaded_key, ca_cert
     except (OSError, ValueError):
@@ -289,8 +326,13 @@ def _server_cert_matches(
     if not (server_cert_path.is_file() and server_key_path.is_file()):
         return False
     try:
+        srv_key = load_pem_private_key(server_key_path.read_bytes(), password=None)
+        if not isinstance(srv_key, Ed25519PrivateKey):
+            return False
         srv_cert = x509.load_pem_x509_certificate(server_cert_path.read_bytes())
         if srv_cert.not_valid_after_utc <= now + datetime.timedelta(days=_RENEW_THRESHOLD_DAYS):
+            return False
+        if not _ed25519_pub_matches(srv_key, srv_cert):
             return False
         ca_pub = ca_cert.public_key()
         if not isinstance(ca_pub, Ed25519PublicKey):
@@ -309,6 +351,8 @@ def ensure_frp_pki(
     dns_names: Sequence[str],
     ip_addrs: Sequence[str],
     force: bool = False,
+    target_uid: int | None = None,
+    target_gid: int | None = None,
 ) -> FrpPkiResult:
     """Create or reuse an Ed25519 private CA and SAN-matched TLS server cert for ``frps``.
 
@@ -320,6 +364,8 @@ def ensure_frp_pki(
     if os.name == "posix":
         os.chmod(secrets_dir, 0o700)
         os.chmod(certs_dir, 0o700)
+    _chown_if_root(secrets_dir, target_uid, target_gid)
+    _chown_if_root(certs_dir, target_uid, target_gid)
 
     ca_key_path = secrets_dir / "ca.key"
     ca_cert_path = certs_dir / "ca.crt"
@@ -429,6 +475,9 @@ def ensure_frp_pki(
             mode=0o600,
         )
         atomic_write_bytes(server_cert_path, server_cert.public_bytes(Encoding.PEM), mode=0o644)
+
+    for pki_file in (ca_key_path, ca_cert_path, server_cert_path, server_key_path):
+        _chown_if_root(pki_file, target_uid, target_gid)
 
     return FrpPkiResult(
         ca_key_path=ca_key_path,

@@ -115,6 +115,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "no_existing_install": (
             "Chua tim thay deploy/.env. Hay chay ./setup.sh de cai dat lan dau."
         ),
+        "env_unreadable_err": (
+            "Loi quyen truy cap: {path} ton tai nhung tai khoan hien tai khong doc duoc. "
+            "Hay chay lai bang dung tai khoan so huu hoac chinh lai quyen tep truoc khi tiep tuc."
+        ),
         "guide_title": (
             "PeerHost -- Huong dan ket noi nhanh (KHONG bo cac file nay vao thu muc world!)"
         ),
@@ -259,6 +263,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "port_conflict_warn": "WARNING: Required ports already in use by another process: {ports}",
         "no_existing_install": (
             "No deploy/.env found yet. Run ./setup.sh to perform initial setup."
+        ),
+        "env_unreadable_err": (
+            "Permission error: {path} exists but cannot be read by the current user. "
+            "Fix ownership/permissions or re-run as the owning user before continuing."
         ),
         "guide_title": (
             "PeerHost -- Quick Connect Guide (NEVER place these files inside world_dir!)"

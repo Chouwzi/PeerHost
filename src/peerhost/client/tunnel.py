@@ -537,7 +537,7 @@ class ClientTunnelManager:
         server_addr: str = "",
         auth_token: str = "",
         rathole_remote_public_key: str = "",
-        trusted_ca_file: str | Path | None = None,
+        trusted_ca_file: str | PurePath | None = None,
         host_id: str = "host",
         epoch: int = 0,
         slot_port: int | None = None,
@@ -575,7 +575,11 @@ class ClientTunnelManager:
             raise ValueError("rathole_remote_public_key must not contain control characters.")
         self._trusted_ca_file: Path | None = None
         if trusted_ca_file is not None:
-            ca_str = str(trusted_ca_file).strip()
+            ca_str = (
+                trusted_ca_file.as_posix().strip()
+                if isinstance(trusted_ca_file, PurePath)
+                else str(trusted_ca_file).strip()
+            )
             if ca_str:
                 _validate_frpc_scalar(ca_str, name="trusted_ca_file")
                 self._trusted_ca_file = Path(ca_str)

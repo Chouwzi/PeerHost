@@ -10,7 +10,7 @@ import os
 import re
 import socket
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -405,8 +405,8 @@ class ClientSettings(BaseSettings):
     def _validate_frp_tls_trusted_ca_file(cls, value: Any) -> str:
         if value is None:
             return ""
-        if isinstance(value, Path):
-            value = str(value)
+        if isinstance(value, PurePath):
+            value = value.as_posix()
         if not isinstance(value, str):
             raise ValueError("frp_tls_trusted_ca_file must be a string path.")
         cleaned = value.strip()

@@ -57,7 +57,7 @@ python_is_311_plus() {
 }
 
 python_has_venv() {
-    python3 -m venv --help >/dev/null 2>&1
+    python3 -c 'import venv, ensurepip' >/dev/null 2>&1
 }
 
 docker_compose_ready() {
@@ -72,7 +72,7 @@ if python_is_311_plus && ! python_has_venv; then
     MISSING_PKGS+=("python3-venv")
 fi
 if ! docker_compose_ready; then
-    MISSING_PKGS+=("docker.io + docker-compose-v2")
+    MISSING_PKGS+=("docker + docker compose v2")
 fi
 
 if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
@@ -88,17 +88,27 @@ if [ "${#MISSING_PKGS[@]}" -gt 0 ]; then
             esac
         fi
         if [ "${INSTALL_OK}" -eq 1 ]; then
-            APT_PKGS=()
+            ${SUDO_PREFIX} apt-get update -y
+            APT_PY=()
             if ! python_is_311_plus || ! python_has_venv; then
-                APT_PKGS+=("python3" "python3-venv" "python3-pip")
+                APT_PY+=("python3" "python3-venv" "python3-pip")
+            fi
+            if [ "${#APT_PY[@]}" -gt 0 ]; then
+                ${SUDO_PREFIX} apt-get install -y "${APT_PY[@]}"
             fi
             if ! docker_compose_ready; then
-                APT_PKGS+=("docker.io" "docker-compose-v2")
-            fi
-            ${SUDO_PREFIX} apt-get update -y
-            ${SUDO_PREFIX} apt-get install -y "${APT_PKGS[@]}"
-            if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-                ${SUDO_PREFIX} systemctl enable --now docker >/dev/null 2>&1 || true
+                if apt-cache show docker-compose-v2 >/dev/null 2>&1; then
+                    ${SUDO_PREFIX} apt-get install -y docker.io docker-compose-v2
+                elif apt-cache show docker-compose-plugin >/dev/null 2>&1; then
+                    ${SUDO_PREFIX} apt-get install -y docker.io docker-compose-plugin
+                else
+                    ${SUDO_PREFIX} apt-get install -y docker.io || true
+                    echo "Notice: docker-compose-v2 package not found in default apt repo (e.g. Debian 12)."
+                    echo "Install Docker Compose v2 plugin from https://docs.docker.com/compose/install/linux/"
+                fi
+                if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+                    ${SUDO_PREFIX} systemctl enable --now docker >/dev/null 2>&1 || true
+                fi
             fi
         fi
     else
@@ -112,8 +122,9 @@ if ! python_is_311_plus; then
 fi
 
 VENV_DIR="${REPO_ROOT}/.venv"
-if [ ! -x "${VENV_DIR}/bin/python" ]; then
+if [ ! -x "${VENV_DIR}/bin/python" ] || [ ! -x "${VENV_DIR}/bin/pip" ]; then
     echo "Creating Python virtual environment at ${VENV_DIR}..."
+    rm -rf "${VENV_DIR}"
     run_as_target python3 -m venv "${VENV_DIR}"
 fi
 

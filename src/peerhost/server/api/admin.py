@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import io
+import json
 import math
 import os
 import re
@@ -25,6 +27,7 @@ import stat
 import tempfile
 import time
 import urllib.parse
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,13 +65,20 @@ from peerhost.server.admin_auth import (
     verify_same_origin,
 )
 from peerhost.server.admin_files import (
+    EDITABLE_TEXT_EXTENSIONS,
     MAX_ADDON_JAR_BYTES,
     MAX_CHUNK_BYTES,
+    MAX_INLINE_EDIT_BYTES,
     AddonKind,
     AdminFileError,
+    AdminFileNotFoundError,
     AdminFileStore,
     AdminValidationError,
     PlayerListName,
+    TextFileFormat,
+    _extension_of,
+    _format_for_extension,
+    _format_utc_iso,
 )
 from peerhost.server.api.deps import (
     etag_matches,
@@ -120,6 +130,7 @@ from peerhost.server.snapshot_store import (
     BlobHashMismatchError,
     BlobNotFoundError,
     BlobQuotaExceededError,
+    BlobTooLargeError,
     SnapshotNotFoundError,
     SnapshotStore,
     SnapshotValidationError,
@@ -427,6 +438,7 @@ class _WhitelistAddRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=64)
     uuid: str | None = Field(default=None, max_length=64)
+    allow_offline_uuid: bool = False
 
 
 class _OpAddRequest(BaseModel):
@@ -436,6 +448,7 @@ class _OpAddRequest(BaseModel):
     uuid: str | None = Field(default=None, max_length=64)
     level: int = Field(default=4, ge=1, le=4)
     bypassesPlayerLimit: bool = False  # noqa: N815
+    allow_offline_uuid: bool = False
 
     @field_validator("level", mode="before")
     @classmethod
@@ -451,6 +464,7 @@ class _BannedPlayerAddRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
     expires: str | None = Field(default=None, max_length=64)
     source: str | None = Field(default=None, max_length=64)
+    allow_offline_uuid: bool = False
 
 
 class _BannedIpAddRequest(BaseModel):
@@ -1022,19 +1036,39 @@ async def _start_admin_archive_stream(
     )
 
 
-def _scan_world_for_admin_snapshot(
+def _publish_resync_required(
+    request: Request,
+    event_bus: EventBus,
+    *,
+    reason: str,
+    target: str = "",
+) -> None:
+    """Broadcast a ``resync_required`` SSE event so v3 clients immediately refresh policy/files."""
+    payload = {
+        "reason": sanitize_terminal_text(reason, allow_newlines=False)[:64],
+        "target": sanitize_terminal_text(target, allow_newlines=False)[:256],
+        "ts": utc_now_iso(),
+    }
+    event_id = event_bus.publish("resync_required", payload, channel="world")
+    record_recent_event(
+        request.app.state,
+        event_id=event_id,
+        event="resync_required",
+        data=payload,
+    )
+
+
+def _iter_world_snapshot_candidates(
     world_store: WorldStore,
-) -> tuple[list[SnapshotFileSpec], dict[str, bytes], int]:
-    """Scan policy-allowed regular files under ``world_dir`` into snapshot specs & blobs."""
+) -> list[tuple[str, Path, os.stat_result]]:
+    """Collect sorted policy-allowed regular files under ``world_dir`` without reading content."""
     world_dir = world_store.world_dir
     if not world_dir.is_dir() or world_dir.is_symlink():
-        return [], {}, 0
+        return []
 
     resolved_root = world_dir.resolve()
     policy = world_store.policy
-    specs: list[SnapshotFileSpec] = []
-    blobs: dict[str, bytes] = {}
-    total_raw = 0
+    found: list[tuple[str, Path, os.stat_result]] = []
 
     for current_dir, dirnames, filenames in os.walk(resolved_root, followlinks=False):
         current_path = Path(current_dir)
@@ -1062,99 +1096,114 @@ def _scan_world_for_admin_snapshot(
             allowed, _ = policy.can_upload(rel_path)
             if not allowed:
                 continue
+            found.append((rel_path, candidate, st))
 
-            raw = candidate.read_bytes()
-            total_raw += len(raw)
-            file_b3 = blake3_bytes(raw)
-            file_sha = sha256_bytes(raw)
+    found.sort(key=lambda item: item[0])
+    return found
 
-            if is_mca_path(rel_path):
-                try:
-                    split = split_mca_chunks(raw)
-                except AnvilFormatError:
-                    split = None
-                if split is not None:
-                    if split.is_empty:
-                        specs.append(
-                            SnapshotFileSpec(
-                                path=rel_path,
-                                mode="anvil_empty",
-                                size_bytes=0,
-                                blake3_hex=EMPTY_BLAKE3,
-                                sha256_hex=file_sha,
-                                blob_hash=None,
-                                mtime_ns=st.st_mtime_ns,
-                                chunks=[],
-                            )
-                        )
-                    else:
-                        blobs.update(split.blobs)
-                        specs.append(
-                            SnapshotFileSpec(
-                                path=rel_path,
-                                mode="anvil_mca",
-                                size_bytes=len(raw),
-                                blake3_hex=file_b3,
-                                sha256_hex=file_sha,
-                                blob_hash=None,
-                                mtime_ns=st.st_mtime_ns,
-                                chunks=[
-                                    SnapshotChunkSpec(
-                                        slot_idx=slot.slot_idx,
-                                        compression_type=slot.compression_type,
-                                        timestamp_sec=slot.timestamp,
-                                        payload_size=slot.payload_size,
-                                        blob_hash=slot.blob_hash,
-                                    )
-                                    for slot in split.occupied_slots
-                                ],
-                            )
-                        )
-                    continue
 
-            if len(raw) >= FIXED_CHUNK_THRESHOLD_BYTES:
-                fixed = split_fixed_blocks(raw)
-                blobs.update(fixed.blobs)
-                chunk_specs = [
-                    SnapshotChunkSpec(
-                        slot_idx=idx,
-                        compression_type=0,
-                        timestamp_sec=0,
-                        payload_size=len(fixed.blobs[h]) if h in fixed.blobs else 0,
-                        blob_hash=h,
-                    )
-                    for idx, h in enumerate(fixed.block_hashes)
-                ]
-                specs.append(
+def _build_single_file_snapshot_spec(
+    rel_path: str,
+    candidate: Path,
+    st: os.stat_result,
+) -> tuple[SnapshotFileSpec, dict[str, bytes], int]:
+    """Read and split one regular file into its ``SnapshotFileSpec`` and local blob map."""
+    raw = candidate.read_bytes()
+    file_len = len(raw)
+    file_b3 = blake3_bytes(raw)
+    file_sha = sha256_bytes(raw)
+    file_blobs: dict[str, bytes] = {}
+
+    if is_mca_path(rel_path):
+        try:
+            split = split_mca_chunks(raw)
+        except AnvilFormatError:
+            split = None
+        if split is not None:
+            if split.is_empty:
+                return (
                     SnapshotFileSpec(
                         path=rel_path,
-                        mode="fixed_4k",
-                        size_bytes=len(raw),
-                        blake3_hex=file_b3,
+                        mode="anvil_empty",
+                        size_bytes=0,
+                        blake3_hex=EMPTY_BLAKE3,
                         sha256_hex=file_sha,
                         blob_hash=None,
                         mtime_ns=st.st_mtime_ns,
-                        chunks=chunk_specs,
-                    )
-                )
-            else:
-                if raw:
-                    blobs[file_b3] = raw
-                specs.append(
-                    SnapshotFileSpec(
-                        path=rel_path,
-                        mode="whole",
-                        size_bytes=len(raw),
-                        blake3_hex=file_b3,
-                        sha256_hex=file_sha,
-                        blob_hash=file_b3,
-                        mtime_ns=st.st_mtime_ns,
                         chunks=[],
-                    )
+                    ),
+                    file_blobs,
+                    file_len,
                 )
+            file_blobs.update(split.blobs)
+            return (
+                SnapshotFileSpec(
+                    path=rel_path,
+                    mode="anvil_mca",
+                    size_bytes=file_len,
+                    blake3_hex=file_b3,
+                    sha256_hex=file_sha,
+                    blob_hash=None,
+                    mtime_ns=st.st_mtime_ns,
+                    chunks=[
+                        SnapshotChunkSpec(
+                            slot_idx=slot.slot_idx,
+                            compression_type=slot.compression_type,
+                            timestamp_sec=slot.timestamp,
+                            payload_size=slot.payload_size,
+                            blob_hash=slot.blob_hash,
+                        )
+                        for slot in split.occupied_slots
+                    ],
+                ),
+                file_blobs,
+                file_len,
+            )
 
-    specs.sort(key=lambda item: item.path)
-    return specs, blobs, total_raw
+    if file_len >= FIXED_CHUNK_THRESHOLD_BYTES:
+        fixed = split_fixed_blocks(raw)
+        file_blobs.update(fixed.blobs)
+        chunk_specs = [
+            SnapshotChunkSpec(
+                slot_idx=idx,
+                compression_type=0,
+                timestamp_sec=0,
+                payload_size=len(fixed.blobs[h]) if h in fixed.blobs else 0,
+                blob_hash=h,
+            )
+            for idx, h in enumerate(fixed.block_hashes)
+        ]
+        return (
+            SnapshotFileSpec(
+                path=rel_path,
+                mode="fixed_4k",
+                size_bytes=file_len,
+                blake3_hex=file_b3,
+                sha256_hex=file_sha,
+                blob_hash=None,
+                mtime_ns=st.st_mtime_ns,
+                chunks=chunk_specs,
+            ),
+            file_blobs,
+            file_len,
+        )
+
+    if raw:
+        file_blobs[file_b3] = raw
+    return (
+        SnapshotFileSpec(
+            path=rel_path,
+            mode="whole",
+            size_bytes=file_len,
+            blake3_hex=file_b3,
+            sha256_hex=file_sha,
+            blob_hash=file_b3 if raw else None,
+            mtime_ns=st.st_mtime_ns,
+            chunks=[],
+        ),
+        file_blobs,
+        file_len,
+    )
 
 
 async def _single_chunk_iter(data: bytes) -> AsyncIterator[bytes]:
@@ -1170,45 +1219,76 @@ async def _commit_admin_world_snapshot(
     event_bus: EventBus,
     note: str,
 ) -> SnapshotSummary:
-    specs, blobs, total_raw = await anyio.to_thread.run_sync(
-        _scan_world_for_admin_snapshot, world_store
-    )
-    all_hashes = [h for h in blobs if h != EMPTY_BLAKE3]
-    missing = await snapshot_store.find_missing_blobs(all_hashes) if all_hashes else []
+    """Stream files from ``world_dir`` into CAS blobs and commit an atomic admin snapshot.
 
+    F-02 safeguards:
+    - Streams blobs file-by-file in bounded batches instead of buffering the entire world in RAM.
+    - When ``head_rev > 0`` was committed by a v3 Host (``kind != 'admin'``), ``world_dir`` does
+      not hold v3-only mutable files; we therefore preserve all existing ``head_rev`` entries absent
+      from ``world_dir`` rather than silently wiping the v3 world.
+    """
+    candidates = await anyio.to_thread.run_sync(_iter_world_snapshot_candidates, world_store)
+
+    specs: list[SnapshotFileSpec] = []
+    total_raw = 0
     uploaded_bytes = 0
     batch_items: list[tuple[str, bytes, bool]] = []
     batch_bytes = 0
+    seen_uploaded: set[str] = set()
+
+    async def _flush_batch() -> None:
+        nonlocal uploaded_bytes, batch_items, batch_bytes
+        if not batch_items:
+            return
+        wire = await anyio.to_thread.run_sync(encode_blob_batch, batch_items)
+        res = await snapshot_store.put_blob_batch(_single_chunk_iter(wire))
+        uploaded_bytes += res.wire_bytes
+        batch_items = []
+        batch_bytes = 0
+
     try:
-        for digest in missing:
-            raw = blobs[digest]
-            if batch_items and (
-                len(batch_items) >= _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS
-                or batch_bytes + len(raw) > _ADMIN_SNAPSHOT_BATCH_MAX_BYTES
-            ):
-                wire = await anyio.to_thread.run_sync(encode_blob_batch, batch_items)
-                res = await snapshot_store.put_blob_batch(_single_chunk_iter(wire))
-                uploaded_bytes += res.wire_bytes
-                batch_items = []
-                batch_bytes = 0
-            batch_items.append((digest, raw, len(raw) >= 512))
-            batch_bytes += len(raw)
-        if batch_items:
-            wire = await anyio.to_thread.run_sync(encode_blob_batch, batch_items)
-            res = await snapshot_store.put_blob_batch(_single_chunk_iter(wire))
-            uploaded_bytes += res.wire_bytes
+        for rel_path, candidate, st in candidates:
+            spec, file_blobs, file_len = await anyio.to_thread.run_sync(
+                _build_single_file_snapshot_spec, rel_path, candidate, st
+            )
+            specs.append(spec)
+            total_raw += file_len
+            unseen = [
+                h for h in file_blobs if h != EMPTY_BLAKE3 and h not in seen_uploaded
+            ]
+            if unseen:
+                missing = await snapshot_store.find_missing_blobs(unseen)
+                for digest in unseen:
+                    if digest not in missing:
+                        seen_uploaded.add(digest)
+                for digest in missing:
+                    raw = file_blobs[digest]
+                    if batch_items and (
+                        len(batch_items) >= _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS
+                        or batch_bytes + len(raw) > _ADMIN_SNAPSHOT_BATCH_MAX_BYTES
+                    ):
+                        await _flush_batch()
+                    batch_items.append((digest, raw, len(raw) >= 512))
+                    batch_bytes += len(raw)
+                    seen_uploaded.add(digest)
+        await _flush_batch()
 
         head = await snapshot_store.head_rev()
         deleted_paths: list[str] = []
         if head > 0:
             prev_detail, _ = await snapshot_store.get_snapshot(head)
-            new_paths = {s.path for s in specs}
-            policy = world_store.policy
-            deleted_paths = sorted(
-                f.path
-                for f in prev_detail.files
-                if f.path not in new_paths and policy.can_upload(f.path)[0]
-            )
+            if prev_detail.summary.kind == "admin":
+                new_paths = {s.path for s in specs}
+                policy = world_store.policy
+                deleted_paths = sorted(
+                    f.path
+                    for f in prev_detail.files
+                    if f.path not in new_paths and policy.can_upload(f.path)[0]
+                )
+            else:
+                # F-02: Previous snapshot came from a v3 Host (snapshots.db only), so world_dir
+                # does not mirror all mutable files. Never wipe v3-only entries on manual trigger.
+                deleted_paths = []
 
         epoch = await session_store.get_epoch()
         clean_note = sanitize_terminal_text(note, allow_newlines=False).strip()[:512]
@@ -1251,6 +1331,160 @@ async def _commit_admin_world_snapshot(
         request.app.state, event_id=event_id, event="snapshot_committed", data=event_payload
     )
     return summary
+
+
+def _extract_uuid_from_usercache_bytes(raw: bytes, username: str) -> str | None:
+    """Return a valid UUID string for ``username`` from Minecraft ``usercache.json`` bytes."""
+    if not raw.strip() or len(raw) > MAX_INLINE_EDIT_BYTES:
+        return None
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(parsed, list):
+        return None
+    target_cf = username.casefold()
+    for row in parsed:
+        if not isinstance(row, dict):
+            continue
+        row_name = row.get("name")
+        row_uuid = row.get("uuid")
+        if (
+            isinstance(row_name, str)
+            and row_name.casefold() == target_cf
+            and isinstance(row_uuid, str)
+            and row_uuid.strip()
+        ):
+            try:
+                return str(uuid.UUID(row_uuid.strip()))
+            except ValueError:
+                continue
+    return None
+
+
+async def _resolve_online_player_uuid(
+    *,
+    username: str,
+    proxy: ProxyPort,
+    admin_files: AdminFileStore,
+    snapshot_store: SnapshotStore,
+) -> str | None:
+    """Resolve a player's real UUID from live Game Proxy players, then ``usercache.json``."""
+    target_cf = username.casefold()
+    try:
+        players = await proxy.list_players()
+    except ProxyError:
+        players = []
+    for player in players:
+        if player.username.casefold() == target_cf and player.id.strip():
+            try:
+                return str(uuid.UUID(player.id.strip()))
+            except ValueError:
+                continue
+
+    def _read_disk_usercache() -> bytes | None:
+        try:
+            handle, _, size, _ = admin_files.open_download_file("usercache.json")
+        except AdminFileError:
+            return None
+        with handle:
+            if size > MAX_INLINE_EDIT_BYTES:
+                return None
+            return handle.read(MAX_INLINE_EDIT_BYTES + 1)
+
+    disk_raw = await anyio.to_thread.run_sync(_read_disk_usercache)
+    if disk_raw is not None:
+        resolved = _extract_uuid_from_usercache_bytes(disk_raw, username)
+        if resolved is not None:
+            return resolved
+
+    try:
+        snap_entry = await snapshot_store.read_snapshot_file_bytes(
+            "usercache.json",
+            max_bytes=MAX_INLINE_EDIT_BYTES,
+        )
+    except (BlobTooLargeError, BlobHashMismatchError, BlobNotFoundError, SnapshotValidationError):
+        snap_entry = None
+    if snap_entry is not None:
+        return _extract_uuid_from_usercache_bytes(snap_entry[0], username)
+    return None
+
+
+def _detect_text_format(rel_path: str) -> TextFileFormat | None:
+    suffix = _extension_of(rel_path)
+    if suffix not in EDITABLE_TEXT_EXTENSIONS:
+        return None
+    return _format_for_extension(suffix)
+
+
+async def _merge_snapshot_entries_into_listing(
+    listing_dict: dict[str, Any],
+    *,
+    rel_dir: str,
+    admin_files: AdminFileStore,
+    snapshot_store: SnapshotStore,
+) -> dict[str, Any]:
+    """Merge v3 ``head_rev`` mutable snapshot entries into an Admin directory listing (F-02)."""
+    try:
+        detail, _ = await snapshot_store.get_snapshot(None)
+    except SnapshotNotFoundError:
+        return listing_dict
+
+    prefix = f"{rel_dir}/" if rel_dir else ""
+    existing_by_name: dict[str, dict[str, Any]] = {
+        str(entry["name"]): entry for entry in listing_dict.get("entries", [])
+    }
+    policy = admin_files._policy  # noqa: SLF001
+
+    virtual_dirs: dict[str, int] = {}
+    for spec in detail.files:
+        if prefix and not spec.path.startswith(prefix):
+            continue
+        allowed, _ = policy.can_admin_access(spec.path)
+        if not allowed:
+            continue
+        remainder = spec.path[len(prefix) :] if prefix else spec.path
+        if not remainder:
+            continue
+        if "/" in remainder:
+            dir_name = remainder.split("/", 1)[0]
+            if dir_name not in existing_by_name:
+                virtual_dirs[dir_name] = max(virtual_dirs.get(dir_name, 0), spec.mtime_ns)
+            continue
+        if remainder in existing_by_name:
+            continue
+        fmt = _detect_text_format(remainder)
+        editable = fmt is not None and spec.size_bytes <= MAX_INLINE_EDIT_BYTES
+        existing_by_name[remainder] = {
+            "name": remainder,
+            "path": spec.path,
+            "is_dir": False,
+            "size_bytes": spec.size_bytes,
+            "modified_at": _format_utc_iso(spec.mtime_ns),
+            "mtime_ns": spec.mtime_ns,
+            "policy": admin_files._classify_policy(spec.path),  # noqa: SLF001
+            "editable": editable,
+        }
+
+    for dir_name, mtime_ns in virtual_dirs.items():
+        dir_rel = f"{prefix}{dir_name}" if prefix else dir_name
+        existing_by_name[dir_name] = {
+            "name": dir_name,
+            "path": dir_rel,
+            "is_dir": True,
+            "size_bytes": 0,
+            "modified_at": _format_utc_iso(mtime_ns),
+            "mtime_ns": mtime_ns,
+            "policy": admin_files._classify_policy(dir_rel),  # noqa: SLF001
+            "editable": False,
+        }
+
+    merged_entries = sorted(
+        existing_by_name.values(),
+        key=lambda e: (not bool(e["is_dir"]), str(e["name"]).casefold()),
+    )
+    listing_dict["entries"] = merged_entries
+    return listing_dict
 
 
 async def _subscribe_admin_events(
@@ -2066,14 +2300,62 @@ async def admin_get_snapshot(
 async def admin_list_files(
     _session: Annotated[AdminSession, Depends(_require_admin_session)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     path: Annotated[str, Query()] = "",
 ) -> dict[str, Any]:
-    """List directory entries beneath ``world_dir`` with policy tags and quota totals."""
+    """List directory entries beneath ``world_dir`` merged with v3 ``head_rev`` snapshot files."""
+    rel_dir = ""
+    if path.strip():
+        try:
+            rel_dir = normalize_rel_path(path)
+        except PathTraversalError as exc:
+            raise AdminApiError(
+                status.HTTP_400_BAD_REQUEST, str(exc), code="INVALID_PATH"
+            ) from exc
     try:
         listing = await anyio.to_thread.run_sync(admin_files.list_directory, path)
+        result = listing.to_dict()
+    except AdminFileNotFoundError as exc:
+        # F-02: Directory may exist only in v3 snapshots.db (not materialized in world_dir).
+        if not rel_dir:
+            _raise_from_admin_file_error(exc)
+        allowed, reason = admin_files._policy.can_admin_access(rel_dir)  # noqa: SLF001
+        if not allowed:
+            raise AdminApiError(
+                status.HTTP_403_FORBIDDEN,
+                reason or "Access denied.",
+                code="POLICY_DENIED",
+            ) from exc
+        parent = rel_dir.rsplit("/", 1)[0] if "/" in rel_dir else ""
+        root_listing = await anyio.to_thread.run_sync(admin_files.list_directory, "")
+        synthetic: dict[str, Any] = {
+            "path": rel_dir,
+            "parent": parent,
+            "entries": [],
+            "world_bytes": root_listing.world_bytes,
+            "world_files": root_listing.world_files,
+            "max_world_bytes": root_listing.max_world_bytes,
+            "max_world_files": root_listing.max_world_files,
+            "active_host_locked": root_listing.active_host_locked,
+        }
+        merged = await _merge_snapshot_entries_into_listing(
+            synthetic,
+            rel_dir=rel_dir,
+            admin_files=admin_files,
+            snapshot_store=snapshot_store,
+        )
+        if not merged["entries"]:
+            _raise_from_admin_file_error(exc)
+        return merged
     except AdminFileError as exc:
         _raise_from_admin_file_error(exc)
-    return listing.to_dict()
+
+    return await _merge_snapshot_entries_into_listing(
+        result,
+        rel_dir=rel_dir,
+        admin_files=admin_files,
+        snapshot_store=snapshot_store,
+    )
 
 
 @router.get(f"{ROUTE_ADMIN_API_PREFIX}/files/content", status_code=status.HTTP_200_OK)
@@ -2081,10 +2363,62 @@ async def admin_get_file_content(
     path: Annotated[str, Query(min_length=1)],
     _session: Annotated[AdminSession, Depends(_require_admin_session)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
 ) -> dict[str, Any]:
-    """Read an allowlisted UTF-8 text file (``<= 2 MiB``) for the inline editor."""
+    """Read an allowlisted UTF-8 text file (``<= 2 MiB``) from ``world_dir`` or v3 ``head_rev``."""
     try:
         content = await anyio.to_thread.run_sync(admin_files.read_text_file, path)
+    except AdminFileNotFoundError as exc:
+        # F-02: Fallback to v3 head_rev snapshot when mutable file is not materialized in world_dir.
+        try:
+            norm = normalize_rel_path(path)
+        except PathTraversalError:
+            _raise_from_admin_file_error(exc)
+        allowed, reason = admin_files._policy.can_admin_access(norm)  # noqa: SLF001
+        if not allowed:
+            raise AdminApiError(
+                status.HTTP_403_FORBIDDEN, reason or "Access denied.", code="POLICY_DENIED"
+            ) from exc
+        fmt = _detect_text_format(norm)
+        if fmt is None:
+            raise AdminApiError(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                f"File '{norm}' is not an inline-editable text format.",
+                code="UNSUPPORTED_FILE_TYPE",
+            ) from exc
+        try:
+            snap_res = await snapshot_store.read_snapshot_file_bytes(
+                norm, max_bytes=MAX_INLINE_EDIT_BYTES
+            )
+        except BlobTooLargeError as size_exc:
+            raise AdminApiError(
+                status.HTTP_413_CONTENT_TOO_LARGE, str(size_exc), code="PAYLOAD_TOO_LARGE"
+            ) from size_exc
+        except (BlobHashMismatchError, BlobNotFoundError, SnapshotValidationError) as snap_exc:
+            raise AdminApiError(
+                status.HTTP_500_INTERNAL_SERVER_ERROR, str(snap_exc), code="INTEGRITY_ERROR"
+            ) from snap_exc
+        if snap_res is None:
+            _raise_from_admin_file_error(exc)
+        raw, spec = snap_res
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as dec_exc:
+            raise AdminApiError(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                f"File '{norm}' is not valid UTF-8 text.",
+                code="UNSUPPORTED_FILE_TYPE",
+            ) from dec_exc
+        return {
+            "path": norm,
+            "content": text,
+            "size_bytes": len(raw),
+            "mtime_ns": spec.mtime_ns,
+            "mtime_ns_str": str(spec.mtime_ns),
+            "encoding": "utf-8",
+            "policy": admin_files._classify_policy(norm),  # noqa: SLF001
+            "format": fmt,
+        }
     except AdminFileError as exc:
         _raise_from_admin_file_error(exc)
     body = content.to_dict()
@@ -2094,10 +2428,12 @@ async def admin_get_file_content(
 
 @router.put(f"{ROUTE_ADMIN_API_PREFIX}/files/content", status_code=status.HTTP_200_OK)
 async def admin_save_file_content(
+    request: Request,
     payload: AdminSaveFileContentRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2123,6 +2459,7 @@ async def admin_save_file_content(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_write", target=res.path)
     await _audit(
         audit_log,
         action="file.write",
@@ -2142,10 +2479,12 @@ async def admin_save_file_content(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/mkdir", status_code=status.HTTP_201_CREATED)
 async def admin_mkdir(
+    request: Request,
     payload: AdminMkdirRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
@@ -2164,6 +2503,7 @@ async def admin_mkdir(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_mkdir", target=created)
     await _audit(
         audit_log,
         action="file.mkdir",
@@ -2176,10 +2516,12 @@ async def admin_mkdir(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/rename", status_code=status.HTTP_200_OK)
 async def admin_rename_file(
+    request: Request,
     payload: AdminRenameOrMoveRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
@@ -2202,6 +2544,7 @@ async def admin_rename_file(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_rename", target=dst)
     await _audit(
         audit_log,
         action="file.rename",
@@ -2215,10 +2558,12 @@ async def admin_rename_file(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/move", status_code=status.HTTP_200_OK)
 async def admin_move_file(
+    request: Request,
     payload: AdminRenameOrMoveRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
@@ -2241,6 +2586,7 @@ async def admin_move_file(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_move", target=dst)
     await _audit(
         audit_log,
         action="file.move",
@@ -2254,10 +2600,12 @@ async def admin_move_file(
 
 @router.delete(f"{ROUTE_ADMIN_API_PREFIX}/files", status_code=status.HTTP_200_OK)
 async def admin_delete_file(
+    request: Request,
     path: Annotated[str, Query()],
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     recursive: Annotated[bool, Query()] = False,
@@ -2280,6 +2628,7 @@ async def admin_delete_file(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_delete", target=res.deleted)
     await _audit(
         audit_log,
         action="file.delete",
@@ -2296,11 +2645,40 @@ async def admin_download_file(
     path: Annotated[str, Query(min_length=1)],
     _session: Annotated[AdminSession, Depends(_require_admin_session)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
 ) -> StreamingResponse:
-    """Download a regular non-symlink file from ``world_dir`` via pinned ``O_NOFOLLOW`` handle."""
+    """Download a regular file from ``world_dir`` (or fallback to v3 ``head_rev`` snapshot)."""
     try:
         handle, normalized, size, _mtime_ns = await anyio.to_thread.run_sync(
             admin_files.open_download_file, path
+        )
+    except AdminFileNotFoundError as exc:
+        try:
+            norm = normalize_rel_path(path)
+        except PathTraversalError:
+            _raise_from_admin_file_error(exc)
+        allowed, reason = admin_files._policy.can_admin_access(norm)  # noqa: SLF001
+        if not allowed:
+            raise AdminApiError(
+                status.HTTP_403_FORBIDDEN, reason or "Access denied.", code="POLICY_DENIED"
+            ) from exc
+        try:
+            snap_res = await snapshot_store.read_snapshot_file_bytes(norm)
+        except (BlobHashMismatchError, BlobNotFoundError, SnapshotValidationError) as snap_exc:
+            raise AdminApiError(
+                status.HTTP_500_INTERNAL_SERVER_ERROR, str(snap_exc), code="INTEGRITY_ERROR"
+            ) from snap_exc
+        if snap_res is None:
+            _raise_from_admin_file_error(exc)
+        raw, _spec = snap_res
+        return StreamingResponse(
+            iter_binary_io_chunks(io.BytesIO(raw)),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Length": str(len(raw)),
+                "Content-Disposition": _format_content_disposition(norm),
+                "X-Content-Type-Options": "nosniff",
+            },
         )
     except AdminFileError as exc:
         _raise_from_admin_file_error(exc)
@@ -2432,10 +2810,12 @@ async def admin_upload_chunk(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete", status_code=status.HTTP_200_OK)
 async def admin_upload_complete(
+    request: Request,
     payload: AdminUploadCompleteRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2459,6 +2839,7 @@ async def admin_upload_complete(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_upload", target=res.path)
     await _audit(
         audit_log,
         action="file.upload_complete",
@@ -2523,6 +2904,7 @@ async def admin_upload_addon(
     settings: Annotated[ServerSettings, Depends(get_settings)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     x_filename: Annotated[str | None, Header(alias="X-Filename")] = None,
@@ -2607,6 +2989,9 @@ async def admin_upload_addon(
                 await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_addon_upload", target=f"{valid_kind}/{item.filename}"
+    )
     await _audit(
         audit_log,
         action="addon.upload",
@@ -2625,9 +3010,11 @@ async def admin_upload_addon(
 async def admin_toggle_addon(
     kind: str,
     name: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     payload: Annotated[AdminToggleAddonRequest | None, Body()] = None,
@@ -2651,6 +3038,9 @@ async def admin_toggle_addon(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_addon_toggle", target=f"{valid_kind}/{item.filename}"
+    )
     await _audit(
         audit_log,
         action="addon.toggle",
@@ -2666,9 +3056,11 @@ async def admin_toggle_addon(
 async def admin_delete_addon(
     kind: str,
     name: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2688,6 +3080,9 @@ async def admin_delete_addon(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_addon_delete", target=f"{valid_kind}/{deleted}"
+    )
     await _audit(
         audit_log,
         action="addon.delete",
@@ -2886,10 +3281,15 @@ async def admin_get_player_list(
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/players/{{list_name}}", status_code=status.HTTP_200_OK)
 async def admin_add_player_list_entry(
     list_name: str,
+    request: Request,
     raw_body: Annotated[dict[str, Any], Body()],
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2915,10 +3315,31 @@ async def admin_add_player_list_entry(
         ) from exc
 
     entry_dict = validated.model_dump(exclude_none=True)
+    allow_offline_flag = bool(entry_dict.pop("allow_offline_uuid", False))
     target_label = str(entry_dict.get("name") or entry_dict.get("ip") or "")
+
+    # F-15: Resolve real online UUIDv4 from Game Proxy -> usercache.json before writing,
+    # and refuse silent offline UUIDv3 derivation in online/Velocity proxy mode unless opted in.
+    if typed_name in ("whitelist", "ops", "banned-players") and not str(
+        entry_dict.get("uuid") or ""
+    ).strip():
+        resolved_uuid = await _resolve_online_player_uuid(
+            username=target_label,
+            proxy=proxy,
+            admin_files=admin_files,
+            snapshot_store=snapshot_store,
+        )
+        if resolved_uuid is not None:
+            entry_dict["uuid"] = resolved_uuid
+
+    allow_offline_uuid = (not settings.proxy_enabled) or allow_offline_flag
     try:
         updated = await anyio.to_thread.run_sync(
-            admin_files.add_player_list_entry, typed_name, entry_dict
+            lambda: admin_files.add_player_list_entry(
+                typed_name,
+                entry_dict,
+                allow_offline_uuid=allow_offline_uuid,
+            )
         )
     except AdminFileError as exc:
         await _audit(
@@ -2932,6 +3353,9 @@ async def admin_add_player_list_entry(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_player_list_add", target=f"{typed_name}:{target_label}"
+    )
     await _audit(
         audit_log,
         action="player_list.add",
@@ -2945,10 +3369,12 @@ async def admin_add_player_list_entry(
 @router.delete(f"{ROUTE_ADMIN_API_PREFIX}/players/{{list_name}}", status_code=status.HTTP_200_OK)
 async def admin_delete_player_list_entry(
     list_name: str,
+    request: Request,
     target: Annotated[str, Query(min_length=1, max_length=128)],
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2970,6 +3396,9 @@ async def admin_delete_player_list_entry(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_player_list_remove", target=f"{typed_name}:{target}"
+    )
     await _audit(
         audit_log,
         action="player_list.remove",

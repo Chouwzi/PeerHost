@@ -2821,6 +2821,43 @@ class SnapshotStore:
             return assembled
         raise SnapshotValidationError(f"Unsupported snapshot file mode: {spec.mode!r}.")
 
+    async def read_snapshot_file_bytes(
+        self,
+        rel_path: str,
+        *,
+        rev: int | None = None,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, SnapshotFileSpec] | None:
+        """Assemble and return ``(raw_bytes, spec)`` for ``rel_path`` in snapshot ``rev`` (or head).
+
+        Returns ``None`` when no snapshots exist or ``rel_path`` is absent from the snapshot.
+        Raises :class:`BlobTooLargeError` when ``max_bytes`` is set and ``spec.size_bytes``
+        exceeds it before reading blobs from disk.
+        """
+        norm = normalize_rel_path(rel_path)
+        try:
+            detail, _ = await self.get_snapshot(rev)
+        except SnapshotNotFoundError:
+            return None
+        target_spec: SnapshotFileSpec | None = None
+        for spec in detail.files:
+            if spec.path == norm:
+                target_spec = spec
+                break
+        if target_spec is None:
+            return None
+        if max_bytes is not None and target_spec.size_bytes > max_bytes:
+            raise BlobTooLargeError(
+                f"Snapshot file '{norm}' ({target_spec.size_bytes} bytes) exceeds limit "
+                f"({max_bytes} bytes)."
+            )
+        raw = await anyio.to_thread.run_sync(self._assemble_file_bytes_sync, target_spec)
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise BlobTooLargeError(
+                f"Snapshot file '{norm}' ({len(raw)} bytes) exceeds limit ({max_bytes} bytes)."
+            )
+        return raw, target_spec
+
     def _prepare_spec_chunk_stream_sync(
         self,
         spec: SnapshotFileSpec,

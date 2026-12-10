@@ -737,7 +737,7 @@ class ClientApp:
             return None
 
     async def sync_world(self) -> SyncReport:
-        """Download World updates using v3 delta snapshots when available, else v2 manifest."""
+        """Download World updates using v3 delta snapshots plus protected policy manifest."""
         async with self._sync_lock:
             config = await self._refresh_world_config(force=False)
             mirror = bool(config.mirror_sync) if config is not None else False
@@ -758,6 +758,29 @@ class ClientApp:
                             self._snapshot_manager.seed_from_snapshot(detail)
                         if self._ws_client is not None:
                             self._ws_client.update_state(last_synced_rev=self._last_synced_rev)
+                    # F-02: v3 snapshots exclude restricted/readonly files; reconcile them
+                    # against the server manifest so Admin bans/OPs/configs always propagate
+                    # and locally tampered protected files never survive PRE_HOST_SYNC.
+                    if self._sync_engine.last_snapshot_rev > 0:
+                        protected = await self._sync_engine.sync_protected_from_server(
+                            config=config,
+                            mirror=mirror,
+                        )
+                        merged_hashes = dict(report.manifest_hashes)
+                        merged_hashes.update(protected.manifest_hashes)
+                        report = SyncReport(
+                            success=report.success and protected.success,
+                            downloaded=report.downloaded + protected.downloaded,
+                            uploaded=report.uploaded + protected.uploaded,
+                            skipped=report.skipped + protected.skipped,
+                            deleted=report.deleted + protected.deleted,
+                            reverted=report.reverted + protected.reverted,
+                            failed=[*report.failed, *protected.failed],
+                            manifest_hashes=merged_hashes,
+                            bytes_transferred=report.bytes_transferred
+                            + protected.bytes_transferred,
+                            total_candidates=report.total_candidates + protected.total_candidates,
+                        )
                     return report
                 return await self._sync_engine.sync_from_server(config, mirror=mirror)
             except CoordinatorError as exc:

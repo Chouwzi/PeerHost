@@ -1,0 +1,514 @@
+"""TDD security hardening tests covering Waves 1-3 (F-01..F-21, NV-01..NV-04)."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from peerhost.client.app import ClientApp
+from peerhost.client.config import ClientSettings
+from peerhost.client.sync import SyncEngine
+from peerhost.server.app import create_app
+from peerhost.server.config import ServerSettings
+from peerhost.server.proxy import NullProxyAdapter, ProxyPlayer
+from peerhost.shared.files import blake3_bytes, sha256_bytes
+from peerhost.shared.phb1 import encode_blob_batch
+from peerhost.shared.protocol import (
+    ROUTE_ADMIN_API_PREFIX,
+    BlobsMissingResponse,
+    ManifestFileEntry,
+    SnapshotDetailResponse,
+    SnapshotFileSpec,
+    SnapshotSummary,
+    WorldManifestResponse,
+    WorldSyncConfigResponse,
+)
+
+
+def _server_settings(tmp_path: Path, **overrides: Any) -> ServerSettings:
+    defaults: dict[str, Any] = {
+        "storage_dir": tmp_path / "storage",
+        "secret_key": "s" * 40,
+        "api_key": "k" * 32,
+        "admin_key": "a" * 32,
+        "require_api_key": True,
+    }
+    defaults.update(overrides)
+    return ServerSettings(**defaults)
+
+
+def _admin_login(client: TestClient) -> dict[str, str]:
+    resp = client.post(
+        f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
+        json={"admin_key": "a" * 32},
+        headers={"Origin": "https://testserver"},
+    )
+    assert resp.status_code == 200, resp.text
+    csrf = resp.json()["csrf_token"]
+    return {"X-CSRF-Token": csrf, "Origin": "https://testserver"}
+
+
+def _commit_v3_file(
+    client: TestClient,
+    *,
+    rel_path: str,
+    data: bytes,
+    host_id: str = "host1",
+    base_rev: int = 0,
+    api_key: str = "k" * 32,
+) -> tuple[int, int]:
+    claim = client.post(
+        "/world/session",
+        json={"host_id": host_id},
+        headers={"X-API-Key": api_key},
+    )
+    assert claim.status_code == 201, claim.text
+    tok = claim.json()["token"]
+    epoch = claim.json()["host_epoch"]
+    digest = blake3_bytes(data)
+    wire = encode_blob_batch([(digest, data, False)])
+    put = client.post(
+        "/world/blobs/batch",
+        content=wire,
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "X-PeerHost-Epoch": str(epoch),
+            "Content-Type": "application/octet-stream",
+        },
+    )
+    assert put.status_code in (200, 201), put.text
+    commit = client.post(
+        "/world/snapshots",
+        json={
+            "base_rev": base_rev,
+            "expected_epoch": epoch,
+            "files": [
+                {
+                    "path": rel_path,
+                    "mode": "whole",
+                    "size_bytes": len(data),
+                    "blake3_hex": digest,
+                    "sha256_hex": sha256_bytes(data),
+                    "blob_hash": digest,
+                    "mtime_ns": 1_000_000,
+                    "chunks": [],
+                }
+            ],
+            "deleted": [],
+        },
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "X-PeerHost-Epoch": str(epoch),
+        },
+    )
+    assert commit.status_code == 201, commit.text
+    rev = int(commit.json()["rev"])
+    rel = client.delete(
+        "/world/session",
+        headers={"Authorization": f"Bearer {tok}", "X-PeerHost-Epoch": str(epoch)},
+    )
+    assert rel.status_code == 204, rel.text
+    return rev, epoch
+
+
+class _DualStoreFakeCoordinator:
+    """Minimal DeltaCoordinatorPort with both v3 snapshots and v2 protected manifest files."""
+
+    def __init__(self, snapshot_files: dict[str, bytes], manifest_files: dict[str, bytes]) -> None:
+        self.snapshot_files = dict(snapshot_files)
+        self.manifest_files = dict(manifest_files)
+        self.manifest_etag = '"etag-v1"'
+        self.manifest_calls = 0
+        self.download_calls: list[str] = []
+        from peerhost.shared.policy import DEFAULT_SYNC_POLICY
+
+        self.world_config = WorldSyncConfigResponse(
+            restricted=list(DEFAULT_SYNC_POLICY.restricted),
+            ignored=list(DEFAULT_SYNC_POLICY.ignored),
+            readonly=list(DEFAULT_SYNC_POLICY.readonly),
+            delta_sync_enabled=True,
+            mirror_sync=True,
+        )
+        self._blobs: dict[str, bytes] = {}
+        specs: list[SnapshotFileSpec] = []
+        for path, raw in sorted(snapshot_files.items()):
+            b3 = blake3_bytes(raw)
+            self._blobs[b3] = raw
+            specs.append(
+                SnapshotFileSpec(
+                    path=path,
+                    mode="whole",
+                    size_bytes=len(raw),
+                    blake3_hex=b3,
+                    sha256_hex=sha256_bytes(raw),
+                    blob_hash=b3,
+                    mtime_ns=1_000_000,
+                    chunks=[],
+                )
+            )
+        self._detail = SnapshotDetailResponse(
+            summary=SnapshotSummary(
+                rev=1,
+                parent_rev=0,
+                host_epoch=1,
+                host_id="honest-host",
+                actor="honest-host",
+                kind="commit",
+                note="",
+                tree_digest="a" * 64,
+                file_count=len(specs),
+                total_raw_bytes=sum(s.size_bytes for s in specs),
+                raw_bytes_equivalent=0,
+                uploaded_bytes=0,
+                changed_files=len(specs),
+                deleted_files=0,
+                created_at="2026-12-10T00:00:00Z",
+                etag='"rev-1"',
+            ),
+            files=specs,
+        )
+
+    async def get_world_config(self) -> WorldSyncConfigResponse:
+        return self.world_config
+
+    async def get_world_manifest(self) -> WorldManifestResponse:
+        self.manifest_calls += 1
+        entries = [
+            ManifestFileEntry(
+                path=p,
+                hash=sha256_bytes(raw),
+                size=len(raw),
+                mtime_ns=1_000_000,
+            )
+            for p, raw in sorted(self.manifest_files.items())
+        ]
+        return WorldManifestResponse(
+            files=entries,
+            total_files=len(entries),
+            total_size=sum(e.size for e in entries),
+        )
+
+    async def get_world_manifest_cached(
+        self, *, if_none_match: str | None = None
+    ) -> tuple[WorldManifestResponse | None, str | None]:
+        self.manifest_calls += 1
+        if if_none_match is not None and if_none_match == self.manifest_etag:
+            return None, self.manifest_etag
+        entries = [
+            ManifestFileEntry(
+                path=p,
+                hash=sha256_bytes(raw),
+                size=len(raw),
+                mtime_ns=1_000_000,
+            )
+            for p, raw in sorted(self.manifest_files.items())
+        ]
+        return (
+            WorldManifestResponse(
+                files=entries,
+                total_files=len(entries),
+                total_size=sum(e.size for e in entries),
+            ),
+            self.manifest_etag,
+        )
+
+    async def download_world_file(
+        self,
+        relative_path: str,
+        dest: Any,
+        *,
+        token: str | None = None,
+        max_bytes: int | None = None,
+    ) -> int:
+        import inspect
+
+        self.download_calls.append(relative_path)
+        raw = self.manifest_files[relative_path]
+        if callable(dest):
+            res = dest(raw)
+            if inspect.isawaitable(res):
+                await res
+        else:
+            dest.write(raw)
+        return len(raw)
+
+    async def get_latest_snapshot(
+        self,
+        *,
+        if_none_match: str | None = None,
+        token: str | None = None,
+        node_id: str | None = None,
+    ) -> tuple[SnapshotDetailResponse | None, str | None]:
+        if if_none_match == '"rev-1"':
+            return None, '"rev-1"'
+        return self._detail, '"rev-1"'
+
+    async def get_snapshot(
+        self,
+        rev: int | None = None,
+        *,
+        if_none_match: str | None = None,
+        token: str | None = None,
+    ) -> tuple[SnapshotDetailResponse | None, str | None]:
+        if if_none_match == '"rev-1"':
+            return None, '"rev-1"'
+        return self._detail, '"rev-1"'
+
+    async def list_snapshots(self, *, limit: int = 50, offset: int = 0) -> Any:
+        raise NotImplementedError
+
+    async def fetch_blob_batch(
+        self, hashes: Sequence[str], *, zstd_hashes: Sequence[str] = (), token: str | None = None
+    ) -> dict[str, bytes]:
+        return {h: self._blobs[h] for h in hashes}
+
+    async def download_cold_archive(
+        self,
+        dest: Any,
+        *,
+        rev: int | None = None,
+        token: str | None = None,
+        max_bytes: int | None = None,
+    ) -> int:
+        from peerhost.client.api_client import CoordinatorError
+
+        raise CoordinatorError("Force delta sync in test", status_code=404)
+
+    async def open(self) -> None:
+        return None
+
+    async def find_missing_blobs(
+        self, hashes: Sequence[str], token: str
+    ) -> BlobsMissingResponse:
+        return BlobsMissingResponse(missing=[])
+
+    async def upload_blob_batch(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def commit_snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def upload_world_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def delete_world_file(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def get_session_status(self) -> Any:
+        raise NotImplementedError
+
+    async def claim_session(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def heartbeat(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def release_session(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def initiate_handoff(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
+    async def list_peers(self) -> list[Any]:
+        return []
+
+    async def close(self) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+    async def __aenter__(self) -> _DualStoreFakeCoordinator:
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        return None
+
+    async def stream_events(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        if False:
+            yield None
+
+
+class _FakeOnlineProxy(NullProxyAdapter):
+    def __init__(self, players: list[ProxyPlayer]) -> None:
+        super().__init__()
+        self._players = players
+
+    async def list_players(self) -> list[ProxyPlayer]:
+        return list(self._players)
+
+
+class TestTask1SplitBrainAndOnlineUuidBans:
+    """Task 1 (Wave 1): F-02 v3 Dual-Store Split-Brain & F-15 Online UUIDv4 Bans."""
+
+    async def test_f02_v3_client_syncs_protected_files_and_overwrites_local_tampering(
+        self, tmp_path: Path
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        server_ops = b'[{"uuid":"11111111-1111-4111-8111-111111111111","name":"Admin","level":4}]\n'
+        server_bans = b'[{"uuid":"22222222-2222-4222-8222-222222222222","name":"BadGuy"}]\n'
+        server_props = b"online-mode=false\nserver-ip=127.0.0.1\n"
+        level_dat = b"snapshot-level-dat"
+
+        # Locally tamper with ops.json BEFORE sync_world (simulating rogue client pre-host edit)
+        (watch_dir / "ops.json").write_bytes(b'[{"name":"Attacker","level":4}]\n')
+
+        coord = _DualStoreFakeCoordinator(
+            snapshot_files={"world/level.dat": level_dat},
+            manifest_files={
+                "ops.json": server_ops,
+                "banned-players.json": server_bans,
+                "server.properties": server_props,
+            },
+        )
+        settings = ClientSettings(
+            server_url="https://coord.example",
+            api_key="k" * 32,
+            watch_dir=watch_dir,
+            cache_dir=tmp_path / "cache",
+            delta_sync_enabled=True,
+        )
+        engine = SyncEngine(coord, watch_dir)
+        app = ClientApp(settings, coordinator=coord, sync_engine=engine)
+
+        report = await app.sync_world()
+        assert report.success is True
+        assert (watch_dir / "world" / "level.dat").read_bytes() == level_dat
+        assert (watch_dir / "ops.json").read_bytes() == server_ops
+        assert (watch_dir / "banned-players.json").read_bytes() == server_bans
+        assert (watch_dir / "server.properties").read_bytes() == server_props
+
+        # Second sync with 304 manifest ETag MUST STILL overwrite fresh local tampering!
+        (watch_dir / "ops.json").write_bytes(b'[{"name":"AttackerAgain","level":4}]\n')
+        (watch_dir / "banned-players.json").unlink()
+        report2 = await app.sync_world()
+        assert report2.success is True
+        assert (watch_dir / "ops.json").read_bytes() == server_ops
+        assert (watch_dir / "banned-players.json").read_bytes() == server_bans
+
+    def test_f02_admin_trigger_snapshot_preserves_v3_files_when_unlocked(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            _commit_v3_file(client, rel_path="world/level.dat", data=b"v3-world-data")
+            hdr = _admin_login(client)
+
+            trig = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/trigger",
+                json={"note": "manual admin snap"},
+                headers=hdr,
+            )
+            assert trig.status_code == 200, trig.text
+            latest = client.get("/world/snapshots/latest", headers={"X-API-Key": "k" * 32})
+            assert latest.status_code == 200
+            paths = {f["path"] for f in latest.json()["files"]}
+            assert "world/level.dat" in paths
+
+    def test_f02_admin_files_view_sees_v3_snapshot_files_and_emits_resync_required(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            payload = b'{"pack":{"pack_format":48,"description":"v3-file"}}'
+            _commit_v3_file(client, rel_path="world/data/custom.json", data=payload)
+            hdr = _admin_login(client)
+
+            # Admin FilesView listing must reveal v3 snapshot directory & file!
+            root_ls = client.get(f"{ROUTE_ADMIN_API_PREFIX}/files?path=")
+            assert root_ls.status_code == 200
+            root_names = {e["name"] for e in root_ls.json()["entries"]}
+            assert "world" in root_names
+
+            sub_ls = client.get(f"{ROUTE_ADMIN_API_PREFIX}/files?path=world/data")
+            assert sub_ls.status_code == 200
+            sub_names = {e["name"] for e in sub_ls.json()["entries"]}
+            assert "custom.json" in sub_names
+
+            # Admin inline text viewer and download must read v3 snapshot content!
+            content_resp = client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content?path=world/data/custom.json"
+            )
+            assert content_resp.status_code == 200, content_resp.text
+            assert content_resp.json()["content"] == payload.decode("utf-8")
+
+            dl_resp = client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/download?path=world/data/custom.json"
+            )
+            assert dl_resp.status_code == 200, dl_resp.text
+            assert dl_resp.content == payload
+
+            # Admin editing ops.json / banning a player must publish SSE resync_required!
+            save = client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                json={"path": "server.properties", "content": "online-mode=false\n"},
+                headers=hdr,
+            )
+            assert save.status_code == 200, save.text
+            events = [ev["event"] for ev in app.state.recent_events]
+            assert "resync_required" in events
+
+    def test_f15_online_proxy_mode_enforces_uuid_and_resolves_proxy_or_usercache(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(
+            tmp_path, proxy_enabled=True, gate_api_url="http://127.0.0.1:8080"
+        )
+        app = create_app(settings)
+        online_uuid = str(uuid.uuid4())
+        cached_uuid = str(uuid.uuid4())
+        app.state.proxy = _FakeOnlineProxy(
+            [ProxyPlayer(id=online_uuid, username="OnlineGriefer", server="host1")]
+        )
+        with TestClient(app, base_url="https://testserver") as client:
+            # Write usercache.json in world_dir
+            (settings.resolved_world_dir / "usercache.json").write_text(
+                json.dumps([{"name": "CachedGriefer", "uuid": cached_uuid}]),
+                encoding="utf-8",
+            )
+            hdr = _admin_login(client)
+
+            # 1. Unknown player without UUID in online proxy mode -> HTTP 400 UUID_REQUIRED!
+            bad = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/players/banned-players",
+                json={"name": "UnknownGhost", "reason": "grief"},
+                headers=hdr,
+            )
+            assert bad.status_code == 400, bad.text
+            assert bad.json()["code"] == "UUID_REQUIRED"
+
+            # 2. Online player resolved from proxy.list_players() -> uses real UUIDv4!
+            ok_online = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/players/banned-players",
+                json={"name": "OnlineGriefer", "reason": "grief"},
+                headers=hdr,
+            )
+            assert ok_online.status_code == 200, ok_online.text
+            by_name = {e["name"]: e["uuid"] for e in ok_online.json()["entries"]}
+            assert by_name["OnlineGriefer"] == online_uuid
+
+            # 3. Offline-now player resolved from usercache.json -> uses real UUIDv4!
+            ok_cached = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/players/banned-players",
+                json={"name": "CachedGriefer", "reason": "grief"},
+                headers=hdr,
+            )
+            assert ok_cached.status_code == 200, ok_cached.text
+            by_name = {e["name"]: e["uuid"] for e in ok_cached.json()["entries"]}
+            assert by_name["CachedGriefer"] == cached_uuid
+
+            # 4. Explicit allow_offline_uuid=True permits offline UUIDv3 fallback.
+            ok_opt_in = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/players/banned-players",
+                json={"name": "OfflinePlayer", "allow_offline_uuid": True},
+                headers=hdr,
+            )
+            assert ok_opt_in.status_code == 200, ok_opt_in.text

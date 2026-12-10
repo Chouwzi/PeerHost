@@ -93,6 +93,7 @@ from peerhost.shared.protocol import (
     ManifestFileEntry,
     SnapshotDetailResponse,
     SnapshotFileSpec,
+    WorldManifestResponse,
     WorldSyncConfigResponse,
 )
 
@@ -1132,6 +1133,7 @@ def _prune_stale_local_files(
     *,
     delete_user_safe: bool,
     preserve_protected: bool = False,
+    only_protected: bool = False,
 ) -> list[str]:
     """Delete local files absent from ``valid_server_paths``, honoring policy protections."""
     removed: list[str] = []
@@ -1148,7 +1150,10 @@ def _prune_stale_local_files(
             continue
         if policy.is_host_credential_path(rel_path):
             continue
-        if preserve_protected and (policy.is_restricted(rel_path) or policy.is_readonly(rel_path)):
+        is_protected = policy.is_restricted(rel_path) or policy.is_readonly(rel_path)
+        if only_protected and not is_protected:
+            continue
+        if preserve_protected and is_protected:
             continue
         if not delete_user_safe and policy.is_user_safe(rel_path):
             continue
@@ -1294,6 +1299,8 @@ class SyncEngine:
         self._last_snapshot_etag: str | None = None
         self._last_snapshot_rev: int = 0
         self._last_snapshot_detail: SnapshotDetailResponse | None = None
+        self._last_protected_manifest_etag: str | None = None
+        self._last_protected_entries: dict[str, tuple[str, int]] | None = None
 
     @property
     def watch_dir(self) -> Path:
@@ -1334,9 +1341,16 @@ class SyncEngine:
         self._expected_epoch = epoch
         self._epoch_halted = False
 
+    def invalidate_protected_manifest_cache(self) -> None:
+        """Clear cached protected manifest ETag/entries so the next sync re-fetches."""
+        self._last_protected_manifest_etag = None
+        self._last_protected_entries = None
+
     def invalidate_snapshot_cache(self) -> None:
-        """Clear cached snapshot ETag so the next :meth:`sync_from_snapshot` fetches fresh state."""
+        """Clear cached snapshot & protected manifest ETags so the next sync fetches fresh state."""
         self._last_snapshot_etag = None
+        self._last_protected_manifest_etag = None
+        self._last_protected_entries = None
 
     def _current_expected_epoch(self, explicit: int | None = None) -> int | None:
         if explicit is not None:
@@ -1825,6 +1839,237 @@ class SyncEngine:
             include_patterns=patterns,
             phase_name="Priority Sync",
         )
+
+    async def sync_protected_from_server(
+        self,
+        config: WorldSyncConfigResponse | None = None,
+        *,
+        mirror: bool = False,
+        delete_user_safe: bool = False,
+        phase_name: str = "Syncing Protected Policy",
+    ) -> SyncReport:
+        """Synchronize server-owned protected (restricted/readonly) files alongside v3 snapshots.
+
+        Uses ``get_world_manifest_cached`` (ETag / HTTP 304) when supported by the
+        Coordinator adapter so steady-state polls transfer zero manifest bytes, while
+        still verifying every cached protected path on local disk so tampered or
+        deleted policy files (``ops.json``, ``banned-players.json``,
+        ``server.properties``, addons) are always overwritten before hosting.
+        """
+        policy = self.update_policy(config) if config is not None else self._policy
+        report = SyncReport(success=True)
+
+        cached_getter = getattr(self._coordinator, "get_world_manifest_cached", None)
+        manifest: WorldManifestResponse | None = None
+        new_etag: str | None = None
+        if callable(cached_getter):
+            etag_arg = (
+                self._last_protected_manifest_etag
+                if self._last_protected_entries is not None
+                else None
+            )
+            manifest, new_etag = await cached_getter(if_none_match=etag_arg)
+        else:
+            manifest = await self._coordinator.get_world_manifest()
+
+        protected_entries: dict[str, tuple[str, int]] = {}
+        if manifest is None:
+            if self._last_protected_entries is None:
+                manifest = await self._coordinator.get_world_manifest()
+            else:
+                protected_entries = dict(self._last_protected_entries)
+
+        if manifest is not None:
+            self._check_manifest_entry_count(manifest.files)
+            seen_folded: dict[str, tuple[str, str, int]] = {}
+            conflicting_paths: set[str] = set()
+            case_insensitive = sys.platform in {"win32", "darwin"}
+
+            def _mark_conflict(conflict_rel: str) -> None:
+                if conflict_rel not in conflicting_paths:
+                    conflicting_paths.add(conflict_rel)
+                    report.failed.append(conflict_rel)
+                protected_entries.pop(conflict_rel, None)
+
+            for entry in manifest.files:
+                try:
+                    normalized_rel = normalize_rel_path(entry.path)
+                    resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+                except PathTraversalError as exc:
+                    self._log.error(
+                        "[Sync] Rejected unsafe protected manifest path %r: %s",
+                        entry.path,
+                        exc,
+                    )
+                    report.failed.append(entry.path)
+                    continue
+
+                if not policy.should_include_in_manifest(normalized_rel):
+                    continue
+                if not (policy.is_restricted(normalized_rel) or policy.is_readonly(normalized_rel)):
+                    continue
+
+                if not is_valid_sha256(entry.hash):
+                    self._log.error(
+                        "[Sync] Rejected protected manifest entry %r with invalid SHA-256 hash.",
+                        normalized_rel,
+                    )
+                    _mark_conflict(normalized_rel)
+                    continue
+                if normalized_rel in conflicting_paths:
+                    continue
+
+                digest_lower = entry.hash.lower()
+                previous = protected_entries.get(normalized_rel)
+                if previous is not None:
+                    if previous == (digest_lower, entry.size):
+                        continue
+                    _mark_conflict(normalized_rel)
+                    continue
+
+                if case_insensitive:
+                    folded = normalized_rel.casefold()
+                    prev_folded = seen_folded.get(folded)
+                    if prev_folded is not None:
+                        prev_rel, prev_hash, prev_size = prev_folded
+                        if prev_hash == digest_lower and prev_size == entry.size:
+                            continue
+                        _mark_conflict(prev_rel)
+                        _mark_conflict(normalized_rel)
+                        continue
+                    seen_folded[folded] = (normalized_rel, digest_lower, entry.size)
+
+                if entry.size > self._max_download_bytes:
+                    self._log.error(
+                        "[Sync] Rejected protected entry %s (%d B exceeds max_download_bytes=%d).",
+                        normalized_rel,
+                        entry.size,
+                        self._max_download_bytes,
+                    )
+                    report.failed.append(normalized_rel)
+                    continue
+
+                protected_entries[normalized_rel] = (digest_lower, entry.size)
+
+            if not report.failed:
+                self._last_protected_entries = dict(protected_entries)
+                if new_etag:
+                    self._last_protected_manifest_etag = new_etag
+
+        to_download: list[tuple[str, Path, str, int]] = []
+        for normalized_rel, (digest_lower, size) in sorted(protected_entries.items()):
+            try:
+                target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+            except PathTraversalError as exc:
+                self._log.error(
+                    "[Sync] Rejected unsafe protected target path %r: %s",
+                    normalized_rel,
+                    exc,
+                )
+                report.failed.append(normalized_rel)
+                continue
+
+            report.manifest_hashes[normalized_rel] = digest_lower
+            self._known_server_hashes[normalized_rel] = digest_lower
+            self._known_server_sizes[normalized_rel] = size
+
+            def _check_regular_file(p: Path = target, rel: str = normalized_rel) -> bool:
+                if has_symlink_component(self._watch_dir, rel):
+                    raise PathTraversalError(f"Path contains a symlink component: {rel!r}")
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    return False
+                return stat.S_ISREG(st.st_mode)
+
+            try:
+                is_existing = await anyio.to_thread.run_sync(_check_regular_file)
+            except PathTraversalError as exc:
+                self._log.error(
+                    "[Sync] Rejected symlinked protected path %r: %s", normalized_rel, exc
+                )
+                report.failed.append(normalized_rel)
+                continue
+
+            if not is_existing:
+                to_download.append((normalized_rel, target, digest_lower, size))
+                continue
+
+            try:
+                local_hash = await self._stat_cache.async_get_or_hash(target, normalized_rel)
+            except OSError:
+                to_download.append((normalized_rel, target, digest_lower, size))
+                continue
+
+            if verify_sha256(local_hash, digest_lower):
+                report.skipped += 1
+            else:
+                to_download.append((normalized_rel, target, digest_lower, size))
+
+        if mirror and not report.failed:
+            valid_protected_paths = set(protected_entries)
+            removed = await anyio.to_thread.run_sync(
+                lambda: _prune_stale_local_files(
+                    self._watch_dir,
+                    valid_protected_paths,
+                    policy,
+                    delete_user_safe=delete_user_safe,
+                    only_protected=True,
+                )
+            )
+            for rel_path in removed:
+                self._stat_cache.invalidate(rel_path)
+                self._known_server_hashes.pop(rel_path, None)
+                self._known_server_sizes.pop(rel_path, None)
+                self._log.info("[Prune] Removed stale protected file: %s", rel_path)
+            report.deleted = len(removed)
+
+        report.total_candidates = len(to_download)
+        if to_download:
+            total_bytes = sum(max(0, size) for _, _, _, size in to_download)
+            download_sem = asyncio.Semaphore(self._sync_concurrency)
+            self._progress.on_phase(phase_name, total_bytes)
+
+            async def _worker(normalized_rel: str, target: Path, digest: str, size: int) -> int:
+                async with download_sem:
+                    self._in_flight.add(normalized_rel)
+                    try:
+                        return await self._download_to_target(
+                            normalized_rel,
+                            target,
+                            digest,
+                            expected_size=size,
+                            report_progress=True,
+                        )
+                    finally:
+                        self._in_flight.discard(normalized_rel)
+
+            try:
+                results = await asyncio.gather(
+                    *(_worker(rel, tgt, dig, sz) for rel, tgt, dig, sz in to_download),
+                    return_exceptions=True,
+                )
+            finally:
+                self._progress.on_complete(phase_name)
+
+            for (normalized_rel, _, _, _), result in zip(to_download, results, strict=True):
+                if isinstance(result, UnauthorizedError):
+                    raise result
+                if isinstance(result, BaseException):
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    self._log.error(
+                        "[Sync] Failed downloading protected file %s: %s",
+                        normalized_rel,
+                        result,
+                    )
+                    report.failed.append(normalized_rel)
+                else:
+                    report.downloaded += 1
+                    report.bytes_transferred += result
+
+        report.success = len(report.failed) == 0
+        return report
 
     async def _fetch_blob_batch_with_retry(
         self,

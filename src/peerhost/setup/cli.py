@@ -251,6 +251,10 @@ def _plan_from_existing_env(
     )
     port_str = env.get("PEERHOST_PORT", str(DEFAULT_COORDINATOR_PORT)).strip()
     coord_port = int(port_str) if port_str.isdigit() else DEFAULT_COORDINATOR_PORT
+    frps_str = env.get("PEERHOST_FRPS_PORT", str(DEFAULT_FRPS_PORT)).strip()
+    frps_port = int(frps_str) if frps_str.isdigit() else DEFAULT_FRPS_PORT
+    rh_str = env.get("PEERHOST_RATHOLE_PORT", str(DEFAULT_RATHOLE_PORT)).strip()
+    rathole_port = int(rh_str) if rh_str.isdigit() else DEFAULT_RATHOLE_PORT
 
     mode: PublicMode
     domain = ""
@@ -286,6 +290,8 @@ def _plan_from_existing_env(
         enable_admin=bool(env.get("PEERHOST_ADMIN_KEY", "").strip()),
         coordinator_runtime="systemd" if probe.has_systemd else "manual",
         coordinator_port=coord_port,
+        frps_port=frps_port,
+        rathole_port=rathole_port,
         target_uid=probe.target_uid,
         target_gid=probe.target_gid,
         target_user=probe.target_user,
@@ -535,6 +541,7 @@ def _print_final_summary(
     report: ApplyReport,
     *,
     admin_key: str,
+    show_admin_key: bool,
     dry_run: bool,
     print_fn: PrintFn,
 ) -> None:
@@ -558,7 +565,10 @@ def _print_final_summary(
     print_fn(tr("done_mc", lang, addr=mc_addr))
     if plan.enable_admin:
         print_fn(tr("done_admin", lang, url=plan.admin_url))
-        print_fn(tr("done_admin_key", lang, key=admin_key))
+        if show_admin_key and admin_key:
+            print_fn(tr("done_admin_key", lang, key=admin_key))
+        else:
+            print_fn(tr("done_admin_saved", lang, path=str(rendered.env_path)))
     else:
         print_fn(tr("done_admin_disabled", lang))
     print_fn(tr("done_bundle", lang, path=str(rendered.onboarding_dir)))
@@ -620,7 +630,11 @@ def main(
         if probe.existing_env_path is None:
             emit(tr("no_existing_install", lang))
             return 1
-        existing_plan = _plan_from_existing_env(probe.existing_env, probe, lang)
+        try:
+            existing_plan = _plan_from_existing_env(probe.existing_env, probe, lang)
+        except ValueError as exc:
+            emit(tr("invalid_input", lang, error=exc))
+            return 2
         health = probe_health(existing_plan, retries=1)
         _print_health(existing_plan, health, lang, emit)
         return 0 if health.coordinator_ok else 1
@@ -646,10 +660,18 @@ def main(
         if existing_action == "2":
             rotate_secrets = True
         elif existing_action == "3":
-            _print_existing_summary(repo_root, probe, lang, emit)
+            try:
+                _print_existing_summary(repo_root, probe, lang, emit)
+            except ValueError as exc:
+                emit(tr("invalid_input", lang, error=exc))
+                return 2
             return 0
         elif existing_action == "4":
-            existing_plan = _plan_from_existing_env(probe.existing_env, probe, lang)
+            try:
+                existing_plan = _plan_from_existing_env(probe.existing_env, probe, lang)
+            except ValueError as exc:
+                emit(tr("invalid_input", lang, error=exc))
+                return 2
             health = probe_health(existing_plan, retries=1)
             _print_health(existing_plan, health, lang, emit)
             return 0 if health.coordinator_ok else 1
@@ -720,11 +742,19 @@ def main(
         dry_run=bool(args.dry_run),
         check_ports=not bool(args.dry_run),
     )
+    is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    show_admin_key = (
+        not args.non_interactive
+        and not args.dry_run
+        and "PEERHOST_ADMIN_KEY" not in secrets.reused_keys
+        and is_tty
+    )
     _print_final_summary(
         plan,
         rendered,
         report,
         admin_key=secrets.admin_key,
+        show_admin_key=show_admin_key,
         dry_run=bool(args.dry_run),
         print_fn=emit,
     )

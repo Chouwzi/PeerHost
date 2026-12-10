@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PeerHost v3 Linux Interactive Setup Bootstrapper.
 # Checks/installs minimal prerequisites, provisions .venv (.[server]),
-# and hands off cleanly to `peerhost-setup`.
+# and hands off cleanly to `peerhost-setup` with least privileges.
 set -euo pipefail
 
 if [ "$(uname -s)" != "Linux" ]; then
@@ -13,6 +13,10 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REINSTALL=0
 NON_INTERACTIVE=0
 PASS_ARGS=()
+IS_ROOT=0
+if [ "$(id -u)" -eq 0 ]; then
+    IS_ROOT=1
+fi
 
 for arg in "$@"; do
     case "$arg" in
@@ -23,6 +27,13 @@ for arg in "$@"; do
             NON_INTERACTIVE=1
             PASS_ARGS+=("$arg")
             ;;
+        --repo-root|--repo-root=*)
+            if [ "${IS_ROOT}" -eq 1 ]; then
+                echo "Error: --repo-root override is disallowed when running setup.sh as root." >&2
+                exit 2
+            fi
+            PASS_ARGS+=("$arg")
+            ;;
         *)
             PASS_ARGS+=("$arg")
             ;;
@@ -30,16 +41,17 @@ for arg in "$@"; do
 done
 
 SUDO_PREFIX=""
-if [ "$(id -u)" -ne 0 ]; then
+if [ "${IS_ROOT}" -ne 1 ]; then
     if command -v sudo >/dev/null 2>&1; then
         SUDO_PREFIX="sudo"
     fi
 fi
 
-# Resolve target user when invoked via sudo from a regular account;
-# direct root stays in-place as configured by the user.
+# When invoked via sudo from a regular account, drop back to SUDO_USER for
+# Python venv creation, pip install, AND peerhost-setup execution (never
+# execute unprivileged-owned .venv/src as root). Direct root stays in-place.
 RUN_AS_USER=""
-if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+if [ "${IS_ROOT}" -eq 1 ] && [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
     RUN_AS_USER="${SUDO_USER}"
 fi
 
@@ -134,4 +146,7 @@ if [ "${REINSTALL}" -eq 1 ] || [ ! -x "${VENV_DIR}/bin/peerhost-setup" ]; then
     run_as_target "${VENV_DIR}/bin/pip" install --quiet -e "${REPO_ROOT}[server]"
 fi
 
+if [ -n "${RUN_AS_USER}" ]; then
+    exec sudo -u "${RUN_AS_USER}" -- "${VENV_DIR}/bin/peerhost-setup" --repo-root "${REPO_ROOT}" "${PASS_ARGS[@]}"
+fi
 exec "${VENV_DIR}/bin/peerhost-setup" --repo-root "${REPO_ROOT}" "${PASS_ARGS[@]}"

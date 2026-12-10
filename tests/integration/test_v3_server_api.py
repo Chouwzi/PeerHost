@@ -3090,15 +3090,30 @@ class TestDifferentialReviewServerApiRegressions:
             saved_body = saved.json()
             assert saved_body["mtime_ns_str"] == str(saved_body["mtime_ns"])
 
-            # Non-digit string is rejected cleanly with 422
-            bad = await client.put(
+            # Stale decimal string triggers optimistic-lock 409 Conflict
+            stale = await client.put(
                 f"{ROUTE_ADMIN_API_PREFIX}/files/content",
                 json={
                     "path": "server.properties",
-                    "content": "motd=bad\n",
-                    "expected_mtime_ns": "-1",
+                    "content": "motd=stale\n",
+                    "expected_mtime_ns": "1",
                 },
                 headers=_origin_headers(csrf=csrf),
             )
-            assert bad.status_code == 422
+            assert stale.status_code == 409
+
+            # Non-digit, empty, >20-char, non-ASCII digit, and boolean values rejected with 422
+            for bad_val in ("-1", "", "9" * 21, "١٢٣", "12²", True):
+                bad = await client.put(
+                    f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                    json={
+                        "path": "server.properties",
+                        "content": "motd=bad\n",
+                        "expected_mtime_ns": bad_val,
+                    },
+                    headers=_origin_headers(csrf=csrf),
+                )
+                assert bad.status_code == 422, (
+                    f"Expected 422 for {bad_val!r}, got {bad.status_code}"
+                )
 

@@ -803,23 +803,21 @@ class TestReviewHardeningRegressions:
     ) -> None:
         import os
 
+        from peerhost.setup import _fs as fs_mod
         from peerhost.setup import apply as apply_mod
-        from peerhost.setup import crypto as crypto_mod
-        from peerhost.setup import render as render_mod
         from peerhost.setup.apply import HealthCheckResult, apply_setup
         from peerhost.setup.crypto import generate_secrets
         from peerhost.setup.models import SetupPlan, SystemProbe
         from peerhost.setup.render import write_setup_files
 
-        chowned: list[tuple[Path, int, int]] = []
+        fchowned_fds: list[tuple[int, int, int]] = []
         monkeypatch.setattr(os, "geteuid", lambda: 0)
         monkeypatch.setattr(
             os,
-            "chown",
-            lambda p, uid, gid: chowned.append((Path(p), int(uid), int(gid))),
+            "fchown",
+            lambda fd, uid, gid: fchowned_fds.append((int(fd), int(uid), int(gid))),
         )
-        # Ensure module references see patched os.geteuid/chown.
-        assert render_mod.os is os and crypto_mod.os is os and apply_mod.os is os
+        assert fs_mod.os is os and apply_mod.os is os
 
         plan = SetupPlan(
             public_mode="ip_sslip",
@@ -835,14 +833,10 @@ class TestReviewHardeningRegressions:
             target_group="ubuntu",
         )
         rendered = write_setup_files(tmp_path, plan, generate_secrets(plan))
-        chowned_paths = {p for p, uid, gid in chowned if uid == 1000 and gid == 1000}
-        assert (tmp_path / "deploy" / ".env") in chowned_paths
-        assert (tmp_path / "deploy" / "gate.yml") in chowned_paths
-        assert (tmp_path / "deploy" / "certs" / "server.key") in chowned_paths
-        assert (tmp_path / "deploy" / "secrets" / "ca.key") in chowned_paths
-        assert (tmp_path / "deploy" / "runtime" / "gate_cache") in chowned_paths
-        assert (tmp_path / "app" / "storage") in chowned_paths
-        assert rendered.onboarding_dir in chowned_paths
+        # Every created dir + file receives FD-pinned fchown(fd, 1000, 1000).
+        assert len(fchowned_fds) >= 15
+        assert all(uid == 1000 and gid == 1000 for _, uid, gid in fchowned_fds)
+        assert rendered.onboarding_dir.is_dir()
 
         # When euid == 0 (sudo ./setup.sh), apply_setup must NOT prepend redundant `sudo`.
         probe = SystemProbe(
@@ -1022,10 +1016,14 @@ class TestReviewHardeningRegressions:
         run_sh = render_run_coordinator_script(tmp_path / "My Server", lan_frp_plan)
         assert 'cd "$REPO_ROOT"' in run_sh
 
-        # M1: systemd unit escapes `%` and quotes paths with spaces; invalid target_user rejected.
+        # M1 & DR2-06: systemd.exec(5) quoting + `%` escape; invalid target_user rejected.
         unit = render_systemd_unit(tmp_path / "My 100% Server", plan)
         assert "100%%" in unit
-        assert '"/' in unit
+        assert f"WorkingDirectory={(tmp_path / 'My 100%% Server').resolve()}\n" in unit
+        assert 'Environment="PYTHONPATH=' in unit
+        assert 'ExecStart="/' in unit
+        assert "ProtectSystem=strict" in unit
+        assert "NoNewPrivileges=true" in unit
         with pytest.raises(ValueError, match="Unix user/group"):
             SetupPlan(public_mode="lan", target_user="root\nExecStart=/bin/evil")
 
@@ -1155,3 +1153,349 @@ class TestReviewHardeningRegressions:
         )
         assert rc_check == 0
         assert any("OK" in line for line in out_check)
+
+
+class TestDifferentialReviewV2Hardening:
+    """Pins DR2-01..DR2-07 findings and Phase 2 high-risk coverage gaps."""
+
+    def test_dr2_01_symlink_directories_and_files_strictly_rejected(self, tmp_path: Path) -> None:
+        from peerhost.setup.crypto import ensure_frp_pki, generate_secrets
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import write_setup_files
+
+        victim_dir = tmp_path / "victim_etc"
+        victim_dir.mkdir()
+        repo = tmp_path / "repo"
+        (repo / "deploy").mkdir(parents=True)
+        # Pre-staged symlink inside deploy/ pointing to a sensitive system directory.
+        (repo / "deploy" / "secrets").symlink_to(victim_dir)
+
+        plan = SetupPlan(
+            public_mode="ip_sslip",
+            public_ipv4="203.0.113.42",
+            anti_kick=True,
+            tunnel_provider="frp",
+        )
+        with pytest.raises(ValueError, match="symlink"):
+            write_setup_files(repo, plan, generate_secrets(plan))
+
+        # Pre-staged symlink target file (.env -> victim file) must also be rejected.
+        repo2 = tmp_path / "repo2"
+        (repo2 / "deploy").mkdir(parents=True)
+        victim_file = tmp_path / "victim.conf"
+        victim_file.write_text("original", encoding="utf-8")
+        (repo2 / "deploy" / ".env").symlink_to(victim_file)
+        with pytest.raises(ValueError, match="symlink"):
+            write_setup_files(repo2, plan, generate_secrets(plan))
+        assert victim_file.read_text(encoding="utf-8") == "original"
+
+        # Reused PKI keys with loosened permissions (0o644) are re-hardened back to 0o600.
+        import stat
+
+        pki_root = tmp_path / "pki_perm"
+        res1 = ensure_frp_pki(
+            pki_root / "certs",
+            pki_root / "secrets",
+            dns_names=["mc.example.com"],
+            ip_addrs=[],
+        )
+        res1.ca_key_path.chmod(0o644)
+        res1.server_key_path.chmod(0o644)
+        res2 = ensure_frp_pki(
+            pki_root / "certs",
+            pki_root / "secrets",
+            dns_names=["mc.example.com"],
+            ip_addrs=[],
+            force=False,
+        )
+        assert res2.regenerated_ca is False
+        assert res2.regenerated_server_cert is False
+        assert stat.S_IMODE(res2.ca_key_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(res2.server_key_path.stat().st_mode) == 0o600
+        assert res2.ca_cert_pem.startswith(b"-----BEGIN CERTIFICATE-----")
+
+    def test_dr2_02_setup_sh_drops_privileges_and_locks_repo_root_under_root(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        text = (repo_root / "setup.sh").read_text(encoding="utf-8")
+        assert 'exec sudo -u "${RUN_AS_USER}" -- "${VENV_DIR}/bin/peerhost-setup"' in text
+        assert "--repo-root override is disallowed when running setup.sh as root" in text
+
+    def test_dr2_03_sync_and_dist_policy_block_onboarding_secret_files(self) -> None:
+        from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, DEFAULT_SYNC_POLICY
+
+        for secret_rel in (
+            "host-settings.json",
+            "velocity-forwarding.secret",
+            "CONNECT_GUIDE.txt",
+            "client-onboarding/host-settings.json",
+            "client-onboarding/ca.crt",
+        ):
+            ok, reason = DEFAULT_SYNC_POLICY.can_upload(secret_rel)
+            assert ok is False, f"{secret_rel} must be blocked from upload"
+            assert reason is not None
+            assert DEFAULT_SYNC_POLICY.should_include_in_manifest(secret_rel) is False
+            admin_ok, _ = DEFAULT_SYNC_POLICY.can_admin_access(secret_rel)
+            assert admin_ok is False, f"{secret_rel} must be blocked from admin access"
+
+        for dist_blocked in (
+            "host-settings.json",
+            "velocity-forwarding.secret",
+            "CONNECT_GUIDE.txt",
+        ):
+            assert DEFAULT_DISTRIBUTION_POLICY.is_allowed(dist_blocked) is False
+
+    def test_dr2_04_apply_pipes_compose_and_systemd_via_stdin_without_workspace_toctou(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        from peerhost.setup.apply import HealthCheckResult, apply_setup
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan, SystemProbe
+        from peerhost.setup.render import write_setup_files
+
+        plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            tunnel_provider="frp",
+            coordinator_runtime="systemd",
+        )
+        rendered = write_setup_files(tmp_path, plan, generate_secrets(plan))
+        probe = SystemProbe(
+            total_ram_mib=2048,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=True,
+            has_docker_compose=True,
+            docker_needs_sudo=False,
+            has_systemd=True,
+            has_ufw=False,
+            ssh_port=22,
+            existing_env_path=None,
+            existing_env={},
+        )
+        calls: list[tuple[list[str], str | None]] = []
+
+        def capture_runner(
+            argv: list[str] | tuple[str, ...],
+            _cwd: Path | None,
+            stdin_text: str | None = None,
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append((list(argv), stdin_text))
+            return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+
+        apply_setup(
+            tmp_path,
+            plan,
+            probe,
+            rendered,
+            dry_run=False,
+            check_ports=False,
+            runner=capture_runner,
+            health_probe=lambda _p: HealthCheckResult(True, True, True),
+        )
+        # First command is docker compose reading YAML strictly via `-f -` stdin.
+        compose_argv, compose_stdin = calls[0]
+        assert "-f" in compose_argv and "-" in compose_argv
+        assert compose_stdin == rendered.compose_text
+        # Systemd unit is staged atomically via tee into /etc/systemd/system/.tmp -> mv.
+        tee_call = next((a, s) for a, s in calls if "tee" in a)
+        assert tee_call[1] == rendered.systemd_unit_text
+        unit_dst = "/etc/systemd/system/peerhost-coordinator.service"
+        assert any("mv" in a and unit_dst in a for a, _ in calls)
+
+    def test_dr2_05_and_dr2_07_admin_key_hidden_on_dry_run_and_velocity_secret_split(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import stat
+
+        from peerhost.setup.cli import main
+        from peerhost.setup.probe import parse_env_file
+
+        out: list[str] = []
+        rc = main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "domain",
+                "--domain",
+                "mc.example.com",
+                "--api-domain",
+                "api.example.com",
+                "--tunnel",
+                "frp",
+                "--backend",
+                "velocity",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path),
+            ],
+            print_fn=out.append,
+        )
+        assert rc == 0
+        env = parse_env_file(tmp_path / "deploy" / ".env")
+        stdout_text = "\n".join(out)
+        # DR2-05: raw admin key must NOT be leaked to non-interactive / dry-run stdout.
+        assert env["PEERHOST_ADMIN_KEY"] not in stdout_text
+        assert "PEERHOST_ADMIN_KEY" in stdout_text
+
+        # DR2-07: CONNECT_GUIDE.txt contains zero raw secrets + recommends server-ip=127.0.0.1.
+        onboarding = tmp_path / "deploy" / "generated" / "client-onboarding"
+        guide = (onboarding / "CONNECT_GUIDE.txt").read_text(encoding="utf-8")
+        assert env["PEERHOST_VELOCITY_SECRET"] not in guide
+        assert env["PEERHOST_ADMIN_KEY"] not in guide
+        assert env["PEERHOST_API_KEY"] not in guide
+        assert "server-ip=127.0.0.1" in guide
+        vel_file = onboarding / "velocity-forwarding.secret"
+        assert vel_file.is_file()
+        assert stat.S_IMODE(vel_file.stat().st_mode) == 0o600
+        assert vel_file.read_text(encoding="ascii").strip() == env["PEERHOST_VELOCITY_SECRET"]
+
+        # Phase 2 gap: verify Caddyfile contents and gate_cache 0o700 mode.
+        caddy_text = (tmp_path / "deploy" / "Caddyfile").read_text(encoding="utf-8")
+        assert "admin off" in caddy_text
+        assert "api.example.com {" in caddy_text
+        assert "flush_interval -1" in caddy_text
+        assert "reverse_proxy 127.0.0.1:8000" in caddy_text
+        gate_cache = tmp_path / "deploy" / "runtime" / "gate_cache"
+        assert stat.S_IMODE(gate_cache.stat().st_mode) == 0o700
+
+    def test_phase2_high_risk_coverage_gaps(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import httpx
+
+        import peerhost.client as client_pkg
+        from peerhost.setup.apply import probe_health
+        from peerhost.setup.crypto import ensure_frp_pki, generate_rathole_keypair, generate_secrets
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.probe import detect_public_ipv4, resolve_target_identity
+
+        # 1) peerhost.client lazy __getattr__ and __dir__.
+        assert client_pkg.ClientSettings is ClientSettings
+        assert "ClientSettings" in dir(client_pkg)
+        with pytest.raises(AttributeError):
+            _ = client_pkg.NonExistentSymbol  # type: ignore[attr-defined]
+
+        # 2) Symlinked CA outside watch_dir targeting inside watch_dir rejected by ClientSettings.
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        inner_ca = watch_dir / "evil.crt"
+        inner_ca.write_text("EVIL", encoding="utf-8")
+        symlink_ca = tmp_path / "ca.crt"
+        symlink_ca.symlink_to(inner_ca)
+        with pytest.raises(ValueError, match="watch_dir"):
+            ClientSettings.load(
+                base_dir=tmp_path,
+                server_url="https://coord.example.com",
+                frp_tls_trusted_ca_file="./ca.crt",
+            )
+
+        # 3) Rathole X25519 reuse valid vs mismatched, plus TOML braces rejected in reused tokens.
+        rh_plan = SetupPlan(
+            public_mode="ip_sslip",
+            public_ipv4="203.0.113.42",
+            anti_kick=True,
+            tunnel_provider="rathole",
+            backend_kind="velocity",
+        )
+        priv, pub = generate_rathole_keypair()
+        sec_valid = generate_secrets(
+            rh_plan,
+            existing={
+                "PEERHOST_RATHOLE_PRIVATE_KEY": priv,
+                "PEERHOST_RATHOLE_PUBLIC_KEY": pub,
+                "PEERHOST_RATHOLE_TOKEN": "tok{{.Envs.EVIL}}1234567890123456",
+                "PEERHOST_VELOCITY_SECRET": "vel[inject]12345678901234567890",
+            },
+            rotate=False,
+        )
+        assert sec_valid.rathole_private_key == priv
+        assert sec_valid.rathole_public_key == pub
+        assert "{" not in sec_valid.rathole_token
+        assert "[" not in sec_valid.velocity_secret
+
+        _, other_pub = generate_rathole_keypair()
+        sec_mismatch = generate_secrets(
+            rh_plan,
+            existing={
+                "PEERHOST_RATHOLE_PRIVATE_KEY": priv,
+                "PEERHOST_RATHOLE_PUBLIC_KEY": other_pub,
+            },
+            rotate=False,
+        )
+        assert sec_mismatch.rathole_private_key != priv
+
+        # 4) ensure_frp_pki(force=True) rotates both CA and server cert.
+        pki_rot = tmp_path / "pki_rot"
+        r1 = ensure_frp_pki(
+            pki_rot / "certs", pki_rot / "secrets", dns_names=["a.test"], ip_addrs=[]
+        )
+        r2 = ensure_frp_pki(
+            pki_rot / "certs", pki_rot / "secrets", dns_names=["a.test"], ip_addrs=[], force=True
+        )
+        assert r2.regenerated_ca is True and r2.regenerated_server_cert is True
+        assert r2.ca_cert_pem != r1.ca_cert_pem
+
+        # 5) detect_public_ipv4 validates IPv4 and rejects non-IP / HTTP error cleanly.
+        class _FakeResp:
+            def __init__(self, status_code: int, text: str) -> None:
+                self.status_code = status_code
+                self.text = text
+
+        class _FakeClient:
+            def __init__(self, resp: _FakeResp) -> None:
+                self._resp = resp
+
+            def __enter__(self) -> _FakeClient:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+            def get(self, _url: str) -> _FakeResp:
+                return self._resp
+
+        ok_resp = _FakeResp(200, "198.51.100.7\n")
+        monkeypatch.setattr(httpx, "Client", lambda **_kw: _FakeClient(ok_resp))
+        assert detect_public_ipv4() == "198.51.100.7"
+        bad_resp = _FakeResp(200, "<html>bad</html>")
+        monkeypatch.setattr(httpx, "Client", lambda **_kw: _FakeClient(bad_resp))
+        assert detect_public_ipv4() is None
+
+        # 6) probe_health sends Connect-Protocol-Version: 1 to Gate ConnectRPC.
+        seen_headers: list[dict[str, str]] = []
+
+        class _HealthClient:
+            def __enter__(self) -> _HealthClient:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+            def get(self, _url: str) -> _FakeResp:
+                return _FakeResp(200, '{"status":"ok"}')
+
+            def post(self, _url: str, *, json: object, headers: dict[str, str]) -> _FakeResp:
+                seen_headers.append(dict(headers))
+                return _FakeResp(200, "{}")
+
+        monkeypatch.setattr(httpx, "Client", lambda **_kw: _HealthClient())
+        h = probe_health(rh_plan, retries=1)
+        assert h.coordinator_ok is True and h.gate_ok is True and h.public_https_ok is True
+        assert seen_headers == [{"Connect-Protocol-Version": "1"}]
+
+        # 7) resolve_target_identity handles non-root and direct-root paths cleanly.
+        uid, gid, user, group, is_root = resolve_target_identity()
+        assert uid >= 0 and gid >= 0 and user and group and isinstance(is_root, bool)

@@ -1780,7 +1780,7 @@ class TestWave7BClientNetHardening:
         ca_path = tmp_path / "frps-ca.pem"
         monkeypatch.setenv("PEERHOST_FRP_TLS_TRUSTED_CA_FILE", str(ca_path))
         settings = ClientSettings.load(base_dir=tmp_path, server_url="https://coord.example.com")
-        assert settings.frp_tls_trusted_ca_file == str(ca_path)
+        assert settings.frp_tls_trusted_ca_file == ca_path.as_posix()
         assert settings.standby_dummy_world == "peerhost_void_standby"
 
         for bad in (
@@ -2297,7 +2297,7 @@ class TestWave7BClientNetHardening:
             trusted_ca_file=ca_file,
         )
         parsed = tomllib.loads(rendered)
-        assert parsed["transport"]["tls"]["trustedCaFile"] == str(ca_file)
+        assert parsed["transport"]["tls"]["trustedCaFile"] == ca_file.as_posix()
 
         # Reject CA file inside world_dir.
         world_dir = tmp_path / "world"

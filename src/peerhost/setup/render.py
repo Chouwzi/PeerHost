@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -13,6 +12,11 @@ import yaml
 
 from peerhost.client.config import ClientSettings
 from peerhost.server.config import ServerSettings
+from peerhost.setup._fs import (
+    ensure_safe_dir,
+    safe_atomic_write_bytes,
+    safe_atomic_write_json,
+)
 from peerhost.setup.crypto import FrpPkiResult, ensure_frp_pki
 from peerhost.setup.i18n import tr
 from peerhost.setup.models import (
@@ -23,7 +27,6 @@ from peerhost.setup.models import (
     GeneratedSecrets,
     SetupPlan,
 )
-from peerhost.shared.files import atomic_write_bytes, atomic_write_json
 
 _COMPOSE_LOGGING: dict[str, Any] = {
     "driver": "json-file",
@@ -40,26 +43,33 @@ def _env_ref(var_name: str) -> str:
     return "${" + var_name + "}"
 
 
-def _chown_if_root(path: Path, uid: int, gid: int) -> None:
-    """Ensure files/dirs written under ``sudo`` belong to the resolved target UID:GID."""
-    if (
-        os.name == "posix"
-        and hasattr(os, "geteuid")
-        and os.geteuid() == 0
-        and (uid != 0 or gid != 0)
-    ):
-        os.chown(path, uid, gid)
-
-
-def _systemd_escape_path(path: Path) -> str:
-    """Validate and format a path for systemd directives (escaping ``%`` and quoting spaces)."""
+def _validate_systemd_path(path: Path) -> str:
     raw = str(path)
     if "\n" in raw or "\r" in raw or "\x00" in raw or '"' in raw:
         raise ValueError(f"Unsupported characters in path for systemd unit: {raw!r}")
-    escaped = raw.replace("%", "%%")
+    return raw
+
+
+def _systemd_raw_path(path: Path) -> str:
+    """Format a path for unquoted systemd directives (WorkingDirectory, EnvironmentFile)."""
+    return _validate_systemd_path(path).replace("%", "%%")
+
+
+def _systemd_exec_arg(path: Path) -> str:
+    """Format a path argument for ``ExecStart=`` / ``ReadWritePaths=``."""
+    escaped = _validate_systemd_path(path).replace("%", "%%").replace("$", "$$")
     if any(ch.isspace() for ch in escaped):
         return f'"{escaped}"'
     return escaped
+
+
+def _systemd_env_assignment(key: str, path: Path) -> str:
+    """Format ``Environment=`` assignment quoting the whole ``KEY=VALUE`` pair if needed."""
+    escaped = _validate_systemd_path(path).replace("\\", "\\\\").replace("%", "%%")
+    pair = f"{key}={escaped}"
+    if any(ch.isspace() for ch in pair):
+        return f'"{pair}"'
+    return pair
 
 
 @dataclass(frozen=True)
@@ -75,6 +85,9 @@ class RenderedSetup:
     onboarding_dir: Path
     guide_path: Path
     pki_result: FrpPkiResult | None
+    compose_text: str | None = None
+    systemd_unit_text: str | None = None
+    velocity_secret_path: Path | None = None
 
 
 def build_env_map(plan: SetupPlan, secrets: GeneratedSecrets) -> dict[str, str]:
@@ -474,13 +487,13 @@ def render_docker_compose(plan: SetupPlan) -> str | None:
 
 
 def render_systemd_unit(repo_root: Path, plan: SetupPlan) -> str:
-    """Render a hardened ``peerhost-coordinator.service`` unit file."""
+    """Render a hardened ``peerhost-coordinator.service`` unit compliant with systemd.exec(5)."""
     resolved_root = repo_root.resolve()
-    work_dir = _systemd_escape_path(resolved_root)
-    env_file = _systemd_escape_path(resolved_root / "deploy" / ".env")
-    storage_dir = _systemd_escape_path(resolved_root / "app" / "storage")
-    src_dir = _systemd_escape_path(resolved_root / "src")
-    uvicorn_bin = _systemd_escape_path(resolved_root / ".venv" / "bin" / "uvicorn")
+    work_dir = _systemd_raw_path(resolved_root)
+    env_file = _systemd_raw_path(resolved_root / "deploy" / ".env")
+    storage_dir = _systemd_exec_arg(resolved_root / "app" / "storage")
+    py_env = _systemd_env_assignment("PYTHONPATH", resolved_root / "src")
+    uvicorn_bin = _systemd_exec_arg(resolved_root / ".venv" / "bin" / "uvicorn")
     after_targets = (
         "network-online.target docker.service" if plan.needs_docker else "network-online.target"
     )
@@ -495,7 +508,8 @@ def render_systemd_unit(repo_root: Path, plan: SetupPlan) -> str:
         f"Group={plan.target_group}\n"
         f"WorkingDirectory={work_dir}\n"
         f"EnvironmentFile={env_file}\n"
-        f"Environment=PYTHONPATH={src_dir}\n"
+        f"Environment={py_env}\n"
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n"
         f"ExecStart={uvicorn_bin} app.main:app "
         f"--host {plan.coordinator_bind_host} --port {plan.coordinator_port} "
         "--no-proxy-headers --ws-max-size 65536 --limit-concurrency 256\n"
@@ -552,8 +566,8 @@ def render_client_settings_payload(
     return payload
 
 
-def render_connect_guide(plan: SetupPlan, secrets: GeneratedSecrets) -> str:
-    """Render plain-text bilingual-aware quick connect instructions (zero emojis)."""
+def render_connect_guide(plan: SetupPlan, _secrets: GeneratedSecrets) -> str:
+    """Render secret-free bilingual quick connect instructions (zero emojis)."""
     lang = plan.language
     mc_addr = (
         f"{plan.game_hostname}:{plan.mc_port}"
@@ -587,7 +601,7 @@ def render_connect_guide(plan: SetupPlan, secrets: GeneratedSecrets) -> str:
         sections.extend(
             [
                 tr("guide_velocity_hdr", lang),
-                tr("guide_velocity_body", lang, secret=secrets.velocity_secret),
+                tr("guide_velocity_body", lang),
                 "",
             ]
         )
@@ -632,52 +646,35 @@ def write_setup_files(
     *,
     rotate_pki: bool = False,
 ) -> RenderedSetup:
-    """Render, validate, and atomically persist all PeerHost setup files on disk."""
+    """Render, validate, and atomically persist setup files without following symlinks."""
     resolved_root = repo_root.resolve()
-    deploy_dir = resolved_root / "deploy"
-    deploy_dir.mkdir(parents=True, exist_ok=True)
-    storage_dir = resolved_root / "app" / "storage"
-    storage_dir.mkdir(parents=True, exist_ok=True)
-
     uid, gid = plan.target_uid, plan.target_gid
-    _chown_if_root(deploy_dir, uid, gid)
-    _chown_if_root(storage_dir.parent, uid, gid)
-    _chown_if_root(storage_dir, uid, gid)
 
     env_map = build_env_map(plan, secrets)
     client_payload = render_client_settings_payload(plan, secrets)
 
-    # Validate before persisting so invalid plans fail cleanly.
+    # Validate strictly before touching disk so invalid plans fail cleanly.
     validate_rendered_configs(plan, env_map, client_payload, resolved_root)
+
+    deploy_dir = ensure_safe_dir(resolved_root, "deploy", uid=uid, gid=gid)
+    ensure_safe_dir(resolved_root, Path("app") / "storage", uid=uid, gid=gid)
 
     written: list[Path] = []
     pki_result: FrpPkiResult | None = None
 
-    def _write_owned(path: Path, data: bytes, *, mode: int) -> None:
-        atomic_write_bytes(path, data, mode=mode)
-        _chown_if_root(path, uid, gid)
+    def _write_owned(rel: str | Path, data: bytes, *, mode: int) -> Path:
+        path = safe_atomic_write_bytes(deploy_dir, rel, data, mode=mode, uid=uid, gid=gid)
         written.append(path)
+        return path
 
-    env_path = deploy_dir / ".env"
-    _write_owned(env_path, render_env_file(env_map).encode("utf-8"), mode=0o600)
+    env_path = _write_owned(".env", render_env_file(env_map).encode("utf-8"), mode=0o600)
 
     if plan.anti_kick:
-        runtime_dir = deploy_dir / "runtime"
-        gate_cache_dir = runtime_dir / "gate_cache"
-        gate_cache_dir.mkdir(parents=True, exist_ok=True)
-        _chown_if_root(runtime_dir, uid, gid)
-        _chown_if_root(gate_cache_dir, uid, gid)
+        ensure_safe_dir(deploy_dir, "runtime", mode=0o700, uid=uid, gid=gid)
+        ensure_safe_dir(deploy_dir, Path("runtime") / "gate_cache", mode=0o700, uid=uid, gid=gid)
 
-        _write_owned(
-            deploy_dir / "gate.yml",
-            render_gate_yml(plan, secrets).encode("utf-8"),
-            mode=0o600,
-        )
-        _write_owned(
-            deploy_dir / "picolimbo.toml",
-            render_picolimbo_toml(plan).encode("utf-8"),
-            mode=0o600,
-        )
+        _write_owned("gate.yml", render_gate_yml(plan, secrets).encode("utf-8"), mode=0o600)
+        _write_owned("picolimbo.toml", render_picolimbo_toml(plan).encode("utf-8"), mode=0o600)
 
         if plan.tunnel_provider == "frp":
             dns_names = [plan.game_hostname, plan.public_api_host]
@@ -691,74 +688,93 @@ def write_setup_files(
                 target_uid=uid,
                 target_gid=gid,
             )
-            _write_owned(
-                deploy_dir / "frps.toml",
-                render_frps_toml(plan).encode("utf-8"),
-                mode=0o600,
-            )
+            _write_owned("frps.toml", render_frps_toml(plan).encode("utf-8"), mode=0o600)
         elif plan.tunnel_provider == "rathole":
             _write_owned(
-                deploy_dir / "rathole-server.toml",
+                "rathole-server.toml",
                 render_rathole_server_toml(plan, secrets).encode("utf-8"),
                 mode=0o600,
             )
 
     if plan.needs_caddy:
-        _write_owned(
-            deploy_dir / "Caddyfile",
-            render_caddyfile(plan).encode("utf-8"),
-            mode=0o644,
-        )
+        _write_owned("Caddyfile", render_caddyfile(plan).encode("utf-8"), mode=0o644)
 
     compose_path: Path | None = None
     compose_text = render_docker_compose(plan)
     if compose_text is not None:
-        compose_path = deploy_dir / "docker-compose.generated.yml"
-        _write_owned(compose_path, compose_text.encode("utf-8"), mode=0o644)
-
-    service_path: Path | None = None
-    if plan.coordinator_runtime == "systemd":
-        service_path = deploy_dir / "peerhost-coordinator.service"
-        _write_owned(
-            service_path,
-            render_systemd_unit(resolved_root, plan).encode("utf-8"),
+        compose_path = _write_owned(
+            "docker-compose.generated.yml",
+            compose_text.encode("utf-8"),
             mode=0o644,
         )
 
-    run_script_path = deploy_dir / "run-coordinator.sh"
-    _write_owned(
-        run_script_path,
+    service_path: Path | None = None
+    systemd_unit_text: str | None = None
+    if plan.coordinator_runtime == "systemd":
+        systemd_unit_text = render_systemd_unit(resolved_root, plan)
+        service_path = _write_owned(
+            "peerhost-coordinator.service",
+            systemd_unit_text.encode("utf-8"),
+            mode=0o644,
+        )
+
+    run_script_path = _write_owned(
+        "run-coordinator.sh",
         render_run_coordinator_script(resolved_root, plan).encode("utf-8"),
         mode=0o750,
     )
 
-    generated_root = deploy_dir / "generated"
-    onboarding_dir = generated_root / "client-onboarding"
-    onboarding_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(generated_root, 0o700)
-        os.chmod(onboarding_dir, 0o700)
-    _chown_if_root(generated_root, uid, gid)
-    _chown_if_root(onboarding_dir, uid, gid)
+    ensure_safe_dir(deploy_dir, "generated", mode=0o700, uid=uid, gid=gid)
+    onboarding_dir = ensure_safe_dir(
+        deploy_dir,
+        Path("generated") / "client-onboarding",
+        mode=0o700,
+        uid=uid,
+        gid=gid,
+    )
 
-    host_settings_path = onboarding_dir / "host-settings.json"
-    atomic_write_json(host_settings_path, client_payload, mode=0o600)
-    _chown_if_root(host_settings_path, uid, gid)
+    host_settings_path = safe_atomic_write_json(
+        onboarding_dir,
+        "host-settings.json",
+        client_payload,
+        mode=0o600,
+        uid=uid,
+        gid=gid,
+    )
     written.append(host_settings_path)
 
     if pki_result is not None:
-        _write_owned(
-            onboarding_dir / "ca.crt",
-            pki_result.ca_cert_path.read_bytes(),
+        onboarding_ca = safe_atomic_write_bytes(
+            onboarding_dir,
+            "ca.crt",
+            pki_result.ca_cert_pem,
             mode=0o644,
+            uid=uid,
+            gid=gid,
         )
+        written.append(onboarding_ca)
 
-    guide_path = onboarding_dir / "CONNECT_GUIDE.txt"
-    _write_owned(
-        guide_path,
+    velocity_secret_path: Path | None = None
+    if plan.uses_velocity_forwarding:
+        velocity_secret_path = safe_atomic_write_bytes(
+            onboarding_dir,
+            "velocity-forwarding.secret",
+            f"{secrets.velocity_secret}\n".encode("ascii"),
+            mode=0o600,
+            uid=uid,
+            gid=gid,
+        )
+        written.append(velocity_secret_path)
+
+    guide_path = safe_atomic_write_bytes(
+        onboarding_dir,
+        "CONNECT_GUIDE.txt",
         render_connect_guide(plan, secrets).encode("utf-8"),
         mode=0o600,
+        uid=uid,
+        gid=gid,
     )
+    written.append(guide_path)
 
     return RenderedSetup(
         env_map=env_map,
@@ -770,4 +786,7 @@ def write_setup_files(
         onboarding_dir=onboarding_dir,
         guide_path=guide_path,
         pki_result=pki_result,
+        compose_text=compose_text,
+        systemd_unit_text=systemd_unit_text,
+        velocity_secret_path=velocity_secret_path,
     )

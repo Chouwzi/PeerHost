@@ -43,6 +43,7 @@ from peerhost.server.api.deps import (
     get_blob_fetch_semaphore,
     get_client_ip,
     get_event_bus,
+    get_peer_registry,
     get_rate_limiter,
     get_session_store,
     get_settings,
@@ -66,6 +67,11 @@ from peerhost.server.event_bus import (
     EventBus,
     EventBusCapacityError,
     parse_last_event_id,
+)
+from peerhost.server.peer_registry import (
+    AuthPrincipal,
+    PeerRegistryStore,
+    is_peer_token_format,
 )
 from peerhost.server.rate_limit import RateLimiter
 from peerhost.server.session_store import EpochStaleError, SessionStore, SessionUnauthorizedError
@@ -144,8 +150,17 @@ async def _record_peer_snapshot_sync(
     ws_hub: WsHub,
     x_api_key: str | None,
     authorization: str | None,
+    peer_registry: PeerRegistryStore | None = None,
 ) -> None:
-    """Record server-verified ``last_synced_rev`` only for authenticated snapshot reads."""
+    """Record server-verified ``last_synced_rev`` bound to authenticated peer identity (F-11)."""
+    if is_peer_token_format(x_api_key):
+        if peer_registry is None:
+            return
+        principal = await peer_registry.authenticate_token(x_api_key)
+        if principal is not None and principal.peer_id is not None:
+            ws_hub.record_synced_rev(principal.peer_id, rev)
+        return
+
     if node_id is None or not node_id.strip():
         return
     try:
@@ -153,7 +168,11 @@ async def _record_peer_snapshot_sync(
     except ValueError:
         return
 
-    if settings.api_key and TokenService.verify_api_key(x_api_key, settings.api_key):
+    if (
+        settings.legacy_api_key_role != "disabled"
+        and settings.api_key
+        and TokenService.verify_api_key(x_api_key, settings.api_key)
+    ):
         ws_hub.record_synced_rev(safe_peer_id, rev)
         return
 
@@ -170,13 +189,17 @@ async def _record_peer_snapshot_sync(
 async def _subscribe_world_events(
     client_ip: Annotated[str, Depends(get_client_ip)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    principal: Annotated[AuthPrincipal | None, Depends(require_read_auth)],
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
     node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
 ) -> AsyncIterator[AsyncIterator[BusEvent]]:
     """Enter the world ``EventBus`` subscription before streaming so capacity returns HTTP 503."""
     parsed_last_id = parse_last_event_id(last_event_id)
     safe_peer_id: str | None = None
-    if node_id is not None and node_id.strip():
+    if principal is not None and principal.peer_id is not None:
+        # F-11: Per-peer credentials bind SSE priority peer_id strictly to authenticated peer_id.
+        safe_peer_id = principal.peer_id
+    elif node_id is not None and node_id.strip():
         with contextlib.suppress(ValueError):
             safe_peer_id = validate_safe_identifier(node_id.strip(), name="node_id")
     try:
@@ -1009,6 +1032,7 @@ async def get_latest_world_snapshot(
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
     if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
     node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
     x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
@@ -1029,6 +1053,7 @@ async def get_latest_world_snapshot(
             ws_hub=ws_hub,
             x_api_key=x_api_key,
             authorization=authorization,
+            peer_registry=peer_registry,
         )
     if is_not_modified:
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
@@ -1106,6 +1131,7 @@ async def get_world_snapshot(
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
     if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
     node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
     x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
@@ -1128,6 +1154,7 @@ async def get_world_snapshot(
             ws_hub=ws_hub,
             x_api_key=x_api_key,
             authorization=authorization,
+            peer_registry=peer_registry,
         )
     if is_not_modified:
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})

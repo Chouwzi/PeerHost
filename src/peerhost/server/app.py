@@ -54,6 +54,7 @@ from peerhost.server.config import (
 from peerhost.server.distribution import ClientDistributionStore
 from peerhost.server.election import StandbyElection
 from peerhost.server.event_bus import EventBus
+from peerhost.server.peer_registry import PeerRegistryStore
 from peerhost.server.proxy import (
     GateConnectRpcAdapter,
     NullProxyAdapter,
@@ -553,6 +554,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         suspect_seconds = dead_seconds * 0.5
 
     app.state.head_rev = 0
+    peer_registry = PeerRegistryStore(settings.resolved_meta_dir / "peers.db")
     ws_hub = WsHub(
         session_store,
         election,
@@ -561,6 +563,8 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         slot_allocator=slot_allocator,
         api_key=settings.api_key,
         require_api_key=settings.require_api_key,
+        peer_registry=peer_registry,
+        legacy_api_key_role=settings.legacy_api_key_role,
         auth_failure_limiter=auth_failure_limiter,
         get_head_rev=lambda: int(getattr(app.state, "head_rev", 0)),
         limbo_server=settings.limbo_server,
@@ -610,6 +614,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.rate_limiter = rate_limiter
     app.state.auth_failure_limiter = auth_failure_limiter
     app.state.console_rate_limiter = console_rate_limiter
+    app.state.peer_registry = peer_registry
     app.state.blob_fetch_semaphore = asyncio.Semaphore(settings.max_concurrent_blob_fetches)
     app.state.tunnel_manager = tunnel_manager
     app.state.event_bus = event_bus
@@ -839,6 +844,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             await proxy.close()
             await snapshot_store.close()
             await anyio.to_thread.run_sync(audit_log.close)
+            peer_registry: PeerRegistryStore | None = getattr(
+                application.state, "peer_registry", None
+            )
+            if peer_registry is not None:
+                await peer_registry.close()
             await tunnel_manager.stop()
 
     docs_enabled = (

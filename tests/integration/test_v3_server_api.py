@@ -2983,7 +2983,7 @@ class TestDifferentialReviewServerApiRegressions:
             assert c_on.status_code == 201
             body_on = c_on.json()
             assert body_on["slot_name"] == "host-node-1-e1"
-            assert body_on["slot_port"] == 25701
+            assert 25700 <= body_on["slot_port"] < 25708
 
             # DRS-04: wildcard If-None-Match: * 304 must NOT record last_synced_rev.
             tok = body_on["token"]

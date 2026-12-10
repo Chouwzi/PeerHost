@@ -181,6 +181,8 @@ class ServerSettings(BaseSettings):
     api_key: str = Field(default="", repr=False)
     admin_key: str = Field(default="", repr=False)
     require_api_key: bool = Field(default=True)
+    legacy_api_key_role: Literal["host", "participant", "disabled"] = Field(default="host")
+    frps_hook_secret: str = Field(default="", repr=False)
     allow_anonymous_read: bool = Field(default=False)
     algorithm: Literal["HS256"] = Field(default="HS256")
     token_ttl_seconds: int = Field(default=DEFAULT_TOKEN_TTL_SECONDS, ge=1)

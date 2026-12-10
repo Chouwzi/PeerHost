@@ -27,17 +27,19 @@ from peerhost.server.api.deps import (
     raise_rate_limited,
     record_auth_failure,
     record_recent_event,
-    require_api_key,
     require_bearer_token,
+    require_host_api_key,
     require_read_auth,
     utc_now_iso,
 )
 from peerhost.server.auth import VerifiedToken
 from peerhost.server.config import ServerSettings
 from peerhost.server.event_bus import EventBus
+from peerhost.server.peer_registry import AuthPrincipal
 from peerhost.server.proxy import ProxyError
 from peerhost.server.rate_limit import RateLimiter
 from peerhost.server.session_store import (
+    AdminMaintenanceError,
     EpochStaleError,
     SessionConflictError,
     SessionStore,
@@ -74,22 +76,32 @@ router = APIRouter(tags=["session"])
     response_model=SessionClaimResponse,
     dependencies=[
         Depends(check_rate_limit("session_claim")),
-        Depends(require_api_key),
     ],
 )
 async def claim_session(
     request: Request,
     response: Response,
+    principal: Annotated[AuthPrincipal, Depends(require_host_api_key)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
-) -> SessionClaimResponse:
+) -> SessionClaimResponse | JSONResponse:
     """Atomically claim the exclusive Host Lease Lock for the World."""
     payload = await parse_json_model(request, SessionCreate)
+    if principal.peer_id is not None and payload.host_id != principal.peer_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="host_id must match authenticated peer_id.",
+        )
     try:
         result = await session_store.claim(payload.host_id, client_ip)
+    except AdminMaintenanceError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=exc.to_response_body(),
+        )
     except SessionConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 

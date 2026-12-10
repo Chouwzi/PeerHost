@@ -567,6 +567,21 @@ def render_client_settings_payload(
     return payload
 
 
+def render_participant_settings_payload(
+    plan: SetupPlan,
+    *,
+    participant_api_key: str = "",
+) -> dict[str, Any]:
+    """Build a least-privilege ``participant-settings.json`` omitting Host tunnel secrets."""
+    return {
+        "server_url": plan.public_api_url,
+        "allow_insecure_http": not plan.needs_caddy,
+        "api_key": participant_api_key,
+        "watch_dir": "./world",
+        "opt_in_host": False,
+    }
+
+
 def render_connect_guide(plan: SetupPlan, _secrets: GeneratedSecrets) -> str:
     """Render secret-free bilingual quick connect instructions (zero emojis)."""
     lang = plan.language

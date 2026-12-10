@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hmac
 import io
+import ipaddress
 import json
 import math
 import os
@@ -89,6 +91,7 @@ from peerhost.server.api.deps import (
     get_election,
     get_event_bus,
     get_expected_origin,
+    get_peer_registry,
     get_proxy,
     get_session_store,
     get_settings,
@@ -124,6 +127,13 @@ from peerhost.server.event_bus import (
     EventBus,
     EventBusCapacityError,
     parse_last_event_id,
+)
+from peerhost.server.peer_registry import (
+    PeerExistsError,
+    PeerNotFoundError,
+    PeerRegistryStore,
+    PeerRole,
+    PeerValidationError,
 )
 from peerhost.server.proxy import ProxyError, ProxyPort, format_slot_name
 from peerhost.server.rate_limit import RateLimiter
@@ -1853,13 +1863,15 @@ async def admin_trigger_handoff(
 async def admin_release_lock(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
-    """Force-release the active Host Lease Lock and bump ``host_epoch`` to fence the old Host."""
+    """Force-release the active Host Lease Lock, fence epoch, move players to limbo, kick WS."""
     payload = await parse_optional_json_model(request, AdminReleaseLockRequest)
     reason = (payload.reason if payload is not None else "") or "admin"
     prev = await session_store.get_active_session_detail()
@@ -1878,8 +1890,16 @@ async def admin_release_lock(
         if epoch > prev_epoch:
             released = True
             ws_hub.demote_host(prev_host, expected_epoch=prev_epoch)
+            if settings.proxy_enabled:
+                with contextlib.suppress(ProxyError):
+                    await proxy.move_all_to_server(settings.limbo_server)
             if prev_host is not None:
                 await ws_hub.release_host_slot(prev_host, prev_epoch)
+                await ws_hub.disconnect_peer(
+                    prev_host,
+                    code=4403,
+                    reason="Host lease forcefully released by administrator.",
+                )
             event_payload = {
                 "host_id": prev_host,
                 "host_epoch": epoch,
@@ -2035,14 +2055,22 @@ async def admin_trigger_snapshot(
             ),
         }
 
-    summary = await _commit_admin_world_snapshot(
-        request=request,
-        world_store=world_store,
-        snapshot_store=snapshot_store,
-        session_store=session_store,
-        event_bus=event_bus,
-        note=note,
-    )
+    async with session_store.maintenance_lock("admin_trigger_snapshot"):
+        recheck = await session_store.get_active_session_detail()
+        if recheck["is_locked"]:
+            raise AdminApiError(
+                status.HTTP_409_CONFLICT,
+                "A Host claimed the session lock; retry snapshot trigger.",
+                code="HOST_LOCKED",
+            )
+        summary = await _commit_admin_world_snapshot(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=note,
+        )
     await _audit(
         audit_log,
         action="snapshot.trigger",
@@ -2173,61 +2201,64 @@ async def admin_rollback_snapshot(
             code="CONFIRM_REV_MISMATCH",
         )
 
-    session_detail = await session_store.get_active_session_detail()
-    current_epoch = int(session_detail["host_epoch"])
-    try:
-        detail = await snapshot_store.rollback_snapshot(
-            rev,
-            actor="admin",
-            note=payload.note,
-            host_id="admin",
-            host_epoch=current_epoch,
-        )
-    except SnapshotNotFoundError as exc:
-        raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
-    except BlobQuotaExceededError as exc:
-        raise AdminApiError(
-            status.HTTP_507_INSUFFICIENT_STORAGE,
-            str(exc),
-            code="STORAGE_QUOTA_EXCEEDED",
-        ) from exc
-    except BlobHashMismatchError as exc:
-        raise AdminApiError(
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-            "Snapshot blob integrity verification failed.",
-            code="INTEGRITY_ERROR",
-        ) from exc
-    except (PathTraversalError, SnapshotValidationError, ValueError) as exc:
-        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
-
-    summary = detail.summary
-    request.app.state.head_rev = summary.rev
-
-    if not session_detail["is_locked"]:
+    async with session_store.maintenance_lock("admin_rollback"):
+        session_detail = await session_store.get_active_session_detail()
+        current_epoch = int(session_detail["host_epoch"])
         try:
-            await snapshot_store.materialize_to_world_dir(summary.rev, world_store)
+            detail = await snapshot_store.rollback_snapshot(
+                rev,
+                actor="admin",
+                note=payload.note,
+                host_id="admin",
+                host_epoch=current_epoch,
+            )
+        except SnapshotNotFoundError as exc:
+            raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
         except BlobQuotaExceededError as exc:
-            world_store.invalidate_manifest_cache()
             raise AdminApiError(
                 status.HTTP_507_INSUFFICIENT_STORAGE,
                 str(exc),
                 code="STORAGE_QUOTA_EXCEEDED",
             ) from exc
         except BlobHashMismatchError as exc:
-            world_store.invalidate_manifest_cache()
             raise AdminApiError(
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
                 "Snapshot blob integrity verification failed.",
                 code="INTEGRITY_ERROR",
             ) from exc
-        except (PathTraversalError, SnapshotValidationError) as exc:
-            world_store.invalidate_manifest_cache()
+        except (PathTraversalError, SnapshotValidationError, ValueError) as exc:
             raise AdminApiError(
-                status.HTTP_400_BAD_REQUEST,
-                str(exc),
-                code="VALIDATION_ERROR",
+                status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR"
             ) from exc
-    world_store.invalidate_manifest_cache()
+
+        summary = detail.summary
+        request.app.state.head_rev = summary.rev
+
+        if not session_detail["is_locked"]:
+            try:
+                await snapshot_store.materialize_to_world_dir(summary.rev, world_store)
+            except BlobQuotaExceededError as exc:
+                world_store.invalidate_manifest_cache()
+                raise AdminApiError(
+                    status.HTTP_507_INSUFFICIENT_STORAGE,
+                    str(exc),
+                    code="STORAGE_QUOTA_EXCEEDED",
+                ) from exc
+            except BlobHashMismatchError as exc:
+                world_store.invalidate_manifest_cache()
+                raise AdminApiError(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "Snapshot blob integrity verification failed.",
+                    code="INTEGRITY_ERROR",
+                ) from exc
+            except (PathTraversalError, SnapshotValidationError) as exc:
+                world_store.invalidate_manifest_cache()
+                raise AdminApiError(
+                    status.HTTP_400_BAD_REQUEST,
+                    str(exc),
+                    code="VALIDATION_ERROR",
+                ) from exc
+        world_store.invalidate_manifest_cache()
 
     event_payload = {
         "rev": summary.rev,
@@ -3692,6 +3723,243 @@ async def admin_stream_events(
             event=ev.event,
             id=str(ev.id),
         )
+
+
+# ---------------------------------------------------------------------------
+# 9b. Per-peer RBAC token management (F-01) & loopback frps hook (F-10)
+# ---------------------------------------------------------------------------
+
+
+class AdminCreatePeerRequest(BaseModel):
+    """Payload for ``POST /admin/api/peers``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    peer_id: str = Field(..., min_length=1, max_length=128)
+    role: PeerRole = "participant"
+    display_name: str = Field(default="", max_length=128)
+
+
+@router.get(f"{ROUTE_ADMIN_API_PREFIX}/peers", status_code=status.HTTP_200_OK)
+async def admin_list_peers(
+    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+) -> dict[str, Any]:
+    """List registered per-peer RBAC tokens (metadata only; never returns secrets/hashes)."""
+    peers = await peer_registry.list_peers()
+    return {"peers": [p.to_dict() for p in peers]}
+
+
+@router.post(f"{ROUTE_ADMIN_API_PREFIX}/peers", status_code=status.HTTP_201_CREATED)
+async def admin_create_peer(
+    request: Request,
+    _session: Annotated[AdminSession, Depends(_require_json_mutation)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> dict[str, Any]:
+    """Issue a new per-peer ``phk_<peer_id>.<secret>`` credential (shown once)."""
+    payload = await parse_json_model(request, AdminCreatePeerRequest)
+    try:
+        record, raw_token = await peer_registry.issue_peer(
+            payload.peer_id,
+            role=payload.role,
+            display_name=payload.display_name,
+        )
+    except PeerExistsError as exc:
+        raise AdminApiError(status.HTTP_409_CONFLICT, str(exc), code="PEER_EXISTS") from exc
+    except PeerValidationError as exc:
+        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
+
+    await _audit(
+        audit_log,
+        action="peer.create",
+        target=record.peer_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"role={record.role}",
+    )
+    return {"peer": record.to_dict(), "token": raw_token}
+
+
+@router.post(
+    f"{ROUTE_ADMIN_API_PREFIX}/peers/{{peer_id}}/rotate",
+    status_code=status.HTTP_200_OK,
+)
+async def admin_rotate_peer(
+    peer_id: str,
+    _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> dict[str, Any]:
+    """Rotate a peer's secret token, invalidating the prior credential immediately."""
+    try:
+        record, raw_token = await peer_registry.rotate_peer(peer_id)
+    except PeerNotFoundError as exc:
+        raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
+    except PeerValidationError as exc:
+        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
+
+    await _audit(
+        audit_log,
+        action="peer.rotate",
+        target=record.peer_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"role={record.role}",
+    )
+    return {"peer": record.to_dict(), "token": raw_token}
+
+
+@router.delete(
+    f"{ROUTE_ADMIN_API_PREFIX}/peers/{{peer_id}}",
+    status_code=status.HTTP_200_OK,
+)
+async def admin_revoke_peer(
+    peer_id: str,
+    request: Request,
+    _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> dict[str, Any]:
+    """Revoke ``peer_id``, immediately fence any active Host lock, and disconnect WS (F-01)."""
+    try:
+        record = await peer_registry.revoke_peer(peer_id)
+    except PeerNotFoundError as exc:
+        raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
+    except PeerValidationError as exc:
+        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
+
+    fenced_host = False
+    detail = await session_store.get_active_session_detail()
+    if detail["is_locked"] and detail["host_id"] == record.peer_id:
+        prev_epoch = int(detail["host_epoch"])
+        new_epoch = await session_store.force_release_and_bump_epoch(
+            reason="peer_revoked",
+            expected_epoch=prev_epoch,
+            expected_host_id=record.peer_id,
+        )
+        if new_epoch > prev_epoch:
+            fenced_host = True
+            ws_hub.demote_host(record.peer_id, expected_epoch=prev_epoch)
+            if settings.proxy_enabled:
+                with contextlib.suppress(ProxyError):
+                    await proxy.move_all_to_server(settings.limbo_server)
+            await ws_hub.release_host_slot(record.peer_id, prev_epoch)
+            event_payload = {
+                "host_id": record.peer_id,
+                "host_epoch": new_epoch,
+                "reason": "peer_revoked",
+                "forced": True,
+                "ts": utc_now_iso(),
+            }
+            event_id = event_bus.publish("session_released", event_payload, channel="world")
+            record_recent_event(
+                request.app.state,
+                event_id=event_id,
+                event="session_released",
+                data=event_payload,
+            )
+
+    kicked_ws = await ws_hub.disconnect_peer(
+        record.peer_id,
+        code=4403,
+        reason="Peer credentials revoked.",
+    )
+    await _audit(
+        audit_log,
+        action="peer.revoke",
+        target=record.peer_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"fenced_host={fenced_host} kicked_ws={kicked_ws}",
+    )
+    return {
+        "peer": record.to_dict(),
+        "fenced_host": fenced_host,
+        "kicked_ws": kicked_ws,
+    }
+
+
+def _is_loopback_peer(request: Request) -> bool:
+    peer_host = request.client.host if request.client and request.client.host else ""
+    try:
+        addr = ipaddress.ip_address(peer_host.strip())
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+@router.post("/internal/frps/hook", status_code=status.HTTP_200_OK, include_in_schema=False)
+async def internal_frps_hook(
+    request: Request,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    x_hook_secret: Annotated[str | None, Header(alias="X-PeerHost-Hook-Secret")] = None,
+) -> dict[str, Any]:
+    """Loopback-only ``frps`` HTTP plugin authorization hook for ``NewProxy`` (F-10)."""
+    if not _is_loopback_peer(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="frps hook is restricted to loopback callers.",
+        )
+    expected_secret = settings.frps_hook_secret.strip()
+    if expected_secret and (
+        not isinstance(x_hook_secret, str)
+        or not hmac.compare_digest(
+            x_hook_secret.encode("utf-8"), expected_secret.encode("utf-8")
+        )
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing frps hook secret.",
+        )
+
+    body = await parse_json_dict(request)
+    op = str(body.get("op") or "").strip()
+    content = body.get("content")
+    if not isinstance(content, Mapping):
+        return {"reject": True, "reject_reason": "Malformed frps plugin payload."}
+
+    if op != "NewProxy":
+        return {"reject": False, "unchange": True}
+
+    raw_port = content.get("remote_port")
+    proxy_name = str(content.get("proxy_name") or "").strip()
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+        return {"reject": True, "reject_reason": "Missing integer remote_port."}
+
+    slot = ws_hub.slot_allocator.get_by_port(raw_port)
+    if slot is None:
+        return {
+            "reject": True,
+            "reject_reason": f"Port {raw_port} is not an active allocated Host slot.",
+        }
+    if proxy_name and slot.slot_name != proxy_name:
+        return {
+            "reject": True,
+            "reject_reason": "proxy_name does not match allocated Host slot.",
+        }
+
+    session_detail = await session_store.get_active_session_detail()
+    if session_detail["is_locked"] and session_detail["host_id"] == slot.host_id:
+        return {"reject": False, "unchange": True}
+    # Also permit a slot pre-allocated for the current PROMOTING handoff target.
+    handoff = ws_hub.handoff_state
+    if handoff.phase == "PROMOTING" and handoff.target_host_id == slot.host_id:
+        return {"reject": False, "unchange": True}
+
+    return {"reject": True, "reject_reason": "Slot does not belong to active or promoting Host."}
 
 
 # ---------------------------------------------------------------------------

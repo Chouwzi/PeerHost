@@ -1083,3 +1083,396 @@ class TestTask4PolicyAndProtectedDeleteRevert:
             stop_event.set()
             await asyncio.wait_for(task, timeout=2.0)
 
+
+class TestTask5PeerRbacHandoffMaintenanceAndSlots:
+    """Task 5 (Wave 2): F-01 Peer RBAC, Handoff Reservation, F-16 Maintenance Lock, F-10/F-11."""
+
+    def test_f01_f11_per_peer_rbac_identity_binding_and_revoke_fences_host(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            admin_hdr = _admin_login(client)
+
+            # 1. Create a 'host' peer (alice) and a 'participant' peer (bob).
+            r_alice = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/peers",
+                json={"peer_id": "alice", "role": "host", "display_name": "Alice PC"},
+                headers=admin_hdr,
+            )
+            assert r_alice.status_code == 201, r_alice.text
+            alice_token = r_alice.json()["token"]
+            assert alice_token.startswith("phk_alice.")
+
+            r_bob = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/peers",
+                json={"peer_id": "bob", "role": "participant", "display_name": "Bob PC"},
+                headers=admin_hdr,
+            )
+            assert r_bob.status_code == 201, r_bob.text
+            bob_token = r_bob.json()["token"]
+            assert bob_token.startswith("phk_bob.")
+
+            # List peers never leaks token hashes or secrets.
+            r_list = client.get(f"{ROUTE_ADMIN_API_PREFIX}/peers")
+            assert r_list.status_code == 200, r_list.text
+            peers_by_id = {p["peer_id"]: p for p in r_list.json()["peers"]}
+            assert set(peers_by_id) == {"alice", "bob"}
+            assert "token_hash" not in peers_by_id["alice"]
+            assert "token" not in peers_by_id["alice"]
+
+            # 2. Participant 'bob' CAN read world status/config, CANNOT claim Host session (403).
+            assert client.get("/world/session", headers={"X-API-Key": bob_token}).status_code == 200
+            bob_claim = client.post(
+                "/world/session",
+                json={"host_id": "bob"},
+                headers={"X-API-Key": bob_token},
+            )
+            assert bob_claim.status_code == 403, bob_claim.text
+
+            # 3. Host 'alice' CANNOT spoof another host_id ('charlie') -> 403.
+            spoof_claim = client.post(
+                "/world/session",
+                json={"host_id": "charlie"},
+                headers={"X-API-Key": alice_token},
+            )
+            assert spoof_claim.status_code == 403, spoof_claim.text
+
+            # 4. Host 'alice' CAN claim her own host_id ('alice') and commit rev 1.
+            alice_claim = client.post(
+                "/world/session",
+                json={"host_id": "alice"},
+                headers={"X-API-Key": alice_token},
+            )
+            assert alice_claim.status_code == 201, alice_claim.text
+            alice_jwt = alice_claim.json()["token"]
+            alice_epoch = alice_claim.json()["host_epoch"]
+
+            # Commit rev 1 as alice so snapshots/latest exists for F-11 check.
+            data = b"world-data"
+            h = blake3_bytes(data)
+            wire = encode_blob_batch([(h, data, False)])
+            put = client.post(
+                "/world/blobs/batch",
+                content=wire,
+                headers={
+                    "Authorization": f"Bearer {alice_jwt}",
+                    "X-PeerHost-Epoch": str(alice_epoch),
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            assert put.status_code in (200, 201), put.text
+            c1 = client.post(
+                "/world/snapshots",
+                json={
+                    "base_rev": 0,
+                    "expected_epoch": alice_epoch,
+                    "files": [
+                        {
+                            "path": "world/level.dat",
+                            "mode": "whole",
+                            "size_bytes": len(data),
+                            "blake3_hex": h,
+                            "sha256_hex": sha256_bytes(data),
+                            "blob_hash": h,
+                            "mtime_ns": 1,
+                            "chunks": [],
+                        }
+                    ],
+                    "deleted": [],
+                },
+                headers={
+                    "Authorization": f"Bearer {alice_jwt}",
+                    "X-PeerHost-Epoch": str(alice_epoch),
+                },
+            )
+            assert c1.status_code == 201, c1.text
+
+            # F-11: bob sending forged X-PeerHost-Node-Id must NOT update charlie.
+            r_snap = client.get(
+                "/world/snapshots/latest",
+                headers={"X-API-Key": bob_token, "X-PeerHost-Node-Id": "charlie"},
+            )
+            assert r_snap.status_code == 200, r_snap.text
+            election = app.state.election
+            assert election._synced_revs.get("charlie", 0) == 0  # noqa: SLF001
+            assert election._synced_revs.get("bob", 0) == 1  # noqa: SLF001
+
+            # 5. Revoking active Host 'alice' immediately fences lock & rejects old token.
+            r_rev = client.delete(f"{ROUTE_ADMIN_API_PREFIX}/peers/alice", headers=admin_hdr)
+            assert r_rev.status_code == 200, r_rev.text
+            assert r_rev.json()["fenced_host"] is True
+            st = client.get("/world/session", headers={"X-API-Key": bob_token})
+            assert st.json()["is_locked"] is False
+            r_old_alice = client.get("/world/session", headers={"X-API-Key": alice_token})
+            assert r_old_alice.status_code == 401
+
+            # 6. Rotating bob's token invalidates old token and activates new one.
+            r_rot = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/peers/bob/rotate",
+                headers=admin_hdr,
+            )
+            assert r_rot.status_code == 200, r_rot.text
+            new_bob_token = r_rot.json()["token"]
+            assert new_bob_token != bob_token
+            r_old_bob = client.get("/world/session", headers={"X-API-Key": bob_token})
+            assert r_old_bob.status_code == 401
+            r_new_bob = client.get("/world/session", headers={"X-API-Key": new_bob_token})
+            assert r_new_bob.status_code == 200
+
+    async def test_f01_f16_handoff_reservation_and_nonblocking_maintenance_lock(
+        self, tmp_path: Path
+    ) -> None:
+        import pytest
+
+        from peerhost.server.session_store import SessionConflictError
+
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            session_store = app.state.session_store
+
+            # 1. Handoff reservation blocks unauthorized sniping while allowing reserved target.
+            await session_store.reserve_handoff("promoted-host", ttl_seconds=30.0)
+            sniper = client.post(
+                "/world/session",
+                json={"host_id": "sniper-host"},
+                headers={"X-API-Key": "k" * 32},
+            )
+            assert sniper.status_code == 409, sniper.text
+
+            legit = client.post(
+                "/world/session",
+                json={"host_id": "promoted-host"},
+                headers={"X-API-Key": "k" * 32},
+            )
+            assert legit.status_code == 201, legit.text
+            # Release so we can test maintenance_lock
+            rel = client.delete(
+                "/world/session",
+                headers={
+                    "Authorization": f"Bearer {legit.json()['token']}",
+                    "X-PeerHost-Epoch": str(legit.json()["host_epoch"]),
+                },
+            )
+            assert rel.status_code == 204
+
+            # 2. Non-blocking maintenance_lock rejects POST /world/session with 409
+            #    ADMIN_OPERATION_IN_PROGRESS while GET /world/session remains non-blocking!
+            async with session_store.maintenance_lock("admin_rollback"):
+                status_resp = client.get("/world/session", headers={"X-API-Key": "k" * 32})
+                assert status_resp.status_code == 200
+                claim_during_maint = client.post(
+                    "/world/session",
+                    json={"host_id": "racer"},
+                    headers={"X-API-Key": "k" * 32},
+                )
+                assert claim_during_maint.status_code == 409, claim_during_maint.text
+                assert claim_during_maint.json().get("code") == "ADMIN_OPERATION_IN_PROGRESS"
+
+                # Direct store call also raises SessionConflictError
+                with pytest.raises(SessionConflictError):
+                    await session_store.claim("racer", "127.0.0.1")
+
+            # Once maintenance_lock exits, claims succeed normally again.
+            after_maint = client.post(
+                "/world/session",
+                json={"host_id": "after-maint"},
+                headers={"X-API-Key": "k" * 32},
+            )
+            assert after_maint.status_code == 201, after_maint.text
+
+    def test_f16_admin_release_lock_moves_players_to_limbo_and_kicks_ws(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(
+            tmp_path, proxy_enabled=True, gate_api_url="http://127.0.0.1:8080"
+        )
+        app = create_app(settings)
+        moved_targets: list[str] = []
+
+        class _TrackingProxy:
+            async def register_server(self, name: str, address: str) -> None:
+                return None
+
+            async def unregister_server(self, name: str) -> None:
+                return None
+
+            async def connect_player(self, player_id: str, server_name: str) -> None:
+                return None
+
+            async def disconnect_player(self, player_id: str, reason: str = "") -> None:
+                return None
+
+            async def move_all_to_server(self, server_name: str) -> int:
+                moved_targets.append(server_name)
+                return 2
+
+            async def list_players(self) -> list[Any]:
+                return []
+
+            async def status(self) -> Any:
+                from peerhost.server.proxy import ProxyStatus
+
+                return ProxyStatus(
+                    enabled=True,
+                    healthy=True,
+                    backend_count=1,
+                    player_count=0,
+                    active_slot=None,
+                    limbo_server="limbo",
+                )
+
+            async def close(self) -> None:
+                return None
+
+        with TestClient(app, base_url="https://testserver") as client:
+            app.state.proxy = _TrackingProxy()
+            app.state.ws_hub._proxy = app.state.proxy  # noqa: SLF001
+
+            claim = client.post(
+                "/world/session",
+                json={"host_id": "rogue-host"},
+                headers={"X-API-Key": "k" * 32},
+            )
+            assert claim.status_code == 201
+            tok = claim.json()["token"]
+
+            # Connect rogue-host on WS control channel, then admin force-releases lock.
+            with client.websocket_connect("/world/ws/control") as ws:
+                ws.send_json(
+                    {
+                        "type": "auth",
+                        "host_id": "rogue-host",
+                        "api_key": "k" * 32,
+                        "session_token": tok,
+                    }
+                )
+                auth_ok = ws.receive_json()
+                assert auth_ok["type"] == "auth_ok"
+                assert app.state.ws_hub.is_connected("rogue-host") is True
+
+                admin_hdr = _admin_login(client)
+                rel = client.post(
+                    f"{ROUTE_ADMIN_API_PREFIX}/failover/release-lock",
+                    json={"reason": "evict_rogue"},
+                    headers=admin_hdr,
+                )
+                assert rel.status_code == 200, rel.text
+                assert rel.json()["released"] is True
+                assert "limbo" in moved_targets
+                assert app.state.ws_hub.is_connected("rogue-host") is False
+
+    def test_f10_randomized_slot_allocator_frps_hook_and_participant_bundle(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.proxy import SlotAllocator
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import render_participant_settings_payload
+
+        # 1. Randomized SlotAllocator does not deterministically pick base_port + (epoch % pool).
+        alloc = SlotAllocator(base_port=25600, pool_size=32)
+        picks = [alloc.allocate(f"h-{i}", i).port for i in range(16)]
+        assert len(set(picks)) == 16
+        assert all(25600 <= p < 25632 for p in picks)
+        # Probability of 16 random draws matching 25600..25615 sequentially is < 1e-22.
+        assert picks != [25600 + i for i in range(16)]
+
+        # 2. Loopback-only /internal/frps/hook rejects remote IPs (403) and authorizes
+        #    ONLY active allocated Host slot ports from loopback.
+        settings = _server_settings(
+            tmp_path,
+            proxy_enabled=True,
+            gate_api_url="http://127.0.0.1:8080",
+            frps_hook_secret="h" * 32,
+        )
+        from peerhost.server.proxy import NullProxyAdapter
+
+        app_remote = create_app(settings)
+        with TestClient(
+            app_remote, base_url="https://testserver", client=("203.0.113.5", 50000)
+        ) as remote:
+            r_remote = remote.post(
+                "/internal/frps/hook",
+                json={"op": "NewProxy", "content": {"proxy_name": "x", "remote_port": 25600}},
+                headers={"X-PeerHost-Hook-Secret": "h" * 32},
+            )
+            assert r_remote.status_code == 403
+
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver", client=("127.0.0.1", 50000)) as client:
+            app.state.proxy = NullProxyAdapter()
+            app.state.ws_hub._proxy = app.state.proxy  # noqa: SLF001
+            # Missing secret -> 401
+            r_no_sec = client.post(
+                "/internal/frps/hook",
+                json={"op": "NewProxy", "content": {"proxy_name": "x", "remote_port": 25600}},
+            )
+            assert r_no_sec.status_code == 401
+
+            # Unallocated port -> {"reject": True}
+            hook_hdr = {"X-PeerHost-Hook-Secret": "h" * 32}
+            r_unalloc = client.post(
+                "/internal/frps/hook",
+                json={"op": "NewProxy", "content": {"proxy_name": "evil", "remote_port": 25605}},
+                headers=hook_hdr,
+            )
+            assert r_unalloc.status_code == 200
+            assert r_unalloc.json()["reject"] is True
+
+            # Claim Host session -> allocates a random slot -> hook allows THAT exact port & name!
+            claim = client.post(
+                "/world/session",
+                json={"host_id": "good-host"},
+                headers={"X-API-Key": "k" * 32},
+            )
+            assert claim.status_code == 201
+            slot_port = claim.json()["slot_port"]
+            slot_name = claim.json()["slot_name"]
+            assert isinstance(slot_port, int) and isinstance(slot_name, str)
+
+            r_ok = client.post(
+                "/internal/frps/hook",
+                json={
+                    "op": "NewProxy",
+                    "content": {"proxy_name": slot_name, "remote_port": slot_port},
+                },
+                headers=hook_hdr,
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json()["reject"] is False
+
+            # Wrong proxy_name on that port -> rejected!
+            r_wrong_name = client.post(
+                "/internal/frps/hook",
+                json={
+                    "op": "NewProxy",
+                    "content": {"proxy_name": "spoofed-slot", "remote_port": slot_port},
+                },
+                headers=hook_hdr,
+            )
+            assert r_wrong_name.status_code == 200
+            assert r_wrong_name.json()["reject"] is True
+
+        # 3. Participant onboarding payload omits Host tunnel credentials & sets opt_in_host=False.
+        plan = SetupPlan(
+            language="en",
+            public_mode="domain",
+            domain="mc.example.com",
+            public_api_host="mc.example.com",
+            game_hostname="mc.example.com",
+            vps_public_ip="203.0.113.10",
+            anti_kick=True,
+            tunnel_provider="frp",
+            backend_flavor="paper",
+            enable_admin=False,
+        )
+        participant_payload = render_participant_settings_payload(
+            plan, participant_api_key="phk_player1.secretvalue"
+        )
+        assert participant_payload["api_key"] == "phk_player1.secretvalue"
+        assert "tunnel_auth_token" not in participant_payload
+        assert participant_payload.get("opt_in_host") is False
+
+

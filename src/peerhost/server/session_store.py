@@ -19,7 +19,7 @@ import json
 import logging
 import os
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
@@ -53,6 +53,22 @@ class SessionError(Exception):
 
 class SessionConflictError(SessionError):
     """Raised when attempting to claim a Session that is already actively locked."""
+
+
+class AdminMaintenanceError(SessionConflictError):
+    """Raised when an Admin write/rollback operation is actively in progress (F-16)."""
+
+    def __init__(self, reason: str = "admin_operation") -> None:
+        self.code = "ADMIN_OPERATION_IN_PROGRESS"
+        self.reason = reason
+        super().__init__(f"Admin maintenance operation in progress ({reason}); retry shortly.")
+
+    def to_response_body(self) -> dict[str, Any]:
+        """Return structured HTTP 409 payload for maintenance conflict."""
+        return {
+            "detail": str(self),
+            "code": self.code,
+        }
 
 
 class EpochStaleError(SessionConflictError):
@@ -100,14 +116,23 @@ def _extract_record_epoch(record: dict[str, Any] | None) -> int:
     return 1 if record.get("is_locked") else 0
 
 
-def _unlocked_record(*, host_epoch: int = 0) -> dict[str, Any]:
+def _unlocked_record(
+    *,
+    host_epoch: int = 0,
+    reserved_host_id: str | None = None,
+    reserved_until: str | None = None,
+) -> dict[str, Any]:
     """Build an unlocked ``session.json`` payload preserving monotonic ``host_epoch`` (T2)."""
-    return {
+    rec: dict[str, Any] = {
         "is_locked": False,
         "host_epoch": _validate_non_negative_epoch(host_epoch, name="host_epoch"),
         "host": dict.fromkeys(("host_id", "ip_address", "jti", "token_hash")),
         "timestamps": dict.fromkeys(("started_at", "last_heartbeat", "expires_at")),
     }
+    if reserved_host_id and reserved_until:
+        rec["reserved_host_id"] = reserved_host_id
+        rec["reserved_until"] = reserved_until
+    return rec
 
 
 def _parse_utc(raw: Any) -> datetime | None:
@@ -189,7 +214,42 @@ class SessionStore:
         self._clock = clock if clock is not None else _utc_now
         self._async_lock = asyncio.Lock()
         self._timer_lock = threading.Lock()
+        self._maintenance_lock = threading.Lock()
+        self._maintenance_count: int = 0
+        self._maintenance_reason: str = ""
         self._lock_file_chmod_done = False
+
+    @property
+    def is_maintenance_active(self) -> bool:
+        """Return ``True`` while an Admin maintenance operation holds the non-blocking gate."""
+        with self._maintenance_lock:
+            return self._maintenance_count > 0
+
+    def _check_maintenance_locked(self) -> None:
+        with self._maintenance_lock:
+            if self._maintenance_count > 0:
+                raise AdminMaintenanceError(self._maintenance_reason or "admin_operation")
+
+    @contextlib.asynccontextmanager
+    async def maintenance_lock(self, reason: str = "admin_operation") -> AsyncIterator[None]:
+        """Non-blocking gate blocking Host ``claim()`` during Admin writes/rollbacks (F-16).
+
+        Does NOT hold ``_async_lock`` or ``.session.lock`` across slow disk materialization
+        so ``GET /world/session`` stays responsive while preventing Host claim races.
+        """
+        safe_reason = (
+            sanitize_terminal_text(str(reason), allow_newlines=False)[:64] or "admin_operation"
+        )
+        with self._maintenance_lock:
+            self._maintenance_count += 1
+            self._maintenance_reason = safe_reason
+        try:
+            yield
+        finally:
+            with self._maintenance_lock:
+                self._maintenance_count = max(0, self._maintenance_count - 1)
+                if self._maintenance_count == 0:
+                    self._maintenance_reason = ""
 
     @property
     def meta_dir(self) -> Path:
@@ -396,12 +456,15 @@ class SessionStore:
 
         Clears an expired lock automatically before claiming while preserving and
         incrementing the monotonic ``host_epoch``. Raises :class:`SessionConflictError`
-        if another active lease holds the lock.
+        if another active lease holds the lock, an active handoff reservation belongs
+        to another host, or an Admin maintenance operation is in progress.
         """
         safe_host_id = validate_safe_identifier(host_id, name="host_id")
         recorded_ip = client_ip.strip() if client_ip and client_ip.strip() else "unknown"
+        self._check_maintenance_locked()
 
         def _op() -> SessionClaimResponse:
+            self._check_maintenance_locked()
             now = self._clock().astimezone(UTC)
             hb_interval, lock_timeout = self._get_timers()
             record = self._read_record_locked()
@@ -409,6 +472,20 @@ class SessionStore:
 
             if record is not None and record.get("is_locked"):
                 raise SessionConflictError("Session is already locked.")
+
+            if record is not None:
+                reserved_host = record.get("reserved_host_id")
+                reserved_until = _parse_utc(record.get("reserved_until"))
+                if (
+                    isinstance(reserved_host, str)
+                    and reserved_host
+                    and reserved_until is not None
+                    and now < reserved_until
+                    and reserved_host != safe_host_id
+                ):
+                    raise SessionConflictError(
+                        "Session handoff is reserved for another promoted Host."
+                    )
 
             next_epoch = _extract_record_epoch(record) + 1
             minted = self._token_service.mint_token(safe_host_id, now=now, epoch=next_epoch)
@@ -692,20 +769,78 @@ class SessionStore:
 
         return await self._run_locked(_op)
 
+    async def reserve_handoff(
+        self,
+        target_host_id: str,
+        *,
+        ttl_seconds: float = 30.0,
+    ) -> None:
+        """Atomically reserve the next unlocked lease claim exclusively for ``target_host_id``."""
+        safe_target = validate_safe_identifier(target_host_id, name="target_host_id")
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive.")
+
+        def _op() -> None:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, _ = self._reset_if_expired_locked(record, now)
+            until_iso = (now + timedelta(seconds=ttl_seconds)).isoformat()
+            if record is None:
+                self._write_record_locked(
+                    _unlocked_record(
+                        host_epoch=0,
+                        reserved_host_id=safe_target,
+                        reserved_until=until_iso,
+                    )
+                )
+            else:
+                updated = dict(record)
+                updated["reserved_host_id"] = safe_target
+                updated["reserved_until"] = until_iso
+                self._write_record_locked(updated)
+
+        await self._run_locked(_op)
+
+    async def clear_reservation(self) -> None:
+        """Clear any pending handoff reservation atomically."""
+        if not self._meta_dir.exists():
+            return
+
+        def _op() -> None:
+            record = self._read_record_locked()
+            if record is None:
+                return
+            if "reserved_host_id" in record or "reserved_until" in record:
+                updated = dict(record)
+                updated.pop("reserved_host_id", None)
+                updated.pop("reserved_until", None)
+                self._write_record_locked(updated)
+
+        await self._run_locked(_op)
+
     async def force_release(
         self,
         reason: str = "admin",
         *,
         expected_epoch: int | None = None,
         expected_host_id: str | None = None,
+        reserve_for_host_id: str | None = None,
+        reserve_ttl_seconds: float = 30.0,
     ) -> int:
         """Forcefully unlock any active Lease Lock while preserving ``host_epoch``.
 
         When ``expected_epoch`` and/or ``expected_host_id`` are supplied, the release
         is a no-op returning the current epoch if the active session does not match.
+        When ``reserve_for_host_id`` is supplied, atomically sets the handoff
+        reservation in the same lock hold so no peer can snipe the unlocked window.
         """
         if expected_epoch is not None:
             _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        safe_reserve = (
+            validate_safe_identifier(reserve_for_host_id, name="reserve_for_host_id")
+            if reserve_for_host_id is not None
+            else None
+        )
         safe_reason = sanitize_terminal_text(str(reason), allow_newlines=False)[:128] or "admin"
 
         def _op() -> int:
@@ -726,7 +861,18 @@ class SessionStore:
                     current_epoch,
                     safe_reason,
                 )
-                self._write_record_locked(_unlocked_record(host_epoch=current_epoch))
+                until_iso = (
+                    (now + timedelta(seconds=max(1.0, reserve_ttl_seconds))).isoformat()
+                    if safe_reserve is not None
+                    else None
+                )
+                self._write_record_locked(
+                    _unlocked_record(
+                        host_epoch=current_epoch,
+                        reserved_host_id=safe_reserve,
+                        reserved_until=until_iso,
+                    )
+                )
             return current_epoch
 
         return await self._run_locked(_op)
@@ -883,6 +1029,7 @@ class SessionStore:
 
 
 __all__ = [
+    "AdminMaintenanceError",
     "EpochStaleError",
     "SessionConflictError",
     "SessionError",

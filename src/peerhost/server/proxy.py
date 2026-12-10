@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import math
+import secrets
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -246,28 +247,29 @@ class SlotAllocator:
         if existing is not None:
             return existing
 
-        preferred_offset = epoch % self._pool_size
-        for step in range(self._pool_size):
-            port = self._base_port + ((preferred_offset + step) % self._pool_size)
-            if port in self._port_to_slot:
-                continue
-            address = f"{self._bind_host}:{port}"
-            validate_loopback_address(address)
-            slot = AllocatedSlot(
-                slot_name=slot_name,
-                host_id=host_id,
-                epoch=epoch,
-                port=port,
-                address=address,
+        free_ports = [
+            self._base_port + step
+            for step in range(self._pool_size)
+            if (self._base_port + step) not in self._port_to_slot
+        ]
+        if not free_ports:
+            raise SlotExhaustedError(
+                f"All {self._pool_size} loopback proxy slots "
+                f"({self._base_port}..{self._base_port + self._pool_size - 1}) are occupied."
             )
-            self._port_to_slot[port] = slot
-            self._name_to_slot[slot_name] = slot
-            return slot
-
-        raise SlotExhaustedError(
-            f"All {self._pool_size} loopback proxy slots "
-            f"({self._base_port}..{self._base_port + self._pool_size - 1}) are occupied."
+        port = secrets.choice(free_ports)
+        address = f"{self._bind_host}:{port}"
+        validate_loopback_address(address)
+        slot = AllocatedSlot(
+            slot_name=slot_name,
+            host_id=host_id,
+            epoch=epoch,
+            port=port,
+            address=address,
         )
+        self._port_to_slot[port] = slot
+        self._name_to_slot[slot_name] = slot
+        return slot
 
     def release(self, slot_name: str) -> AllocatedSlot | None:
         """Release an allocated slot by name and return it, or ``None`` if absent."""

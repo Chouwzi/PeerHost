@@ -29,6 +29,11 @@ from peerhost.server.config import ProxyNetwork, ServerSettings
 from peerhost.server.distribution import ClientDistributionStore
 from peerhost.server.election import StandbyElection
 from peerhost.server.event_bus import EventBus
+from peerhost.server.peer_registry import (
+    AuthPrincipal,
+    PeerRegistryStore,
+    is_peer_token_format,
+)
 from peerhost.server.proxy import ProxyPort
 from peerhost.server.rate_limit import RateLimiter
 from peerhost.server.session_store import (
@@ -159,6 +164,11 @@ def get_telemetry(request: Request) -> TelemetryCollector:
 def get_console_rate_limiter(request: Request) -> RateLimiter:
     """Return the dedicated admin console command :class:`RateLimiter` (15 req / 60s)."""
     return cast(RateLimiter, _state_attr(request, "console_rate_limiter"))
+
+
+def get_peer_registry(request: Request) -> PeerRegistryStore:
+    """Return the bound :class:`PeerRegistryStore` instance."""
+    return cast(PeerRegistryStore, _state_attr(request, "peer_registry"))
 
 
 def _parse_ip(raw: str) -> IPAddress | None:
@@ -398,24 +408,66 @@ def require_bearer_token(
     return token
 
 
-def require_api_key(
+async def resolve_api_key_principal(
+    x_api_key: str | None,
+    settings: ServerSettings,
+    peer_registry: PeerRegistryStore | None,
+) -> AuthPrincipal | None:
+    """Resolve an ``X-API-Key`` header into an :class:`AuthPrincipal` (per-peer or legacy)."""
+    if is_peer_token_format(x_api_key):
+        if peer_registry is None:
+            return None
+        return await peer_registry.authenticate_token(x_api_key)
+    if not settings.require_api_key and not settings.api_key:
+        return AuthPrincipal(peer_id=None, role="host", is_legacy=True)
+    if settings.legacy_api_key_role == "disabled":
+        return None
+    if settings.api_key and TokenService.verify_api_key(x_api_key, settings.api_key):
+        return AuthPrincipal(
+            peer_id=None,
+            role=settings.legacy_api_key_role,
+            is_legacy=True,
+        )
+    return None
+
+
+async def require_api_key(
     settings: Annotated[ServerSettings, Depends(get_settings)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
     x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
-) -> None:
-    """Enforce ``X-API-Key`` when ``require_api_key`` is enabled or an API key is configured."""
-    if not settings.require_api_key and not settings.api_key:
-        return
+) -> AuthPrincipal:
+    """Enforce ``X-API-Key`` (per-peer ``phk_`` token or legacy key) and return principal."""
+    if (
+        not settings.require_api_key
+        and not settings.api_key
+        and not is_peer_token_format(x_api_key)
+    ):
+        return AuthPrincipal(peer_id=None, role="host", is_legacy=True)
     allowed, retry_after = auth_failure_limiter.check(f"auth_failure:{client_ip}")
     if not allowed:
         raise_rate_limited(retry_after)
-    if not TokenService.verify_api_key(x_api_key, settings.api_key):
+    principal = await resolve_api_key_principal(x_api_key, settings, peer_registry)
+    if principal is None:
         record_auth_failure(auth_failure_limiter, client_ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key.",
         )
+    return principal
+
+
+async def require_host_api_key(
+    principal: Annotated[AuthPrincipal, Depends(require_api_key)],
+) -> AuthPrincipal:
+    """Require an authenticated caller with ``host`` RBAC role (F-01)."""
+    if principal.role != "host":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Authenticated peer does not have 'host' privileges.",
+        )
+    return principal
 
 
 def decode_and_check_revoked_bearer(
@@ -483,12 +535,15 @@ async def require_read_auth(
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
     x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
-) -> None:
-    """Authorize read routes via ``X-API-Key`` or active Bearer JWT unless anonymous."""
+) -> AuthPrincipal | None:
+    """Authorize read routes via per-peer/legacy ``X-API-Key`` or active Bearer JWT."""
     if settings.allow_anonymous_read:
-        return
+        if is_peer_token_format(x_api_key):
+            return await peer_registry.authenticate_token(x_api_key)
+        return None
 
     revoked_jti: str | None = None
     token = extract_bearer_token(authorization)
@@ -501,8 +556,10 @@ async def require_read_auth(
             jti_allowed, _ = auth_failure_limiter.check(f"revoked_jti:{verified.jti}")
             if jti_allowed:
                 try:
-                    await session_store.verify_active_host(token, verified=verified)
-                    return
+                    active_subject = await session_store.verify_active_host(
+                        token, verified=verified
+                    )
+                    return AuthPrincipal(peer_id=active_subject, role="host", is_legacy=False)
                 except (SessionUnauthorizedError, EpochStaleError):
                     revoked_jti = verified.jti
             else:
@@ -512,8 +569,20 @@ async def require_read_auth(
     if not ip_allowed:
         raise_rate_limited(ip_retry)
 
-    if settings.api_key and TokenService.verify_api_key(x_api_key, settings.api_key):
-        return
+    if is_peer_token_format(x_api_key):
+        principal = await peer_registry.authenticate_token(x_api_key)
+        if principal is not None:
+            return principal
+    elif (
+        settings.legacy_api_key_role != "disabled"
+        and settings.api_key
+        and TokenService.verify_api_key(x_api_key, settings.api_key)
+    ):
+        return AuthPrincipal(
+            peer_id=None,
+            role=settings.legacy_api_key_role,
+            is_legacy=True,
+        )
 
     record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=revoked_jti)
     raise HTTPException(

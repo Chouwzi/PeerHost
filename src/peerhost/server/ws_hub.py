@@ -43,6 +43,12 @@ from pydantic import ValidationError
 
 from peerhost.server.auth import TokenService, VerifiedToken
 from peerhost.server.election import StandbyElection
+from peerhost.server.peer_registry import (
+    AuthPrincipal,
+    PeerRegistryStore,
+    PeerRole,
+    is_peer_token_format,
+)
 from peerhost.server.proxy import (
     DEFAULT_LIMBO_SERVER,
     AllocatedSlot,
@@ -228,6 +234,7 @@ class _PeerConnection:
     session_jti: str | None
     last_pong_at: float
     queue: asyncio.Queue[dict[str, Any]]
+    auth_role: PeerRole = "host"
     ping_seq: int = 0
     pending_pings: dict[int, float] = field(default_factory=dict)
     inbound_timestamps: deque[float] = field(default_factory=deque)
@@ -262,6 +269,8 @@ class WsHub:
         slot_allocator: SlotAllocator | None = None,
         api_key: str = "",
         require_api_key: bool = True,
+        peer_registry: PeerRegistryStore | None = None,
+        legacy_api_key_role: Literal["host", "participant", "disabled"] = "host",
         auth_failure_limiter: RateLimiter | None = None,
         get_head_rev: Callable[[], int] | None = None,
         limbo_server: str = DEFAULT_LIMBO_SERVER,
@@ -316,6 +325,8 @@ class WsHub:
         self._slot_allocator = slot_allocator if slot_allocator is not None else SlotAllocator()
         self._api_key = api_key
         self._require_api_key = require_api_key
+        self._peer_registry = peer_registry
+        self._legacy_api_key_role = legacy_api_key_role
         self._auth_failure_limiter = auth_failure_limiter
         self._get_head_rev_cb = get_head_rev
         self._limbo_server = validate_safe_identifier(limbo_server, name="limbo_server")
@@ -390,6 +401,30 @@ class WsHub:
     def is_connected(self, host_id: str) -> bool:
         """Return ``True`` if ``host_id`` currently holds an active authenticated WS socket."""
         return host_id in self._connections
+
+    async def disconnect_peer(
+        self,
+        host_id: str,
+        *,
+        code: int = 4403,
+        reason: str = "Peer disconnected by administrator.",
+    ) -> bool:
+        """Immediately disconnect, unregister, and close an active peer WebSocket (F-01/F-16)."""
+        timer = self._disconnect_timers.pop(host_id, None)
+        if timer is not None and not timer.done():
+            timer.cancel()
+        conn = self._connections.pop(host_id, None)
+        self._election.remove_peer(host_id)
+        if conn is None:
+            return False
+        conn.replaced = True
+        conn.closing = True
+        conn.is_host = False
+        conn.host_epoch = None
+        conn.session_jti = None
+        self._fail_pending_futures_for_peer(host_id, reason=reason)
+        await _safe_close(conn.websocket, code=code, reason=reason)
+        return True
 
     def demote_host(
         self,
@@ -816,13 +851,42 @@ class WsHub:
             )
             return None
 
-        # Verify shared API key via constant-time comparison when required/configured.
-        if self._require_api_key or self._api_key:
-            header_key = websocket.headers.get(API_KEY_HEADER.lower()) or websocket.headers.get(
-                API_KEY_HEADER
+        # Verify per-peer token (phk_<id>.<secret>) or legacy shared API key (F-01).
+        auth_principal = AuthPrincipal(peer_id=None, role="host", is_legacy=True)
+        header_key = websocket.headers.get(API_KEY_HEADER.lower()) or websocket.headers.get(
+            API_KEY_HEADER
+        )
+        supplied_key = auth_msg.api_key if auth_msg.api_key is not None else header_key
+        if is_peer_token_format(supplied_key):
+            resolved_principal = (
+                await self._peer_registry.authenticate_token(supplied_key)
+                if self._peer_registry is not None
+                else None
             )
-            supplied_key = auth_msg.api_key if auth_msg.api_key is not None else header_key
-            if not TokenService.verify_api_key(supplied_key, self._api_key):
+            if resolved_principal is None:
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Invalid or revoked peer token.",
+                )
+                return None
+            if (
+                resolved_principal.peer_id is not None
+                and auth_msg.host_id != resolved_principal.peer_id
+            ):
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=4403,
+                    reason="host_id does not match authenticated peer_id.",
+                )
+                return None
+            auth_principal = resolved_principal
+        elif self._require_api_key or self._api_key:
+            if self._legacy_api_key_role == "disabled" or not TokenService.verify_api_key(
+                supplied_key, self._api_key
+            ):
                 self._record_auth_failure(client_ip)
                 await _safe_close(
                     websocket,
@@ -830,10 +894,23 @@ class WsHub:
                     reason="Invalid API key.",
                 )
                 return None
+            auth_principal = AuthPrincipal(
+                peer_id=None,
+                role=self._legacy_api_key_role,
+                is_legacy=True,
+            )
 
         # Decode and pre-check revoked_jti before acquiring _auth_lock / SessionStore lock (SEC-30).
         decoded_token: VerifiedToken | None = None
         if auth_msg.session_token is not None:
+            if auth_principal.role != "host":
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=4403,
+                    reason="Participant role cannot authenticate as Host.",
+                )
+                return None
             try:
                 decoded_token = self._session_store.decode_token(auth_msg.session_token)
             except SessionUnauthorizedError:
@@ -982,16 +1059,20 @@ class WsHub:
                         session_jti=session_jti if is_verified_host else None,
                         last_pong_at=now,
                         queue=asyncio.Queue(maxsize=self._outbound_queue_size),
+                        auth_role=auth_principal.role,
                         postauth_counted=True,
                     )
                     self._connections[conn.host_id] = conn
                     self._postauth_by_ip[client_ip] = self._postauth_by_ip.get(client_ip, 0) + 1
+                    can_host = auth_principal.role == "host"
                     self._election.register_peer(
                         conn.host_id,
-                        opt_in_host=auth_msg.opt_in_host,
-                        java_ready=auth_msg.java_ready,
+                        opt_in_host=auth_msg.opt_in_host if can_host else False,
+                        java_ready=auth_msg.java_ready if can_host else False,
                         standby_mode=(
-                            auth_msg.standby_mode if auth_msg.standby_mode is not None else "off"
+                            (auth_msg.standby_mode if auth_msg.standby_mode is not None else "off")
+                            if can_host
+                            else "off"
                         ),
                     )
 
@@ -1252,10 +1333,17 @@ class WsHub:
                 self._handle_pong(conn, pong, now)
             elif frame_type == "metrics":
                 metrics_msg = WsMetricsMessage.model_validate(data)
+                effective_metrics = (
+                    metrics_msg.metrics
+                    if conn.auth_role == "host"
+                    else metrics_msg.metrics.model_copy(
+                        update={"opt_in_host": False, "standby_mode": "off"}
+                    )
+                )
                 self._election.update_peer_metrics(
                     conn.host_id,
-                    metrics_msg.metrics,
-                    standby_mode=metrics_msg.metrics.standby_mode,
+                    effective_metrics,
+                    standby_mode=effective_metrics.standby_mode,
                 )
                 if (
                     conn.last_metrics_publish_at is None
@@ -1570,22 +1658,25 @@ class WsHub:
             ):
                 return False
 
+            head_rev = self._get_head_rev()
+            now = self._clock()
+            promoted_id = self._pick_connected_candidate(
+                exclude_host_id=host_id, head_rev=head_rev, now=now
+            )
+
             released_epoch = await self._session_store.force_release(
                 reason,
                 expected_epoch=epoch,
                 expected_host_id=host_id,
+                reserve_for_host_id=promoted_id,
+                reserve_ttl_seconds=self._promote_timeout_seconds + 10.0,
             )
             if released_epoch != epoch:
                 return False
 
             self.demote_host(host_id, expected_epoch=epoch)
-            now = self._clock()
             self._election.record_cooldown(host_id, self._failover_cooldown_seconds, now=now)
 
-            head_rev = self._get_head_rev()
-            promoted_id = self._pick_connected_candidate(
-                exclude_host_id=host_id, head_rev=head_rev, now=now
-            )
             if promoted_id is not None:
                 next_epoch_hint = released_epoch + 1
                 promote_payload: dict[str, Any] = {
@@ -1889,6 +1980,10 @@ class WsHub:
                     raise HandoffConflictError(
                         f"Target host {resolved_target!r} is not connected on control WebSocket."
                     )
+                if self._connections[resolved_target].auth_role != "host":
+                    raise HandoffConflictError(
+                        f"Target peer {resolved_target!r} does not have 'host' privileges."
+                    )
                 # SEC-30: Refuse explicit handoff to a peer with opt_in_host=False.
                 ranked_entries = self._election.rank(
                     source_host_id, head_rev, now=self._clock()
@@ -2031,12 +2126,15 @@ class WsHub:
             # SEC-01: Derive target_rev strictly from server head_rev, never client flush_ack.rev.
             target_rev = self._get_head_rev()
 
-            # Demote source Host BEFORE promoting target Host (prevents dual-active Hosts).
+            # Demote source Host BEFORE promoting target Host (prevents dual-active Hosts)
+            # and atomically reserve the unlocked window for resolved_target (F-01 / F-16).
             await self.release_host_slot(source_host_id, source_epoch)
             await self._session_store.force_release(
                 "handoff_flush_complete",
                 expected_epoch=source_epoch,
                 expected_host_id=source_host_id,
+                reserve_for_host_id=resolved_target,
+                reserve_ttl_seconds=self._promote_timeout_seconds + 10.0,
             )
             self.demote_host(source_host_id, expected_epoch=source_epoch)
 

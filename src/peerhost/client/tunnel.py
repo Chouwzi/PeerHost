@@ -30,7 +30,7 @@ import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 import anyio
@@ -393,7 +393,7 @@ def render_frpc_toml(
     epoch: int,
     slot_port: int,
     local_port: int = 25565,
-    trusted_ca_file: str | Path | None = None,
+    trusted_ca_file: str | PurePath | None = None,
 ) -> str:
     """Render a strict, injection-guarded TLS-enforced ``frpc`` TOML configuration."""
     server_host, server_port = _parse_tunnel_server_addr(server_addr, name="server_addr")
@@ -403,7 +403,11 @@ def render_frpc_toml(
     safe_local_port = _validate_port(local_port, label="local_port")
     tls_ca_line = ""
     if trusted_ca_file is not None:
-        ca_raw = str(trusted_ca_file).strip()
+        ca_raw = (
+            trusted_ca_file.as_posix().strip()
+            if isinstance(trusted_ca_file, PurePath)
+            else str(trusted_ca_file).strip()
+        )
         if ca_raw:
             validated_ca = _validate_frpc_scalar(ca_raw, name="trusted_ca_file")
             tls_ca_line = f'transport.tls.trustedCaFile = "{validated_ca}"\n'
@@ -533,7 +537,7 @@ class ClientTunnelManager:
         server_addr: str = "",
         auth_token: str = "",
         rathole_remote_public_key: str = "",
-        trusted_ca_file: str | Path | None = None,
+        trusted_ca_file: str | PurePath | None = None,
         host_id: str = "host",
         epoch: int = 0,
         slot_port: int | None = None,
@@ -571,7 +575,11 @@ class ClientTunnelManager:
             raise ValueError("rathole_remote_public_key must not contain control characters.")
         self._trusted_ca_file: Path | None = None
         if trusted_ca_file is not None:
-            ca_str = str(trusted_ca_file).strip()
+            ca_str = (
+                trusted_ca_file.as_posix().strip()
+                if isinstance(trusted_ca_file, PurePath)
+                else str(trusted_ca_file).strip()
+            )
             if ca_str:
                 _validate_frpc_scalar(ca_str, name="trusted_ca_file")
                 self._trusted_ca_file = Path(ca_str)

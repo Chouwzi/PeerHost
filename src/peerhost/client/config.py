@@ -10,7 +10,7 @@ import os
 import re
 import socket
 from collections.abc import Mapping
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -405,8 +405,8 @@ class ClientSettings(BaseSettings):
     def _validate_frp_tls_trusted_ca_file(cls, value: Any) -> str:
         if value is None:
             return ""
-        if isinstance(value, Path):
-            value = str(value)
+        if isinstance(value, PurePath):
+            value = value.as_posix()
         if not isinstance(value, str):
             raise ValueError("frp_tls_trusted_ca_file must be a string path.")
         cleaned = value.strip()
@@ -505,6 +505,20 @@ class ClientSettings(BaseSettings):
                 "tunnel_origincert_file",
                 _anchor_unresolved(self.tunnel_origincert_file),
             )
+        if self.frp_tls_trusted_ca_file:
+            anchored_ca = _anchor_unresolved(Path(self.frp_tls_trusted_ca_file))
+            resolved_ca = anchored_ca.resolve()
+            if (
+                anchored_ca == resolved_watch
+                or anchored_ca.is_relative_to(resolved_watch)
+                or resolved_ca == resolved_watch
+                or resolved_ca.is_relative_to(resolved_watch)
+            ):
+                raise ValueError(
+                    "frp_tls_trusted_ca_file must be stored strictly outside watch_dir "
+                    f"(got {anchored_ca})."
+                )
+            object.__setattr__(self, "frp_tls_trusted_ca_file", anchored_ca.as_posix())
         return self
 
     @property

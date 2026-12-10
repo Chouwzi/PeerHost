@@ -23,6 +23,14 @@ deploy/picolimbo.toml
 deploy/rathole-server.toml
 deploy/rathole-client.toml
 deploy/frps.toml
+deploy/Caddyfile
+deploy/docker-compose.generated.yml
+deploy/certs/
+deploy/secrets/
+deploy/runtime/
+deploy/generated/
+deploy/peerhost-coordinator.service
+deploy/run-coordinator.sh
 
 # Databases
 *.db

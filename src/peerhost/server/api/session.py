@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from peerhost.server.api.deps import (
@@ -21,7 +21,9 @@ from peerhost.server.api.deps import (
     get_settings,
     get_snapshot_store,
     get_ws_hub,
+    parse_json_model,
     parse_optional_epoch_header,
+    parse_optional_json_model,
     raise_rate_limited,
     record_auth_failure,
     record_recent_event,
@@ -76,7 +78,6 @@ router = APIRouter(tags=["session"])
     ],
 )
 async def claim_session(
-    payload: SessionCreate,
     request: Request,
     response: Response,
     client_ip: Annotated[str, Depends(get_client_ip)],
@@ -86,6 +87,7 @@ async def claim_session(
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
 ) -> SessionClaimResponse:
     """Atomically claim the exclusive Host Lease Lock for the World."""
+    payload = await parse_json_model(request, SessionCreate)
     try:
         result = await session_store.claim(payload.host_id, client_ip)
     except SessionConflictError as exc:
@@ -176,21 +178,22 @@ async def heartbeat_session(
     response_model=HandoffStateResponse,
 )
 async def initiate_session_handoff(
+    request: Request,
     token: Annotated[str, Depends(require_bearer_token)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
-    payload: Annotated[HandoffRequest | None, Body()] = None,
     header_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> HandoffStateResponse | JSONResponse:
     """Initiate a coordinated zero-data-loss Lease Lock handoff as the active Host."""
-    req = payload if payload is not None else HandoffRequest()
     verified = decode_and_check_revoked_bearer(
         token, session_store, auth_failure_limiter, client_ip
     )
     enforce_jti_rate_limit(rate_limiter, "session_handoff", verified.jti)
+    payload = await parse_optional_json_model(request, HandoffRequest)
+    req = payload if payload is not None else HandoffRequest()
 
     if (
         header_epoch is not None

@@ -36,7 +36,6 @@ from typing import Annotated, Any, NoReturn
 import anyio
 from fastapi import (
     APIRouter,
-    Body,
     Depends,
     Header,
     HTTPException,
@@ -99,6 +98,9 @@ from peerhost.server.api.deps import (
     get_ws_hub,
     is_https_request,
     iter_binary_io_chunks,
+    parse_json_dict,
+    parse_json_model,
+    parse_optional_json_model,
     prepend_first_chunk,
     record_recent_event,
     stream_fd_response,
@@ -1516,7 +1518,6 @@ async def _subscribe_admin_events(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/auth/login", status_code=status.HTTP_200_OK)
 async def admin_login(
-    payload: AdminLoginRequest,
     request: Request,
     response: Response,
     admin_auth: Annotated[AdminAuthService, Depends(_require_login_guards)],
@@ -1525,6 +1526,16 @@ async def admin_login(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Verify ``PEERHOST_ADMIN_KEY`` and issue an HttpOnly ``ph_admin`` cookie session."""
+    # F-06: Reject rate-limited login floods before parsing request body.
+    allowed, retry_after = admin_auth.login_limiter.check(f"admin_login:{client_ip}")
+    if not allowed:
+        raise AdminApiError(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many admin login attempts. Please wait before retrying.",
+            code="RATE_LIMITED",
+            headers={"Retry-After": str(retry_after)},
+        )
+    payload = await parse_json_model(request, AdminLoginRequest)
     try:
         minted = admin_auth.login(payload.admin_key, client_ip=client_ip)
     except AdminDisabledError as exc:
@@ -1787,13 +1798,14 @@ async def admin_failover(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/failover/handoff", status_code=status.HTTP_200_OK)
 async def admin_trigger_handoff(
-    payload: AdminHandoffRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Trigger a coordinated zero-data-loss Host handoff as the VPS administrator."""
+    payload = await parse_json_model(request, AdminHandoffRequest, allow_empty=True)
     target_label = payload.target_host_id or "auto"
     try:
         state = await ws_hub.initiate_handoff(
@@ -1846,9 +1858,9 @@ async def admin_release_lock(
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminReleaseLockRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Force-release the active Host Lease Lock and bump ``host_epoch`` to fence the old Host."""
+    payload = await parse_optional_json_model(request, AdminReleaseLockRequest)
     reason = (payload.reason if payload is not None else "") or "admin"
     prev = await session_store.get_active_session_detail()
     was_locked = bool(prev["is_locked"])
@@ -1972,9 +1984,9 @@ async def admin_trigger_snapshot(
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminTriggerSnapshotRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Request an immediate snapshot from the active WS Host, or commit one when unlocked."""
+    payload = await parse_optional_json_model(request, AdminTriggerSnapshotRequest)
     note = payload.note if payload is not None else ""
     detail = await session_store.get_active_session_detail()
     raw_host = detail["host_id"]
@@ -2048,13 +2060,14 @@ async def admin_trigger_snapshot(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/snapshots/gc", status_code=status.HTTP_200_OK)
 async def admin_run_snapshot_gc(
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminGcRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Preview (``dry_run=true``) or reclaim unreferenced orphan CAS blobs."""
+    payload = await parse_optional_json_model(request, AdminGcRequest)
     req = payload if payload is not None else AdminGcRequest()
     if not math.isfinite(req.grace_seconds) or req.grace_seconds < 0:
         raise AdminApiError(
@@ -2142,7 +2155,6 @@ async def admin_diff_snapshots(
 )
 async def admin_rollback_snapshot(
     rev: Annotated[int, PathParam(ge=1, le=MAX_SQLITE_INT64)],
-    payload: AdminRollbackSnapshotRequest,
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
@@ -2153,6 +2165,7 @@ async def admin_rollback_snapshot(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Non-destructively commit ``head_rev + 1`` restoring Snapshot ``rev``."""
+    payload = await parse_json_model(request, AdminRollbackSnapshotRequest)
     if payload.confirm_rev != rev:
         raise AdminApiError(
             status.HTTP_400_BAD_REQUEST,
@@ -2429,7 +2442,6 @@ async def admin_get_file_content(
 @router.put(f"{ROUTE_ADMIN_API_PREFIX}/files/content", status_code=status.HTTP_200_OK)
 async def admin_save_file_content(
     request: Request,
-    payload: AdminSaveFileContentRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
@@ -2438,6 +2450,7 @@ async def admin_save_file_content(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Validate and atomically save an inline UTF-8 text file (blocks ``rcon.password``)."""
+    payload = await parse_json_model(request, AdminSaveFileContentRequest)
     try:
         res = await anyio.to_thread.run_sync(
             lambda: admin_files.write_text_file(
@@ -2480,7 +2493,6 @@ async def admin_save_file_content(
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/mkdir", status_code=status.HTTP_201_CREATED)
 async def admin_mkdir(
     request: Request,
-    payload: AdminMkdirRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
@@ -2489,6 +2501,7 @@ async def admin_mkdir(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
     """Create a directory inside ``world_dir`` after containment and symlink checks."""
+    payload = await parse_json_model(request, AdminMkdirRequest)
     try:
         created = await anyio.to_thread.run_sync(admin_files.mkdir, payload.path)
     except AdminFileError as exc:
@@ -2517,7 +2530,6 @@ async def admin_mkdir(
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/rename", status_code=status.HTTP_200_OK)
 async def admin_rename_file(
     request: Request,
-    payload: AdminRenameOrMoveRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
@@ -2526,6 +2538,7 @@ async def admin_rename_file(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
     """Rename a file or directory enforcing hard-deny & executable policy on both ends."""
+    payload = await parse_json_model(request, AdminRenameOrMoveRequest)
     try:
         src, dst = await anyio.to_thread.run_sync(
             lambda: admin_files.rename_path(
@@ -2559,7 +2572,6 @@ async def admin_rename_file(
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/move", status_code=status.HTTP_200_OK)
 async def admin_move_file(
     request: Request,
-    payload: AdminRenameOrMoveRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
@@ -2568,6 +2580,7 @@ async def admin_move_file(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
     """Move a file or directory enforcing hard-deny & executable policy on both ends."""
+    payload = await parse_json_model(request, AdminRenameOrMoveRequest)
     try:
         src, dst = await anyio.to_thread.run_sync(
             lambda: admin_files.move_path(
@@ -2696,13 +2709,14 @@ async def admin_download_file(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/upload/init", status_code=status.HTTP_201_CREATED)
 async def admin_upload_init(
-    payload: AdminUploadInitRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Initialize a chunked ``application/octet-stream`` upload session."""
+    payload = await parse_json_model(request, AdminUploadInitRequest)
     try:
         res = await anyio.to_thread.run_sync(
             lambda: admin_files.init_upload(
@@ -2811,7 +2825,6 @@ async def admin_upload_chunk(
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete", status_code=status.HTTP_200_OK)
 async def admin_upload_complete(
     request: Request,
-    payload: AdminUploadCompleteRequest,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
@@ -2820,6 +2833,7 @@ async def admin_upload_complete(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Assemble and atomically commit a pending chunked upload session."""
+    payload = await parse_json_model(request, AdminUploadCompleteRequest)
     try:
         res = await anyio.to_thread.run_sync(
             lambda: admin_files.complete_upload(
@@ -3017,9 +3031,9 @@ async def admin_toggle_addon(
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminToggleAddonRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Toggle an addon between ``.jar`` and ``.jar.disabled`` (``409`` on collision)."""
+    payload = await parse_optional_json_model(request, AdminToggleAddonRequest)
     valid_kind = _parse_addon_kind(kind)
     desired = payload.enabled if payload is not None else None
     try:
@@ -3147,14 +3161,15 @@ async def admin_list_live_players(
 )
 async def admin_move_player_to_limbo(
     player_id: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     proxy: Annotated[ProxyPort, Depends(get_proxy)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminLivePlayerActionRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Transfer a live connected player to the fallback Limbo server via Game Proxy."""
+    payload = await parse_optional_json_model(request, AdminLivePlayerActionRequest)
     try:
         safe_id = validate_safe_identifier(player_id, name="player_id")
     except ValueError as exc:
@@ -3200,13 +3215,14 @@ async def admin_move_player_to_limbo(
 )
 async def admin_kick_player(
     player_id: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     proxy: Annotated[ProxyPort, Depends(get_proxy)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminLivePlayerActionRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Disconnect a live connected player via Game Proxy ``disconnect_player``."""
+    payload = await parse_optional_json_model(request, AdminLivePlayerActionRequest)
     try:
         safe_id = validate_safe_identifier(player_id, name="player_id")
     except ValueError as exc:
@@ -3282,7 +3298,6 @@ async def admin_get_player_list(
 async def admin_add_player_list_entry(
     list_name: str,
     request: Request,
-    raw_body: Annotated[dict[str, Any], Body()],
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     proxy: Annotated[ProxyPort, Depends(get_proxy)],
@@ -3294,6 +3309,7 @@ async def admin_add_player_list_entry(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Validate and add/update one entry in a Minecraft player list."""
+    raw_body = await parse_json_dict(request)
     typed_name = _parse_player_list_name(list_name)
     model_cls: type[BaseModel]
     if typed_name == "whitelist":
@@ -3425,7 +3441,6 @@ async def admin_get_settings(
 
 @router.patch(f"{ROUTE_ADMIN_API_PREFIX}/settings", status_code=status.HTTP_200_OK)
 async def admin_patch_settings(
-    payload: AdminSettingsPatchRequest,
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
@@ -3433,10 +3448,12 @@ async def admin_patch_settings(
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Validate, apply, and persist strictly allowlisted non-secret settings overrides."""
+    payload = await parse_json_model(request, AdminSettingsPatchRequest)
     patch: dict[str, Any] = {}
     for key in payload.model_fields_set:
         val = getattr(payload, key)
@@ -3515,6 +3532,9 @@ async def admin_patch_settings(
     request.app.state.settings = updated
 
     changed_keys = ",".join(sorted(patch))
+    _publish_resync_required(
+        request, event_bus, reason="admin_settings_update", target=changed_keys
+    )
     await _audit(
         audit_log,
         action="settings.update",
@@ -3532,7 +3552,7 @@ async def admin_patch_settings(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/console/command", status_code=status.HTTP_200_OK)
 async def admin_console_command(
-    payload: AdminConsoleCommandRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
@@ -3557,6 +3577,7 @@ async def admin_console_command(
             code="RATE_LIMITED",
             headers={"Retry-After": str(retry_after)},
         )
+    payload = await parse_json_model(request, AdminConsoleCommandRequest)
 
     try:
         clean_cmd = validate_console_command(payload.command, max_bytes=512)

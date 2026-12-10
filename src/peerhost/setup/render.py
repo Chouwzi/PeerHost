@@ -309,6 +309,7 @@ def render_caddyfile(plan: SetupPlan) -> str:
         "    admin off\n"
         "}\n\n"
         f"{plan.public_api_host} {{\n"
+        '    header Strict-Transport-Security "max-age=31536000; includeSubDomains"\n'
         "    encode zstd gzip\n"
         f"    reverse_proxy 127.0.0.1:{plan.coordinator_port} {{\n"
         "        flush_interval -1\n"

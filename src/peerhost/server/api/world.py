@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import hashlib
@@ -39,6 +40,7 @@ from peerhost.server.api.deps import (
     extract_bearer_token,
     extract_client_ip,
     get_auth_failure_limiter,
+    get_blob_fetch_semaphore,
     get_client_ip,
     get_event_bus,
     get_rate_limiter,
@@ -47,6 +49,7 @@ from peerhost.server.api.deps import (
     get_snapshot_store,
     get_world_store,
     get_ws_hub,
+    parse_json_model,
     parse_optional_epoch_header,
     prepend_first_chunk,
     record_auth_failure,
@@ -592,7 +595,7 @@ async def get_world_manifest(
     response_model=BlobsMissingResponse,
 )
 async def find_missing_blobs(
-    payload: BlobsMissingRequest,
+    request: Request,
     host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
@@ -601,6 +604,7 @@ async def find_missing_blobs(
     """Return which lowercase 64-hex BLAKE3 digests are absent from the CAS store."""
     _, verified = host_session
     enforce_jti_batch_rate_limit(rate_limiter, settings, "blob_batch", verified.jti)
+    payload = await parse_json_model(request, BlobsMissingRequest)
     try:
         missing = await snapshot_store.find_missing_blobs(payload.hashes)
     except InvalidBlobHashError as exc:
@@ -698,11 +702,24 @@ async def upload_blob_batch(
     ],
 )
 async def fetch_blob_batch(
-    payload: BlobsFetchRequest,
+    request: Request,
     settings: Annotated[ServerSettings, Depends(get_settings)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    fetch_semaphore: Annotated[asyncio.Semaphore, Depends(get_blob_fetch_semaphore)],
 ) -> StreamingResponse:
     """Stream requested CAS blobs as a framed ``PHB1`` binary batch."""
+    payload = await parse_json_model(request, BlobsFetchRequest)
+    try:
+        await asyncio.wait_for(
+            fetch_semaphore.acquire(),
+            timeout=settings.blob_fetch_acquire_timeout_seconds,
+        )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Too many concurrent blob fetch streams in progress. Please retry.",
+        ) from exc
+
     iterator = snapshot_store.iter_blobs_batch(
         payload.hashes,
         zstd_hashes=payload.zstd_hashes,
@@ -713,10 +730,13 @@ async def fetch_blob_batch(
     except StopAsyncIteration:
         first_chunk = b""
     except (InvalidBlobHashError, BlobFormatError) as exc:
+        fetch_semaphore.release()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except BlobNotFoundError as exc:
+        fetch_semaphore.release()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except BlobTooLargeError as exc:
+        fetch_semaphore.release()
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=str(exc),
@@ -726,10 +746,18 @@ async def fetch_blob_batch(
         if callable(aclose):
             with contextlib.suppress(Exception):
                 await aclose()
+        fetch_semaphore.release()
         raise
 
-    return StreamingResponse(
-        prepend_first_chunk(first_chunk, iterator),
+    async def _guarded_stream() -> AsyncIterator[bytes]:
+        try:
+            async for chunk in prepend_first_chunk(first_chunk, iterator):
+                yield chunk
+        finally:
+            fetch_semaphore.release()
+
+    return BoundedStreamingResponse(
+        _guarded_stream(),
         media_type=BLOB_BATCH_CONTENT_TYPE,
     )
 

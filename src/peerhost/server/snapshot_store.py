@@ -1492,25 +1492,23 @@ class SnapshotStore:
             raise BlobTooLargeError("PHB1 fetch response exceeds max_response_bytes.")
 
         # Pre-verify presence and size bounds before emitting byte 0.
-        def _verify_present_and_bounds() -> tuple[int, int]:
+        def _verify_present_and_bounds() -> int:
             with self._write_lock:
                 conn = self._ensure_open_locked()
                 existing = self._query_existing_blobs_locked(conn, ordered)
                 missing = [h for h in ordered if h not in existing]
                 if missing:
                     raise BlobNotFoundError(f"Blob not found: {missing[0]}.")
-                min_wire = len(header)
                 max_wire = len(header)
                 for h in ordered:
                     sz = existing[h][0]
                     if sz > self._max_blob_bytes:
                         raise BlobTooLargeError(f"Blob {h} exceeds maximum allowed size.")
                     max_wire += _FRAME_HEADER_STRUCT.size + sz
-                    min_wire += _FRAME_HEADER_STRUCT.size + (0 if h in zstd_set else sz)
-                return min_wire, max_wire
+                return max_wire
 
-        min_wire, max_wire = await anyio.to_thread.run_sync(_verify_present_and_bounds)
-        if min_wire > eff_cap:
+        max_wire = await anyio.to_thread.run_sync(_verify_present_and_bounds)
+        if max_wire > eff_cap:
             raise BlobTooLargeError(
                 f"PHB1 fetch response exceeds maximum allowed size ({eff_cap} bytes)."
             )
@@ -1539,25 +1537,7 @@ class SnapshotStore:
             except Phb1FormatError as exc:
                 raise BlobFormatError(str(exc)) from exc
 
-        # When uncompressed total exceeds eff_cap (possible only with zstd_hashes),
-        # pre-encode frames up to eff_cap BEFORE yielding the PHB1 header so an
-        # oversized response still fails cleanly before byte 0.
-        if max_wire > eff_cap:
-            prebuilt: list[bytes] = []
-            emitted = len(header)
-            for digest in ordered:
-                frame = await anyio.to_thread.run_sync(_build_frame, digest, digest in zstd_set)
-                emitted += len(frame)
-                if emitted > eff_cap:
-                    raise BlobTooLargeError(
-                        f"PHB1 fetch response exceeds maximum allowed size ({eff_cap} bytes)."
-                    )
-                prebuilt.append(frame)
-            yield header
-            for frame in prebuilt:
-                yield frame
-            return
-
+        # F-08: Always stream one frame at a time (never buffer up to 64 MiB in RAM).
         yield header
         emitted = len(header)
         for digest in ordered:

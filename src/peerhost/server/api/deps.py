@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import ipaddress
+import json
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, NoReturn, cast
+from typing import Annotated, Any, BinaryIO, NoReturn, TypeVar, cast
 
 import anyio
 from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ValidationError
 from starlette.requests import HTTPConnection
 
 from peerhost.server.admin_auth import AdminAuthService
@@ -246,7 +250,7 @@ def get_client_ip(
     return extract_client_ip(request, settings)
 
 
-def is_https_request(request: Request, settings: ServerSettings) -> bool:
+def is_https_request(request: HTTPConnection, settings: ServerSettings) -> bool:
     """Return ``True`` when the request arrived over HTTPS directly or via a trusted proxy."""
     if request.url.scheme.lower() == "https":
         return True
@@ -730,6 +734,88 @@ def get_telemetry_context_section(key: str, default: Any) -> Any:
     return snap.get(key, default)
 
 
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def get_blob_fetch_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return the bounded ``asyncio.Semaphore`` capping concurrent ``/world/blobs/fetch`` calls."""
+    sem = getattr(request.app.state, "blob_fetch_semaphore", None)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        request.app.state.blob_fetch_semaphore = sem
+    return cast(asyncio.Semaphore, sem)
+
+
+async def parse_json_model(
+    request: Request,
+    model_cls: type[_ModelT],
+    *,
+    allow_empty: bool = False,
+) -> _ModelT:
+    """Read and validate a JSON Pydantic body strictly AFTER auth & rate-limit dependencies.
+
+    Runs JSON decoding and Pydantic validation in a worker thread so malformed or large
+    JSON payloads never block the asyncio event loop (F-06 / DRA-01).
+    """
+    raw = await request.body()
+    if not raw.strip():
+        if allow_empty:
+            return model_cls()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"type": "missing", "loc": ["body"], "msg": "Field required", "input": None}],
+        )
+    try:
+        return await anyio.to_thread.run_sync(model_cls.model_validate_json, raw)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=jsonable_encoder(exc.errors(include_url=False)),
+        ) from exc
+
+
+async def parse_optional_json_model(
+    request: Request,
+    model_cls: type[_ModelT],
+) -> _ModelT | None:
+    """Read and validate an optional JSON body strictly AFTER auth & rate-limit dependencies."""
+    raw = await request.body()
+    if not raw.strip():
+        return None
+    try:
+        return await anyio.to_thread.run_sync(model_cls.model_validate_json, raw)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=jsonable_encoder(exc.errors(include_url=False)),
+        ) from exc
+
+
+async def parse_json_dict(request: Request) -> dict[str, Any]:
+    """Read and validate a JSON object body strictly AFTER auth & rate-limit dependencies."""
+    raw = await request.body()
+    if not raw.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"type": "missing", "loc": ["body"], "msg": "Field required", "input": None}],
+        )
+    try:
+        parsed = await anyio.to_thread.run_sync(json.loads, raw)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"type": "json_invalid", "loc": ["body"], "msg": str(exc)}],
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[
+                {"type": "dict_type", "loc": ["body"], "msg": "Input should be a valid object"}
+            ],
+        )
+    return parsed
+
+
 __all__ = [
     "RateLimitExceededError",
     "check_download_rate_limit",
@@ -744,6 +830,7 @@ __all__ = [
     "get_admin_files",
     "get_audit_log",
     "get_auth_failure_limiter",
+    "get_blob_fetch_semaphore",
     "get_client_ip",
     "get_console_rate_limiter",
     "get_distribution_store",
@@ -763,7 +850,10 @@ __all__ = [
     "iter_binary_io_chunks",
     "iter_fd_chunks",
     "iter_file_chunks",
+    "parse_json_dict",
+    "parse_json_model",
     "parse_optional_epoch_header",
+    "parse_optional_json_model",
     "prepend_first_chunk",
     "raise_rate_limited",
     "record_auth_failure",

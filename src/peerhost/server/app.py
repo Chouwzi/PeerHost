@@ -13,6 +13,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -24,6 +25,7 @@ import anyio
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.requests import HTTPConnection
 
 from peerhost import __version__
 from peerhost.server.admin_auth import AdminAuthService
@@ -37,6 +39,7 @@ from peerhost.server.api import (
 from peerhost.server.api.admin import AdminApiError
 from peerhost.server.api.deps import (
     get_telemetry_context_section,
+    is_https_request,
     record_recent_event,
     utc_now_iso,
 )
@@ -70,6 +73,8 @@ from peerhost.shared.protocol import (
     ROUTE_ADMIN_API_PREFIX,
     ROUTE_ADMIN_PREFIX,
     ROUTE_WORLD_BLOBS_BATCH,
+    ROUTE_WORLD_BLOBS_FETCH,
+    ROUTE_WORLD_BLOBS_MISSING,
     ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
     ROUTE_WORLD_SESSION,
@@ -97,13 +102,17 @@ _CONSOLE_RATE_LIMIT_WINDOW_SECONDS: int = 60
 _RECENT_EVENTS_MAXLEN: int = 50
 _DEFAULT_ADMIN_STATIC_DIR: Path = (Path(__file__).resolve().parent / "static").resolve()
 
-_DEFAULT_BODY_LIMIT_BYTES: int = 4 * 1024 * 1024
+_DEFAULT_BODY_LIMIT_BYTES: int = 64 * 1024
+_BLOBS_JSON_BODY_LIMIT_BYTES: int = 512 * 1024
 _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES: int = 32 * 1024 * 1024
 _ADMIN_FILE_CONTENT_BODY_LIMIT_BYTES: int = 3 * 1024 * 1024
 _ADMIN_UPLOAD_CHUNK_BODY_LIMIT_BYTES: int = 5 * 1024 * 1024
 _ADMIN_ADDON_BODY_LIMIT_BYTES: int = 256 * 1024 * 1024
 _FALLBACK_BATCH_WIRE_LIMIT_BYTES: int = 64 * 1024 * 1024
 _FALLBACK_WORLD_UPLOAD_LIMIT_BYTES: int = 100 * 1024 * 1024
+_DEFAULT_BODY_IDLE_TIMEOUT_SECONDS: float = 5.0
+_DEFAULT_BODY_TOTAL_TIMEOUT_SECONDS: float = 15.0
+_HSTS_HEADER_VALUE: bytes = b"max-age=31536000; includeSubDomains"
 
 _ASGIApp = Callable[
     [
@@ -130,6 +139,31 @@ class _BodyTooLargeError(Exception):
         return payload
 
 
+class _BodyReadTimeoutError(Exception):
+    """Internal ASGI guard error raised when a non-streaming request body stalls (F-06)."""
+
+    def __init__(self, *, is_admin_api: bool = False) -> None:
+        self.is_admin_api = is_admin_api
+        super().__init__("Request body read timed out.")
+
+    def to_response_body(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"detail": str(self)}
+        if self.is_admin_api:
+            payload["code"] = "REQUEST_TIMEOUT"
+        return payload
+
+
+def _is_streaming_upload_route(method: str, path: str) -> bool:
+    """Return ``True`` for large binary streaming routes that manage their own chunk timeouts."""
+    if method == "POST" and path == ROUTE_WORLD_BLOBS_BATCH:
+        return True
+    if method in ("POST", "PUT") and path == f"{ROUTE_ADMIN_API_PREFIX}/files/upload/chunk":
+        return True
+    if method == "POST" and path.startswith(f"{ROUTE_ADMIN_API_PREFIX}/addons/"):
+        return True
+    return method == "POST" and path.startswith(f"{ROUTE_WORLD_FILES}/")
+
+
 def _resolve_body_limit(
     method: str,
     path: str,
@@ -138,6 +172,8 @@ def _resolve_body_limit(
     """Resolve the pre-auth HTTP request body-size cap in bytes for ``(method, path)``."""
     if method == "POST" and path == ROUTE_WORLD_SNAPSHOTS:
         return _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES
+    if method == "POST" and path in (ROUTE_WORLD_BLOBS_MISSING, ROUTE_WORLD_BLOBS_FETCH):
+        return _BLOBS_JSON_BODY_LIMIT_BYTES
     if method == "PUT" and path == f"{ROUTE_ADMIN_API_PREFIX}/files/content":
         return _ADMIN_FILE_CONTENT_BODY_LIMIT_BYTES
     if method == "POST" and path == ROUTE_WORLD_BLOBS_BATCH:
@@ -187,7 +223,7 @@ async def _send_asgi_json(
 
 
 class _RequestGuardMiddleware:
-    """Pure ASGI middleware for fail-closed admin 404 (SEC-09) and pre-auth body caps (SEC-02)."""
+    """Pure ASGI middleware for fail-closed admin 404 (SEC-09) and pre-auth body caps/timeouts."""
 
     def __init__(self, app: _ASGIApp, *, fastapi_app: FastAPI) -> None:
         self._app = app
@@ -227,9 +263,20 @@ class _RequestGuardMiddleware:
                 )
                 return
 
-        # SEC-02: Enforce per-route pre-auth HTTP body-size cap dynamically from app.state.settings.
+        # SEC-02 / F-06: Enforce per-route pre-auth HTTP body-size cap and body-read timeouts.
         settings: ServerSettings | None = getattr(self._fastapi_app.state, "settings", None)
         max_bytes = _resolve_body_limit(method, path, settings)
+        enforce_body_timeout = not _is_streaming_upload_route(method, path)
+        idle_timeout = (
+            settings.body_read_idle_timeout_seconds
+            if settings is not None
+            else _DEFAULT_BODY_IDLE_TIMEOUT_SECONDS
+        )
+        total_timeout = (
+            settings.body_read_total_timeout_seconds
+            if settings is not None
+            else _DEFAULT_BODY_TOTAL_TIMEOUT_SECONDS
+        )
 
         for raw_name, raw_value in scope.get("headers", ()):
             if raw_name.lower() == b"content-length":
@@ -246,11 +293,30 @@ class _RequestGuardMiddleware:
 
         received_bytes = 0
         response_started = False
+        body_done = False
+        body_started_mono: float | None = None
         too_large_error: _BodyTooLargeError | None = None
+        timeout_error: _BodyReadTimeoutError | None = None
 
         async def _bounded_receive() -> dict[str, Any]:
-            nonlocal received_bytes, too_large_error
-            message = await receive()
+            nonlocal received_bytes, too_large_error, timeout_error, body_done, body_started_mono
+            if enforce_body_timeout and not body_done:
+                now = time.monotonic()
+                if body_started_mono is None:
+                    body_started_mono = now
+                remaining_total = total_timeout - (now - body_started_mono)
+                if remaining_total <= 0:
+                    timeout_error = _BodyReadTimeoutError(is_admin_api=is_admin_api_route)
+                    raise timeout_error
+                wait_limit = min(idle_timeout, remaining_total)
+                try:
+                    message = await asyncio.wait_for(receive(), timeout=wait_limit)
+                except TimeoutError as exc:
+                    timeout_error = _BodyReadTimeoutError(is_admin_api=is_admin_api_route)
+                    raise timeout_error from exc
+            else:
+                message = await receive()
+
             if message.get("type") == "http.request":
                 chunk = message.get("body", b"")
                 if isinstance(chunk, (bytes, bytearray, memoryview)):
@@ -260,12 +326,14 @@ class _RequestGuardMiddleware:
                             max_bytes, is_admin_api=is_admin_api_route
                         )
                         raise too_large_error
+                if not message.get("more_body", False):
+                    body_done = True
             return message
 
         async def _tracked_send(message: dict[str, Any]) -> None:
             nonlocal response_started
-            if too_large_error is not None and not response_started:
-                # Suppress FastAPI's generic 400 body-parse error so we always return clean 413.
+            if (too_large_error is not None or timeout_error is not None) and not response_started:
+                # Suppress FastAPI's generic 400 body-parse error so we always return 413/408.
                 return
             if message.get("type") == "http.response.start":
                 response_started = True
@@ -277,6 +345,10 @@ class _RequestGuardMiddleware:
             too_large_error = exc
             if response_started:
                 raise
+        except _BodyReadTimeoutError as exc:
+            timeout_error = exc
+            if response_started:
+                raise
 
         if too_large_error is not None and not response_started:
             await _send_asgi_json(
@@ -285,13 +357,21 @@ class _RequestGuardMiddleware:
                 payload=too_large_error.to_response_body(),
                 head_only=(method == "HEAD"),
             )
+        elif timeout_error is not None and not response_started:
+            await _send_asgi_json(
+                send,
+                status_code=status.HTTP_408_REQUEST_TIMEOUT,
+                payload=timeout_error.to_response_body(),
+                head_only=(method == "HEAD"),
+            )
 
 
 class _SecurityHeadersMiddleware:
     """Pure ASGI middleware appending defensive HTTP response headers without buffering."""
 
-    def __init__(self, app: _ASGIApp) -> None:
+    def __init__(self, app: _ASGIApp, *, fastapi_app: FastAPI | None = None) -> None:
         self._app = app
+        self._fastapi_app = fastapi_app
 
     async def __call__(
         self,
@@ -315,12 +395,24 @@ class _SecurityHeadersMiddleware:
         )
         is_world_events_route = path == ROUTE_WORLD_EVENTS
 
+        settings: ServerSettings | None = (
+            getattr(self._fastapi_app.state, "settings", None)
+            if self._fastapi_app is not None
+            else None
+        )
+        if settings is not None:
+            https_active = is_https_request(HTTPConnection(scope), settings)
+        else:
+            https_active = str(scope.get("scheme", "")).lower() == "https"
+
         async def _send_with_headers(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
                 raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers", []))
                 present = {key.lower() for key, _ in raw_headers}
                 if b"x-content-type-options" not in present:
                     raw_headers.append((b"x-content-type-options", b"nosniff"))
+                if https_active and b"strict-transport-security" not in present:
+                    raw_headers.append((b"strict-transport-security", _HSTS_HEADER_VALUE))
                 if is_admin_route:
                     if b"content-security-policy" not in present:
                         raw_headers.append((b"content-security-policy", _ADMIN_CSP))
@@ -518,6 +610,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.rate_limiter = rate_limiter
     app.state.auth_failure_limiter = auth_failure_limiter
     app.state.console_rate_limiter = console_rate_limiter
+    app.state.blob_fetch_semaphore = asyncio.Semaphore(settings.max_concurrent_blob_fetches)
     app.state.tunnel_manager = tunnel_manager
     app.state.event_bus = event_bus
     app.state.snapshot_store = snapshot_store
@@ -721,9 +814,9 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         openapi_url="/openapi.json" if docs_enabled else None,
     )
     # Middleware order (LIFO): _SecurityHeadersMiddleware runs outermost so even
-    # _RequestGuardMiddleware 404/413 responses receive defensive headers.
+    # _RequestGuardMiddleware 404/408/413 responses receive defensive headers.
     application.add_middleware(_RequestGuardMiddleware, fastapi_app=application)
-    application.add_middleware(_SecurityHeadersMiddleware)
+    application.add_middleware(_SecurityHeadersMiddleware, fastapi_app=application)
 
     if settings is not None:
         _attach_services(application, settings)
@@ -737,6 +830,16 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            content=exc.to_response_body(),
+        )
+
+    @application.exception_handler(_BodyReadTimeoutError)
+    async def _body_read_timeout_exception_handler(
+        _request: Request,
+        exc: _BodyReadTimeoutError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
             content=exc.to_response_body(),
         )
 

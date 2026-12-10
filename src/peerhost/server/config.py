@@ -196,6 +196,22 @@ class ServerSettings(BaseSettings):
         gt=0,
         allow_inf_nan=False,
     )
+    body_read_idle_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    body_read_total_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    max_concurrent_blob_fetches: int = Field(default=2, ge=1, le=64)
+    blob_fetch_acquire_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
     max_world_bytes: int | None = Field(default=None, ge=1)
     max_world_files: int | None = Field(default=None, ge=1)
     rate_limit_requests: int = Field(default=120, ge=1)

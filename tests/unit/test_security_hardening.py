@@ -512,3 +512,178 @@ class TestTask1SplitBrainAndOnlineUuidBans:
                 headers=hdr,
             )
             assert ok_opt_in.status_code == 200, ok_opt_in.text
+
+
+class TestTask2DosOomAndHsts:
+    """Task 2 (Wave 1): F-06 Pre-Auth Body DoS, F-08 blobs/fetch OOM, and F-18 HSTS."""
+
+    def test_f06_preauth_malformed_json_rejected_before_body_parse_and_64kib_cap(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            # All JSON endpoints must reject unauthenticated requests with 401 BEFORE parsing JSON!
+            r1 = client.post(
+                "/world/session",
+                content=b"{malformed",
+                headers={"Content-Type": "application/json"},
+            )
+            assert r1.status_code == 401, r1.text
+
+            r2 = client.post(
+                "/world/blobs/fetch",
+                content=b"{malformed",
+                headers={"Content-Type": "application/json"},
+            )
+            assert r2.status_code == 401, r2.text
+
+            r3 = client.post(
+                "/world/blobs/missing",
+                content=b"{malformed",
+                headers={"Content-Type": "application/json"},
+            )
+            assert r3.status_code == 401, r3.text
+
+            r4 = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/mkdir",
+                content=b"{malformed",
+                headers={"Content-Type": "application/json", "Origin": "https://testserver"},
+            )
+            assert r4.status_code == 401, r4.text
+
+            # Default non-streaming JSON route body cap must be <= 64 KiB (not 4 MiB).
+            oversized = b'{"host_id":"' + (b"a" * 70_000) + b'"}'
+            r5 = client.post(
+                "/world/session",
+                content=oversized,
+                headers={"Content-Type": "application/json", "X-API-Key": "k" * 32},
+            )
+            assert r5.status_code == 413, r5.text
+
+    async def test_f06_slow_body_read_times_out_with_408(self, tmp_path: Path) -> None:
+        import asyncio
+
+        settings = _server_settings(
+            tmp_path,
+            body_read_idle_timeout_seconds=0.05,
+            body_read_total_timeout_seconds=0.2,
+        )
+        app = create_app(settings)
+        sent: list[dict[str, Any]] = []
+
+        async def _stalled_receive() -> dict[str, Any]:
+            await asyncio.sleep(5.0)
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(msg: dict[str, Any]) -> None:
+            sent.append(msg)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/world/session",
+            "raw_path": b"/world/session",
+            "query_string": b"",
+            "headers": [
+                (b"host", b"testserver"),
+                (b"content-type", b"application/json"),
+                (b"x-api-key", (b"k" * 32)),
+            ],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 443),
+        }
+        await app(scope, _stalled_receive, _send)
+        starts = [m for m in sent if m.get("type") == "http.response.start"]
+        assert starts and starts[0]["status"] == 408
+
+    async def test_f08_blobs_fetch_no_prebuilt_buffering_and_semaphore_cap(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+
+        import pytest
+
+        from peerhost.server.snapshot_store import BlobTooLargeError, SnapshotStore
+
+        # 1. Highly compressible zeros exceeding max_response_bytes uncompressed MUST fail up-front
+        #    with BlobTooLargeError (zero 64 MiB prebuilt RAM buffering!).
+        store = SnapshotStore(tmp_path / "snapshots.db", tmp_path / "blobs")
+        await store.open()
+        try:
+            zeros = b"\x00" * 8192
+            zh = blake3_bytes(zeros)
+            wire = encode_blob_batch([(zh, zeros, True)])
+
+            async def _it() -> AsyncIterator[bytes]:
+                yield wire
+
+            await store.put_blob_batch(_it())
+            with pytest.raises(BlobTooLargeError):
+                async for _ in store.iter_blobs_batch(
+                    [zh], zstd_hashes=[zh], max_response_bytes=1024
+                ):
+                    pytest.fail("Expected BlobTooLargeError before yielding header")
+        finally:
+            await store.close()
+
+        # 2. HTTP endpoint enforces blob_fetch_semaphore cap (returns 503 when saturated).
+        settings = _server_settings(
+            tmp_path / "srv",
+            max_concurrent_blob_fetches=1,
+            blob_fetch_acquire_timeout_seconds=0.05,
+        )
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            _commit_v3_file(client, rel_path="world/a.dat", data=b"hello-world")
+            digest = blake3_bytes(b"hello-world")
+            sem: asyncio.Semaphore = app.state.blob_fetch_semaphore
+            # Exhaust semaphore synchronously via internal counter for deterministic test
+            sem._value = 0  # noqa: SLF001
+            try:
+                resp = client.post(
+                    "/world/blobs/fetch",
+                    json={"hashes": [digest]},
+                    headers={"X-API-Key": "k" * 32},
+                )
+                assert resp.status_code == 503, resp.text
+            finally:
+                sem._value = 1  # noqa: SLF001
+
+    def test_f18_hsts_header_emitted_over_https_and_in_caddyfile(self, tmp_path: Path) -> None:
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import render_caddyfile
+
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as https_client:
+            r_https = https_client.get("/health")
+            assert r_https.status_code == 200
+            hsts = r_https.headers.get("strict-transport-security", "")
+            assert "max-age=" in hsts and "includeSubDomains" in hsts
+
+        with TestClient(app, base_url="http://testserver") as http_client:
+            r_http = http_client.get("/health")
+            assert r_http.status_code == 200
+            assert "strict-transport-security" not in r_http.headers
+
+        caddy_example = Path("deploy/Caddyfile.example").read_text(encoding="utf-8")
+        assert "Strict-Transport-Security" in caddy_example
+
+        plan = SetupPlan(
+            language="en",
+            public_mode="domain",
+            domain="mc.example.com",
+            public_api_host="mc.example.com",
+            game_hostname="mc.example.com",
+            vps_public_ip="203.0.113.10",
+            anti_kick=True,
+            tunnel_provider="frp",
+            backend_flavor="paper",
+            enable_admin=False,
+        )
+        rendered_caddy = render_caddyfile(plan)
+        assert "Strict-Transport-Security" in rendered_caddy

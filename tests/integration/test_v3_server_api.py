@@ -2154,37 +2154,54 @@ class TestWave7ServerApiHardening:
             )
             assert r_decl.status_code == 413
 
-            # 2) Unauthenticated streamed/chunked body > 4 MiB (no Content-Length) -> 413 pre-auth.
-            async def _gen_over_4m() -> AsyncIterator[bytes]:
-                chunk = b" " * (1024 * 1024)
-                for _ in range(4):
+            # 2) Unauthenticated streamed/chunked body (no Content-Length) is rejected BEFORE
+            #    reading the stream (F-06 / DRA-01 -> 401), while an authenticated oversized
+            #    stream is capped at 64 KiB -> 413.
+            async def _gen_over_cap() -> AsyncIterator[bytes]:
+                chunk = b" " * (32 * 1024)
+                for _ in range(3):
                     yield chunk
                 yield b"xx"
 
+            r_stream_unauth = await client.post(
+                ROUTE_WORLD_SESSION,
+                content=_gen_over_cap(),
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_stream_unauth.status_code == 401
+
             r_stream = await client.post(
                 ROUTE_WORLD_SESSION,
-                content=_gen_over_4m(),
-                headers={"Content-Type": "application/json"},
+                content=_gen_over_cap(),
+                headers={"Content-Type": "application/json", API_KEY_HEADER: TEST_API_KEY},
             )
             assert r_stream.status_code == 413
 
-            # 3) Unauthenticated PUT /admin/api/files/content > 3 MiB -> 413 PAYLOAD_TOO_LARGE.
+            # 3) Unauthenticated streamed PUT /admin/api/files/content -> 401 before body read;
+            #    authenticated streamed PUT > 3 MiB -> 413 PAYLOAD_TOO_LARGE.
             async def _gen_over_3m() -> AsyncIterator[bytes]:
                 chunk = b"a" * (1024 * 1024)
                 for _ in range(3):
                     yield chunk
                 yield b"bb"
 
-            r_admin = await client.put(
+            r_admin_unauth = await client.put(
                 f"{ROUTE_ADMIN_API_PREFIX}/files/content",
                 content=_gen_over_3m(),
                 headers={"Content-Type": "application/json"},
+            )
+            assert r_admin_unauth.status_code == 401
+
+            csrf = (await _admin_login(client))["csrf_token"]
+            r_admin = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                content=_gen_over_3m(),
+                headers={**_origin_headers(csrf=csrf), "Content-Type": "application/json"},
             )
             assert r_admin.status_code == 413
             assert r_admin.json().get("code") == "PAYLOAD_TOO_LARGE"
 
             # 4) AdminSaveFileContentRequest enforces 2 MiB max_length on content string.
-            csrf = (await _admin_login(client))["csrf_token"]
             r_field = await client.put(
                 f"{ROUTE_ADMIN_API_PREFIX}/files/content",
                 json={"path": "server.properties", "content": "a" * (2 * 1024 * 1024 + 1)},

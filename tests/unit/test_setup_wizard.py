@@ -639,3 +639,155 @@ class TestTask5ApplierAndHealth:
             assert bound_port in detect_port_conflicts([bound_port])
         finally:
             sock.close()
+
+
+class TestTask6CliAndBootstrap:
+    """Task 6: Interactive/non-interactive CLI, re-run preservation, setup.sh, and zero emojis."""
+
+    def test_cli_non_interactive_dry_run_end_to_end(self, tmp_path: Path) -> None:
+        from peerhost.setup.cli import main
+
+        world_dir = tmp_path / "app" / "storage" / "world_data"
+        world_dir.mkdir(parents=True)
+        out: list[str] = []
+
+        rc = main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "vi",
+                "--mode",
+                "ip_sslip",
+                "--ip",
+                "203.0.113.42",
+                "--tunnel",
+                "frp",
+                "--backend",
+                "velocity",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path),
+            ],
+            print_fn=out.append,
+        )
+        assert rc == 0
+        assert (tmp_path / "deploy" / ".env").is_file()
+        assert (tmp_path / "deploy" / "docker-compose.generated.yml").is_file()
+        assert (tmp_path / "deploy" / "Caddyfile").is_file()
+        assert (tmp_path / "deploy" / "gate.yml").is_file()
+        assert (tmp_path / "deploy" / "picolimbo.toml").is_file()
+        assert (tmp_path / "deploy" / "frps.toml").is_file()
+        assert (tmp_path / "deploy" / "secrets" / "ca.key").is_file()
+        assert (tmp_path / "deploy" / "certs" / "server.crt").is_file()
+        assert (tmp_path / "deploy" / "generated" / "client-onboarding" / "ca.crt").is_file()
+        assert (
+            tmp_path / "deploy" / "generated" / "client-onboarding" / "host-settings.json"
+        ).is_file()
+        assert (
+            tmp_path / "deploy" / "generated" / "client-onboarding" / "CONNECT_GUIDE.txt"
+        ).is_file()
+        assert list(world_dir.iterdir()) == []
+        rendered_out = "\n".join(out)
+        assert "203-0-113-42.sslip.io" in rendered_out
+        assert "/admin" in rendered_out
+
+    def test_cli_interactive_flow_rerun_preserves_secrets_and_direct_root_warns(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from peerhost.setup import cli
+        from peerhost.setup.models import SystemProbe
+        from peerhost.setup.probe import parse_env_file
+
+        def make_probe(existing_env_path: Path | None) -> SystemProbe:
+            return SystemProbe(
+                total_ram_mib=2048,
+                target_uid=0,
+                target_gid=0,
+                target_user="root",
+                target_group="root",
+                is_direct_root=True,
+                has_docker=True,
+                has_docker_compose=True,
+                docker_needs_sudo=False,
+                has_systemd=True,
+                has_ufw=False,
+                ssh_port=22,
+                existing_env_path=existing_env_path,
+                existing_env=parse_env_file(existing_env_path) if existing_env_path else {},
+                detected_public_ipv4="203.0.113.99",
+            )
+
+        monkeypatch.setattr(
+            cli,
+            "probe_system",
+            lambda root, detect_ip=False: make_probe(
+                (root / "deploy" / ".env") if (root / "deploy" / ".env").is_file() else None
+            ),
+        )
+
+        # First interactive run (Vietnamese default, IP-only mode 2, accept detected IP,
+        # anti-kick Y, frp 1, velocity 1, admin Y, systemd 1, confirm Y).
+        answers_1 = iter(["1", "2", "", "y", "1", "1", "y", "1", "y"])
+        out_1: list[str] = []
+        rc1 = cli.main(
+            ["--dry-run", "--repo-root", str(tmp_path)],
+            input_fn=lambda _p: next(answers_1),
+            print_fn=out_1.append,
+        )
+        assert rc1 == 0
+        text_1 = "\n".join(out_1)
+        assert "root" in text_1.lower()
+
+        env_1 = parse_env_file(tmp_path / "deploy" / ".env")
+        assert env_1["PEERHOST_UID"] == "0"
+        assert env_1["PEERHOST_GAME_HOSTNAME"] == "203-0-113-99.sslip.io"
+
+        # Second interactive run: keep secrets [1], switch to domain mc.demo.test
+        answers_2 = iter(["1", "1", "1", "mc.demo.test", "", "y", "1", "1", "y", "1", "y"])
+        out_2: list[str] = []
+        rc2 = cli.main(
+            ["--dry-run", "--repo-root", str(tmp_path)],
+            input_fn=lambda _p: next(answers_2),
+            print_fn=out_2.append,
+        )
+        assert rc2 == 0
+        env_2 = parse_env_file(tmp_path / "deploy" / ".env")
+        assert env_2["PEERHOST_SECRET_KEY"] == env_1["PEERHOST_SECRET_KEY"]
+        assert env_2["PEERHOST_API_KEY"] == env_1["PEERHOST_API_KEY"]
+        assert env_2["PEERHOST_ADMIN_KEY"] == env_1["PEERHOST_ADMIN_KEY"]
+        assert env_2["PEERHOST_GAME_HOSTNAME"] == "mc.demo.test"
+
+    def test_setup_sh_executable_valid_bash_and_zero_emojis_across_setup(self) -> None:
+        import os
+        import re
+        import shutil
+
+        repo_root = Path(__file__).resolve().parents[2]
+        setup_sh = repo_root / "setup.sh"
+        assert setup_sh.is_file()
+        assert os.access(setup_sh, os.X_OK)
+
+        bash_bin = shutil.which("bash")
+        assert bash_bin is not None
+        proc = subprocess.run(  # noqa: S603
+            [bash_bin, "-n", str(setup_sh)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"bash -n failed:\n{proc.stderr}"
+
+        emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+        targets = [
+            setup_sh,
+            repo_root / "deploy" / "Caddyfile.example",
+            *(repo_root / "src" / "peerhost" / "setup").glob("*.py"),
+        ]
+        for file_path in targets:
+            content = file_path.read_text(encoding="utf-8")
+            assert not emoji_re.search(content), f"Emoji found in {file_path}"

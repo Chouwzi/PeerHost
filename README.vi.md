@@ -57,6 +57,20 @@ Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép
 
 ---
 
+## Cài đặt nhanh trên VPS Linux (Khuyên dùng)
+
+Chạy trình cài đặt tương tác trên VPS Linux để tự động sinh toàn bộ khóa bí mật và chứng chỉ TLS/Noise, bật sẵn lớp chống văng game (`Gate + PicoLimbo + frp/rathole`), cấu hình HTTPS tốc độ cao đi thẳng về VPS qua Caddy (hỗ trợ cả tên miền riêng lẫn chỉ có IP VPS qua `<ip>.sslip.io`), và xuất sẵn gói kết nối cho máy bạn bè:
+
+```bash
+git clone -b develop https://github.com/Chouwzi/PeerHost.git
+cd PeerHost
+./setup.sh
+```
+
+Các cờ hữu ích: `./setup.sh --lang vi`, `./setup.sh --dry-run` (ghi & kiểm tra cấu hình chưa khởi chạy), `./setup.sh --check` (kiểm tra sức khỏe dịch vụ), hoặc `./setup.sh --non-interactive --mode ip_sslip --ip <ip-vps>`.
+
+---
+
 ## Yêu cầu phần cứng &amp; môi trường
 
 ### 1. VPS chạy Coordinator Server

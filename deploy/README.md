@@ -1,5 +1,7 @@
 # PeerHost v3 VPS Deployment Guide
 
+> **Fast Automated Setup:** For most Linux VPS deployments, run `./setup.sh` from the repository root instead of following the manual steps below. The interactive wizard auto-generates all secrets and TLS/Noise keys, writes `deploy/docker-compose.generated.yml` (leaving the manual `deploy/docker-compose.yml` untouched), configures direct HTTPS via Caddy (`domain` or IP-only `<ip>.sslip.io`), optionally configures `systemd` and `ufw`, and creates `deploy/generated/client-onboarding/` for Host PCs.
+
 This stack eliminates client-side `cloudflared access tcp` completely. Players connect directly from stock Minecraft Java Edition to `your-domain.example.com:25565`. During graceful `/handoff` or sudden host power loss, active players remain connected inside **PicoLimbo** instead of being kicked to the title screen, and return automatically once the standby host is ready.
 
 ## Architecture & RAM Budget (512 MB - 1 GB VPS)

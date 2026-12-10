@@ -297,8 +297,8 @@ MESSAGES: dict[Language, dict[str, str]] = {
 }
 
 
-def tr(key: str, lang: Language = "vi", **kwargs: object) -> str:
+def tr(msg_id: str, lang: Language = "vi", /, **kwargs: object) -> str:
     """Format a localized setup message without emojis."""
     catalog = MESSAGES.get(lang, MESSAGES["vi"])
-    template = catalog[key]
+    template = catalog[msg_id]
     return template.format(**kwargs) if kwargs else template

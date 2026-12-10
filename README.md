@@ -57,6 +57,20 @@ Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decis
 
 ---
 
+## Quick Linux VPS Setup (Recommended)
+
+Run the interactive setup wizard on a Linux VPS to auto-generate all secrets and TLS/Noise tunnel keys, enable zero-kick failover (`Gate + PicoLimbo + frp/rathole`) by default, configure direct-to-VPS HTTPS via Caddy (supporting both custom domains and IP-only `<ip>.sslip.io` with full speed), and export a ready-to-share client onboarding bundle:
+
+```bash
+git clone -b develop https://github.com/Chouwzi/PeerHost.git
+cd PeerHost
+./setup.sh
+```
+
+Useful flags: `./setup.sh --lang en`, `./setup.sh --dry-run`, `./setup.sh --check`, or `./setup.sh --non-interactive --mode ip_sslip --ip <vps-ip>`.
+
+---
+
 ## System Requirements
 
 ### 1. Central Coordinator Server (VPS / Cloud Node)

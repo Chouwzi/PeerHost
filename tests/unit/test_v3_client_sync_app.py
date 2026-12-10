@@ -521,6 +521,7 @@ class FakeGameServer:
         self.events = events if events is not None else []
         self.commands: list[str] = []
         self.extra_envs: list[Mapping[str, str] | None] = []
+        self.world_overrides: list[str | None] = []
         self.start_count = 0
 
     def is_running(self) -> bool:
@@ -533,11 +534,13 @@ class FakeGameServer:
         java_executable: str | None = None,
         extra_jvm_flags: Sequence[str] = (),
         extra_env: Mapping[str, str] | None = None,
+        world_override: str | None = None,
     ) -> bool:
         del config, java_executable, extra_jvm_flags
         self._running = True
         self.start_count += 1
         self.extra_envs.append(extra_env)
+        self.world_overrides.append(world_override)
         self.events.append("game_start")
         return True
 
@@ -2136,11 +2139,13 @@ class TestClientAppOrchestration:
         assert gs.extra_envs[-1] is not None
         assert STANDBY_SECRET_ENV in gs.extra_envs[-1]
         assert len(gs.extra_envs[-1][STANDBY_SECRET_ENV]) >= 32
+        assert gs.world_overrides[-1] == "peerhost_void_standby"
 
         # 2. On promotion with unreachable/503 plugin, falls back cleanly to cold start.
         assert await app.claim_host_session() is True
         assert await app.start_hosting_services() is True
         assert gs.start_count == 2  # 1 prewarm + 1 cold fallback
+        assert gs.world_overrides[-1] is None
         await app.stop()
 
         # 3. Healthy hot_paper plugin loads world without cold restart.
@@ -2171,6 +2176,66 @@ class TestClientAppOrchestration:
             ("/load-world", {"world_name": "survival_main", "sync_playerdata": False}),
         ]
         await app_ok.stop()
+
+    async def test_hot_paper_dummy_world_override_and_collision_guard(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.client.game_server import CommandValidationError, build_java_command
+        from peerhost.shared.policy import DEFAULT_SYNC_POLICY
+
+        world_dir = tmp_path / "world_dir"
+        world_dir.mkdir()
+        (world_dir / "paper.jar").write_bytes(b"PK\x03\x04")
+        cfg = WorldSyncConfigResponse(
+            restricted=[],
+            ignored=[],
+            readonly=[],
+            jvm_min_memory="1G",
+            jvm_max_memory="2G",
+            server_jar="paper.jar",
+        )
+
+        # 1. Structured & legacy build_java_command append --world <dummy_world> safely.
+        cmd = build_java_command(cfg, world_dir, "java", world_override="peerhost_void_standby")
+        assert cmd[-2:] == ["--world", "peerhost_void_standby"]
+
+        for bad_world in ("-evil", "@argfile", "../escape", "world.", ".hidden", "", "a/b"):
+            with pytest.raises(CommandValidationError):
+                build_java_command(cfg, world_dir, "java", world_override=bad_world)
+
+        # 2. Promoting with level-name colliding with dummy_world fails fast -> cold fallback.
+        http_calls: list[str] = []
+
+        def _should_not_load(req: httpx.Request) -> httpx.Response:
+            http_calls.append(req.url.path)
+            return httpx.Response(200, json={"ok": True})
+
+        standby = StandbyManager(
+            mode="hot_paper",
+            dummy_world="peerhost_void_standby",
+            transport=httpx.MockTransport(_should_not_load),
+        )
+        with pytest.raises(ValueError, match="dummy_world"):
+            await standby.load_world("peerhost_void_standby")
+        assert http_calls == []
+
+        gs = FakeGameServer(world_dir)
+        gs._running = True
+        mode_used = await standby.ensure_warm_or_fallback(
+            gs,  # type: ignore[arg-type]
+            cfg,
+            world_name="peerhost_void_standby",
+        )
+        assert mode_used == "cold_fallback"
+        assert gs.start_count == 1
+        assert gs.world_overrides == [None]
+        assert "/load-world" not in http_calls
+
+        # 3. Ephemeral standby void dummy world folders are ignored by SyncPolicy.
+        assert DEFAULT_SYNC_POLICY.is_ignored("peerhost_void_standby/level.dat") is True
+        assert DEFAULT_SYNC_POLICY.is_ignored("peerhost_void_standby_nether/level.dat") is True
+        assert DEFAULT_SYNC_POLICY.is_ignored("peerhost_void_standby_the_end/level.dat") is True
+        assert DEFAULT_SYNC_POLICY.is_ignored("world/level.dat") is False
 
     async def test_cli_snapshot_handoff_commands_and_allow_abbrev_false(
         self, tmp_path: Path

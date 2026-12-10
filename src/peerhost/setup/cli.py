@@ -38,6 +38,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="peerhost-setup",
         description="Interactive Linux VPS setup wizard for PeerHost v3.",
+        allow_abbrev=False,
     )
     parser.add_argument(
         "--lang",

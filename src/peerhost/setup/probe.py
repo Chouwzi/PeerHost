@@ -39,10 +39,12 @@ def read_total_ram_mib(meminfo_path: Path = Path("/proc/meminfo")) -> int | None
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
-    """Safely parse a dotenv file, skipping comments and malformed lines without raising."""
+    """Safely parse a non-symlink dotenv file, skipping comments and malformed lines."""
+    from peerhost.setup._fs import safe_read_bytes
+
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        raw = safe_read_bytes(path).decode("utf-8", errors="replace")
+    except (OSError, ValueError):
         return {}
 
     result: dict[str, str] = {}

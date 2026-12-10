@@ -397,6 +397,11 @@ class StandbyManager:
     ) -> dict[str, Any]:
         """Call ``POST /load-world`` to hot-load a synced world into the standby Paper JVM."""
         safe_world = _validate_world_name(world_name)
+        if safe_world == self._dummy_world:
+            raise ValueError(
+                f"Refusing to load dummy_world {safe_world!r} as the active survival world; "
+                "keep server.properties level-name distinct from PEERHOST_STANDBY_DUMMY_WORLD."
+            )
         payload: dict[str, str | bool] = {
             "world_name": safe_world,
             "sync_playerdata": bool(sync_playerdata),
@@ -480,6 +485,7 @@ class StandbyManager:
             config,
             java_executable=java_executable,
             extra_env=self.subprocess_env_vars(game_server.world_dir),
+            world_override=self._dummy_world,
         )
 
     async def ensure_warm_or_fallback(

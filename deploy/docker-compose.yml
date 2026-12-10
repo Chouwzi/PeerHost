@@ -225,6 +225,9 @@ services:
     volumes:
       - ../src:/opt/peerhost/src:ro
       - ../app/main.py:/opt/peerhost/app/main.py:ro
+      - ../client/client.py:/opt/peerhost/client/client.py:ro
+      - ../client/requirements.txt:/opt/peerhost/client/requirements.txt:ro
+      - ../client_launcher/launcher.py:/opt/peerhost/client_launcher/launcher.py:ro
       - ../.venv:/opt/peerhost/.venv:ro
       - ../app/storage:/opt/peerhost/app/storage:rw
     read_only: true

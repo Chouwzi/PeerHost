@@ -84,6 +84,9 @@ DEFAULT_IGNORED_PATTERNS: tuple[str, ...] = (
     "backups/*",
     "simplebackups/*",
     "ftbbackups*/*",
+    "peerhost_void_standby/*",
+    "peerhost_void_standby_nether/*",
+    "peerhost_void_standby_the_end/*",
 )
 
 DEFAULT_USER_SAFE_PATTERNS: tuple[str, ...] = (

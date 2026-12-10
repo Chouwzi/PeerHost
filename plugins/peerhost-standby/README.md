@@ -35,15 +35,15 @@ rm -rf "$OUT"
 ## Install in Paper 1.21+
 
 1. Copy `target/peerhost-standby-3.0.0.jar` into the standby Paper server's `plugins/` folder.
-2. Configure `bukkit.yml` so the primary dummy `world` uses the empty void generator:
+2. Configure `bukkit.yml` so the standby void dummy world (`peerhost_void_standby` by default) uses the empty void generator:
 
 ```yaml
 worlds:
-  world:
+  peerhost_void_standby:
     generator: PeerHostStandby
 ```
 
-3. Configure `server.properties` with `level-name=world`, `online-mode=false` (behind Minekube Gate), and `spawn-protection=0` (and keep `rcon.password` local/ephemeral, never synced).
+3. Keep `server.properties` pointing at your real synced survival world (`level-name=world`, `online-mode=false` behind Minekube Gate, `server-ip=127.0.0.1`, `spawn-protection=0`, and keep `rcon.password` local/ephemeral, never synced). During standby idle prewarm, PeerHost automatically launches Paper with `--world <PEERHOST_STANDBY_DUMMY_WORLD>` so Paper opens only the empty void world and never locks the synced `world/` directory while delta sync writes snapshots into it.
 4. Configure Velocity modern forwarding in `config/paper-global.yml` (kept **outside** synced peer manifests).
 5. Enable `standby_mode = "hot_paper"` in the PeerHost client config. PeerHost automatically generates an ephemeral 32-byte random `PEERHOST_STANDBY_SECRET` in the child JVM's environment (never passed on CLI argv or saved inside `world_dir`).
 
@@ -55,7 +55,7 @@ worlds:
 | `PEERHOST_STANDBY_SECRET_FILE` | Alt* | *(none)* | Optional path to a `0o600` regular non-symlink file located strictly **outside** `world_dir`. Used only if `PEERHOST_STANDBY_SECRET` is unset. |
 | `PEERHOST_STANDBY_PORT` | No | `25590` | Loopback port (`1024..65535`). Bound strictly to `127.0.0.1`. |
 | `PEERHOST_STANDBY_WORLD_ROOT` | No | Paper world container | Canonical non-symlink directory confining `rel_path` / `source_rel_path`. |
-| `PEERHOST_STANDBY_DUMMY_WORLD` | No | `world` | Primary void world name protected from unloading. |
+| `PEERHOST_STANDBY_DUMMY_WORLD` | No | `peerhost_void_standby` | Primary void world name protected from unloading (must differ from survival `level-name`). |
 | `PEERHOST_STANDBY_SYNC_TIMEOUT_SECONDS` | No | `30` | Main-thread `callSyncMethod` timeout (`5..120`). |
 
 ## Loopback Wire Contract

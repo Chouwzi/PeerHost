@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-blue?style=flat-square" alt="Version 2.0.0" /></a>
+  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-3.0.0-blue?style=flat-square" alt="Version 3.0.0" /></a>
   <img src="https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/framework-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/admin%20ui-Preact%20SPA-673AB8?style=flat-square" alt="Preact SPA" />
@@ -24,9 +24,6 @@
 ## Giới thiệu
 
 **PeerHost** giúp một nhóm bạn thay phiên nhau làm **Host** cho cùng một thế giới Minecraft (**World**) mà không cần thuê VPS mạnh chạy 24/7. Một **Coordinator Server** viết bằng FastAPI (chỉ cần VPS 512 MB – 1 GB RAM) sẽ lo việc cấp khóa Host, lưu bản sao **World** theo từng **Snapshot**, xếp hạng máy dự phòng (**Standby**), và cung cấp trang quản trị web tùy chọn tại `/admin`. Khi có người chơi làm Host, máy tính của họ sẽ chạy server Minecraft tại chỗ và mở đường kết nối ra ngoài qua **Tunnel** mà không cần mở port modem hay lộ IP cá nhân.
-
-> [!NOTE]
-> **Trạng thái phiên bản:** Mã phiên bản trong package hiện vẫn giữ ở `2.0.0` trong khi bộ tính năng v3 (đồng bộ theo chunk, chuyển Host nhanh, plugin Paper hot-standby và trang quản trị `/admin`) đang được kiểm tra tích hợp. Phiên bản `v3.0.0` (SemVer) dự kiến sẽ được phát hành sau khi kiểm thử ổn định trên nhánh `develop`.
 
 Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép quyết định kỹ thuật tại [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md)) và lịch sử thay đổi tại [CHANGELOG.md](CHANGELOG.md).
 
@@ -51,7 +48,7 @@ Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép
 3. **Plugin Paper 1.21+ Hot-Standby (Giai đoạn 3)**
    - Tùy chọn `standby_mode = "hot_paper"` với plugin trong [`plugins/peerhost-standby/`](plugins/peerhost-standby/README.md): giữ sẵn JVM Paper trên một map void rỗng và nạp map sinh tồn trong khoảng ~2–5 giây qua API loopback `127.0.0.1:25590` có ký HMAC-SHA256 (nhanh hơn nhiều so với mở JVM từ đầu ~8–15 giây).
 4. **Trang quản trị VPS (`/admin`)**
-   - Giao diện web gọn nhẹ (Preact 10 + TypeScript + Vite, ~51.6 KiB gzipped JS+CSS), đã build sẵn trong `src/peerhost/server/static/` nên **không cần cài Node.js trên VPS**.
+   - Giao diện web gọn nhẹ (Preact 10 + TypeScript + Vite, ~52.4 KiB gzipped JS+CSS), đã build sẵn trong `src/peerhost/server/static/` nên **không cần cài Node.js trên VPS**.
    - Gồm 8 màn hình song ngữ **Anh / Việt** (`Overview`, `Failover`, `Snapshots`, `Files`, `Addons`, `Players`, `Console`, `Settings`), phím tắt `Ctrl/Cmd+K`, chế độ Sáng/Tối/Theo hệ thống đạt chuẩn tương phản WCAG 2.1 AA/AAA, CSP chặt (không có inline `style=` hay `<script>`) và không dùng emoji.
    - Mặc định **tắt hoàn toàn (trả HTTP `404`)** cho mọi đường dẫn `/admin` và `/admin/api/*` nếu chưa đặt `PEERHOST_ADMIN_KEY`.
 
@@ -62,7 +59,7 @@ Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép
 Chạy trình cài đặt tương tác trên VPS Linux để tự động sinh toàn bộ khóa bí mật và chứng chỉ TLS/Noise, bật sẵn lớp chống văng game (`Gate + PicoLimbo + frp/rathole`), cấu hình HTTPS tốc độ cao đi thẳng về VPS qua Caddy (hỗ trợ cả tên miền riêng lẫn chỉ có IP VPS qua `<ip>.sslip.io`), và xuất sẵn gói kết nối cho máy bạn bè:
 
 ```bash
-git clone -b develop https://github.com/Chouwzi/PeerHost.git
+git clone https://github.com/Chouwzi/PeerHost.git
 cd PeerHost
 ./setup.sh
 ```
@@ -171,6 +168,7 @@ Các file `requirements.txt` (server) và `client/requirements.txt` (client) lu�
 
 | Vai trò | Lệnh cài sẵn | File shim tương thích cũ |
 | :--- | :--- | :--- |
+| **Trình cài đặt VPS** | `peerhost-setup` | `./setup.sh` |
 | **Coordinator Server** | `peerhost-server` | `uvicorn app.main:app --host 0.0.0.0 --port 8000 --ws-max-size 65536 --limit-concurrency 256` |
 | **Client** | `peerhost-client` | `python client/client.py` |
 | **Launcher** | `peerhost-launcher` | `python client_launcher/launcher.py` |
@@ -247,7 +245,7 @@ Máy **Host** chọn loại tunnel qua `PEERHOST_TUNNEL_PROVIDER=frp | rathole |
 Nếu máy dự phòng chạy Paper 1.21+ và dư khoảng ~400–700 MB RAM, bạn có thể giảm thời gian lên làm Host xuống còn ~2–5 giây:
 
 1. Build plugin bằng Java 21 + Maven (`mvn -B clean package` tạo ra `target/peerhost-standby-3.0.0.jar`) và chép vào thư mục `plugins/` của server Paper dự phòng.
-2. Cấu hình `generator: PeerHostStandby` cho map rỗng `world` trong `bukkit.yml`, giữ khóa Velocity bên ngoài `world_dir`, và đặt `PEERHOST_STANDBY_MODE=hot_paper` trên client dự phòng.
+2. Cấu hình `generator: PeerHostStandby` cho map rỗng dự phòng `peerhost_void_standby` trong `bukkit.yml` (giữ `server.properties` ở map sinh tồn thật `level-name=world`), giữ khóa Velocity bên ngoài `world_dir`, và đặt `PEERHOST_STANDBY_MODE=hot_paper` trên client dự phòng.
 3. Khi khởi chạy, `ClientApp` tự tạo khóa ngẫu nhiên tạm thời 32 byte (`PEERHOST_STANDBY_SECRET`) và truyền thẳng vào biến môi trường của tiến trình Paper để xác thực HMAC-SHA256 trên `127.0.0.1:25590`.
 
 Nếu dùng Fabric, NeoForge, Forge, Vanilla hoặc không muốn giữ RAM nền, hãy dùng `PEERHOST_STANDBY_MODE=warm` (hoặc `off`). Xem hướng dẫn chi tiết tại [`plugins/peerhost-standby/README.md`](plugins/peerhost-standby/README.md).
@@ -353,7 +351,7 @@ Mọi biến môi trường đều bắt đầu bằng `PEERHOST_` và ưu tiên
 | `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` | Client | Khóa công khai Noise NK X25519 của `rathole`. | *(để trống)* |
 | `PEERHOST_TUNNEL_BIN_SHA256` | Client | Mã băm SHA-256 tùy chọn kiểm tra trước khi chạy file tunnel. | *(để trống)* |
 | `PEERHOST_STANDBY_MODE` | Client | Chế độ máy dự phòng (`off` \| `warm` \| `hot_paper`). | `off` |
-| `PEERHOST_STANDBY_CONTROL_PORT` / `_DUMMY_WORLD` | Client | Cổng loopback và tên map void được bảo vệ của `PeerHostStandby`. | `25590` / `world` |
+| `PEERHOST_STANDBY_CONTROL_PORT` / `_DUMMY_WORLD` | Client | Cổng loopback và tên map void được bảo vệ của `PeerHostStandby`. | `25590` / `peerhost_void_standby` |
 
 ---
 
@@ -362,14 +360,15 @@ Mọi biến môi trường đều bắt đầu bằng `PEERHOST_` và ưu tiên
 ```text
 PeerHost/
 ├── src/peerhost/
-│   ├── __init__.py                   # Thông tin package (__version__ = "2.0.0")
+│   ├── __init__.py                   # Thông tin package (__version__ = "3.0.0")
 │   ├── shared/                       # Các module dùng chung
 │   │   ├── anvil.py                  # Tách & ghép chunk file .mca và khối 4 KiB
 │   │   ├── files.py                  # Băm SHA-256 / BLAKE3, StatCache, ghi file nguyên tử
 │   │   ├── paths.py                  # Kiểm tra đường dẫn, loopback, hostname, lệnh console
+│   │   ├── phb1.py                   # Đóng gói hàng loạt PHB1 & nén zstd có chọn lọc
 │   │   ├── policy.py                 # SyncPolicy & DistributionPolicy (chặn lộ khóa)
 │   │   ├── process.py                # Dừng cây tiến trình, đọc stream, ProcessTracker
-│   │   ├── protocol.py               # Đường dẫn API, định dạng PHB1 & schema Pydantic v2
+│   │   ├── protocol.py               # Đường dẫn API & schema Pydantic v2
 │   │   └── rcon.py                   # Client Source RCON cục bộ gọn nhẹ
 │   ├── server/                       # Coordinator Server
 │   │   ├── admin_auth.py             # Xác thực Admin key, cookie & CSRF
@@ -403,9 +402,11 @@ PeerHost/
 │   │   ├── tunnel.py                 # Quản lý tunnel đa nhà cung cấp (cloudflared/rathole/frp)
 │   │   ├── ui.py                     # Hiển thị log & thanh tiến trình Rich
 │   │   └── ws_control.py             # Kết nối WebSocket & bộ đếm tự hạ quyền T_local
+│   ├── setup/                        # Trình cài đặt tương tác trên VPS Linux (peerhost-setup)
 │   └── launcher/                     # Package Launcher gọn nhẹ (config, runtime, updater, main)
+├── setup.sh                          # Script khởi chạy cài đặt nhanh trên VPS Linux
 ├── frontend/                         # Mã nguồn Admin SPA (Preact 10 + TS + Vite)
-├── deploy/                           # Docker Compose cho VPS (Gate, PicoLimbo, rathole, frps)
+├── deploy/                           # Docker Compose cho VPS (Gate, PicoLimbo, rathole, frps, Caddy)
 ├── plugins/peerhost-standby/         # Plugin Java Paper 1.21+ Hot-Standby & SecuritySelfTest
 ├── app/                              # Shim server cũ, file mẫu & thư mục lưu trữ
 ├── client/                           # Shim client cũ, requirements.txt & file mẫu

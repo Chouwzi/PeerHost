@@ -560,6 +560,14 @@ class ServerSettings(BaseSettings):
                 else "Configured PEERHOST_API_KEY is still enforced. ",
             )
 
+        if self.allow_anonymous_read:
+            logger.warning(
+                "SECURITY WARNING: PEERHOST_ALLOW_ANONYMOUS_READ is enabled "
+                "(allow_anonymous_read=True). World files, snapshots, and SSE events are "
+                "readable without authentication. Disable unless intentionally hosting a "
+                "public read-only mirror."
+            )
+
     def to_sync_config(self, policy: SyncPolicy = DEFAULT_SYNC_POLICY) -> WorldSyncConfigResponse:
         """Build the ``GET /world/config`` payload from these settings and ``policy``."""
         return WorldSyncConfigResponse(

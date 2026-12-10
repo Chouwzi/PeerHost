@@ -912,6 +912,13 @@ def install_embedded_python(
                 atomic_write_bytes(pth_file, updated.encode("utf-8"))
 
         if install_pip:
+            if get_pip_sha256 is None and not require_pip_sha256:
+                logger.warning(
+                    "SECURITY WARNING: Downloading %s without a pinned SHA-256 "
+                    "(PEERHOST_GET_PIP_SHA256 / get_pip_sha256). Pin get_pip_sha256 in "
+                    "launcher.json for supply-chain integrity.",
+                    get_pip_url,
+                )
             pip_fd, raw_pip = tempfile.mkstemp(
                 dir=resolved_runtime, prefix=".get-pip-", suffix=".py"
             )

@@ -239,6 +239,8 @@ DEFAULT_HOST_CREDENTIAL_PATTERNS: tuple[str, ...] = (
     "plugins/PeerHostStandby/*.yml",
     "standby.secret",
     "host-settings.json",
+    "participant-settings.json",
+    "launcher.json",
     "velocity-forwarding.secret",
     "CONNECT_GUIDE.txt",
     "client-onboarding/*",
@@ -292,6 +294,8 @@ DEFAULT_DIST_EXCLUDED_DIRS: tuple[str, ...] = (
 DEFAULT_DIST_EXCLUDED_FILES: tuple[str, ...] = (
     "settings.json",
     "host-settings.json",
+    "participant-settings.json",
+    "launcher.json",
     "velocity-forwarding.secret",
     "CONNECT_GUIDE.txt",
     "launcher.py",

@@ -335,8 +335,22 @@ class ClientSettings(BaseSettings):
     frp_tls_trusted_ca_file: str = Field(
         default="",
         description=(
-            "Optional CA certificate file path used by frpc (transport.tls.trustedCaFile) "
+            "CA certificate file path used by frpc (transport.tls.trustedCaFile) "
             "to verify the remote frps TLS certificate."
+        ),
+    )
+    frp_require_trusted_ca: bool = Field(
+        default=True,
+        description=(
+            "Fail closed if frp_tls_trusted_ca_file is unset when starting an frp Host tunnel "
+            "(prevents opportunistic unverified TLS MITM; NV-02)."
+        ),
+    )
+    allow_non_loopback_proxy_backend: bool = Field(
+        default=False,
+        description=(
+            "Explicit unsafe opt-in permitting online-mode=false backend servers to bind "
+            "non-loopback server-ip while proxy_enabled=True (NV-03)."
         ),
     )
 

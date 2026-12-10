@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import os
 import re
@@ -496,6 +497,77 @@ async def _wait_saved_or_exit(
         raise
 
 
+def _is_loopback_bind_host(raw_ip: str) -> bool:
+    """Return ``True`` when ``server-ip`` restricts Minecraft to loopback interfaces."""
+    cleaned = raw_ip.strip().lower()
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_server_properties_for_proxy(
+    world_dir: Path,
+    *,
+    proxy_enabled: bool,
+    allow_non_loopback: bool = False,
+) -> None:
+    """Fail closed when ``proxy_enabled=True`` runs ``online-mode=false`` without loopback bind.
+
+    When Gate/Velocity proxy forwarding is active, the backend Minecraft server runs
+    with ``online-mode=false``. Leaving ``server-ip`` empty (``0.0.0.0``) or bound to
+    a LAN/WAN interface lets any attacker bypass the proxy and join with any OP UUID
+    (NV-03).
+    """
+    if not proxy_enabled or allow_non_loopback:
+        return
+    props_path = world_dir / "server.properties"
+    if props_path.is_symlink():
+        raise CommandValidationError(
+            "Refusing symlinked server.properties inside world_dir."
+        )
+    if not props_path.is_file():
+        return
+
+    online_mode = "true"
+    server_ip = ""
+    try:
+        raw_text = props_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise CommandValidationError(f"Unable to read server.properties: {exc}") from exc
+
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", "!")):
+            continue
+        if "=" in stripped:
+            key, val = stripped.split("=", 1)
+        elif ":" in stripped:
+            key, val = stripped.split(":", 1)
+        else:
+            continue
+        key_norm = key.strip().lower()
+        val_norm = val.strip()
+        if key_norm == "online-mode":
+            online_mode = val_norm.lower()
+        elif key_norm == "server-ip":
+            server_ip = val_norm
+
+    if online_mode == "false" and not _is_loopback_bind_host(server_ip):
+        raise CommandValidationError(
+            "Refusing to start Minecraft backend with online-mode=false and non-loopback "
+            f"server-ip={server_ip!r} while proxy_enabled=True (NV-03). Set "
+            "server-ip=127.0.0.1 in server.properties (or explicitly set "
+            "allow_non_loopback_proxy_backend=True to override)."
+        )
+
+
 class GameServerManager:
     """Manages the local Minecraft server subprocess lifecycle cleanly across platforms."""
 
@@ -506,6 +578,7 @@ class GameServerManager:
         runtime_dir: Path | None = None,
         process_tracker: ProcessTracker | None = None,
         allow_legacy_start_command: bool = False,
+        allow_non_loopback_proxy_backend: bool = False,
         on_log_line: Callable[[str, bool], None] | None = None,
         on_stdout_line: Callable[[str], None] | None = None,
         on_ready: Callable[[], None] | None = None,
@@ -517,6 +590,7 @@ class GameServerManager:
         )
         self._process_tracker = process_tracker
         self._allow_legacy_start_command = allow_legacy_start_command
+        self._allow_non_loopback_proxy_backend = bool(allow_non_loopback_proxy_backend)
         self._on_log_line = on_log_line
         self._on_stdout_line = on_stdout_line
         self._on_ready = on_ready
@@ -562,6 +636,14 @@ class GameServerManager:
         if self.is_running():
             self._log.warning("[GameServer] Server is already running.")
             return True
+
+        await anyio.to_thread.run_sync(
+            lambda: validate_server_properties_for_proxy(
+                self._world_dir,
+                proxy_enabled=config.proxy_enabled,
+                allow_non_loopback=self._allow_non_loopback_proxy_backend,
+            )
+        )
 
         java_exe = (
             java_executable
@@ -785,5 +867,6 @@ __all__ = [
     "resolve_java_executable",
     "validate_memory_spec",
     "validate_server_jar",
+    "validate_server_properties_for_proxy",
     "verify_java_executable",
 ]

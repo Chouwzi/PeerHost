@@ -279,6 +279,7 @@ class ClientApp:
                 runtime_dir=self._settings.runtime_dir,
                 process_tracker=self._process_tracker,
                 allow_legacy_start_command=self._settings.allow_legacy_start_command,
+                allow_non_loopback_proxy_backend=self._settings.allow_non_loopback_proxy_backend,
                 on_stdout_line=self._handle_game_stdout_line,
                 logger=self._ui.get_logger("peerhost.client.game_server"),
             )
@@ -298,6 +299,7 @@ class ClientApp:
                 auth_token=self._settings.tunnel_auth_token,
                 rathole_remote_public_key=self._settings.rathole_remote_public_key,
                 trusted_ca_file=self._settings.frp_tls_trusted_ca_file or None,
+                frp_require_trusted_ca=self._settings.frp_require_trusted_ca,
                 host_id=self._settings.host_id,
                 epoch=self._host_epoch,
                 process_tracker=self._process_tracker,

@@ -866,6 +866,11 @@ while True:
 """,
         )
         pin = sha256_file(fake_bin)
+        ca_file = tmp_path / "ca.crt"
+        ca_file.write_text(
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            encoding="utf-8",
+        )
         mgr = ClientTunnelManager(
             world_dir,
             cache_dir=cache_dir,
@@ -875,6 +880,7 @@ while True:
             server_addr="vps.example.com:2333",
             auth_token="shared-secret-token",
             rathole_remote_public_key="noise-pubkey-value",
+            trusted_ca_file=ca_file if provider == "frp" else None,
             host_id="hostA",
             epoch=3,
             slot_port=25603,

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from peerhost.client.app import ClientApp
@@ -1786,6 +1788,224 @@ class TestTask6PinningWsPreAuthAuditRateLimitAndRevocations:
                 headers={"Cookie": f"ph_admin={cookie_val}"},
             )
             assert r_me.status_code == 401, r_me.text
+
+
+class TestTask8EdgeAndSupplyChainHardening:
+    """Wave 3 Task 8: NV-02 frp CA pin, NV-03 loopback proxy guard, F-20 & NV-04."""
+
+    def test_nv02_frp_requires_trusted_ca_by_default_and_allows_explicit_opt_out(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.client.config import ClientSettings
+        from peerhost.client.tunnel import ClientTunnelManager
+
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        fake_frpc = tmp_path / "frpc"
+        fake_frpc.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        cs = ClientSettings(server_url="https://coord.example.com", base_dir=tmp_path)
+        assert cs.frp_require_trusted_ca is True
+
+        # Default frp_require_trusted_ca=True MUST refuse launching frpc without a CA file.
+        mgr_no_ca = ClientTunnelManager(
+            world_dir,
+            cache_dir=cache_dir,
+            provider="frp",
+            binary_path=fake_frpc,
+            server_addr="vps.example.com:7000",
+            auth_token="shared-token",
+            trusted_ca_file=None,
+        )
+        with pytest.raises(ValueError, match="frp_tls_trusted_ca_file"):
+            mgr_no_ca._prepare_provider_host_command(
+                fake_frpc,
+                host_id="h1",
+                epoch=1,
+                slot_port=25600,
+                local_game_port=25565,
+            )
+
+        # Supplying a valid CA file outside world_dir succeeds.
+        ca_file = tmp_path / "ca.crt"
+        ca_file.write_text("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
+        mgr_with_ca = ClientTunnelManager(
+            world_dir,
+            cache_dir=cache_dir,
+            provider="frp",
+            binary_path=fake_frpc,
+            server_addr="vps.example.com:7000",
+            auth_token="shared-token",
+            trusted_ca_file=ca_file,
+        )
+        _, _, _, cfg_ca, _ = mgr_with_ca._prepare_provider_host_command(
+            fake_frpc,
+            host_id="h1",
+            epoch=1,
+            slot_port=25600,
+            local_game_port=25565,
+        )
+        assert cfg_ca is not None
+        cfg_ca.unlink(missing_ok=True)
+
+        # Explicit opt-out permits legacy unverified TLS for local testing.
+        mgr_opt_out = ClientTunnelManager(
+            world_dir,
+            cache_dir=cache_dir,
+            provider="frp",
+            binary_path=fake_frpc,
+            server_addr="vps.example.com:7000",
+            auth_token="shared-token",
+            trusted_ca_file=None,
+            frp_require_trusted_ca=False,
+        )
+        _, _, _, cfg_opt, _ = mgr_opt_out._prepare_provider_host_command(
+            fake_frpc,
+            host_id="h1",
+            epoch=1,
+            slot_port=25600,
+            local_game_port=25565,
+        )
+        assert cfg_opt is not None
+        cfg_opt.unlink(missing_ok=True)
+
+    @pytest.mark.asyncio
+    async def test_nv03_proxy_online_mode_false_requires_loopback_server_ip(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.client.game_server import (
+            CommandValidationError,
+            GameServerManager,
+            validate_server_properties_for_proxy,
+        )
+        from peerhost.shared.protocol import WorldSyncConfigResponse
+
+        world_dir = tmp_path / "world"
+        world_dir.mkdir()
+        (world_dir / "server.jar").write_bytes(b"PK\x03\x04fakejar")
+
+        # Unsafe: online-mode=false with blank or wildcard server-ip under proxy_enabled=True
+        for unsafe_ip in ("", "0.0.0.0", "192.168.1.50"):  # noqa: S104
+            (world_dir / "server.properties").write_text(
+                f"online-mode=false\nserver-ip={unsafe_ip}\nserver-port=25565\n",
+                encoding="utf-8",
+            )
+            with pytest.raises(CommandValidationError, match="server-ip"):
+                validate_server_properties_for_proxy(world_dir, proxy_enabled=True)
+
+        # GameServerManager.start() MUST enforce this guard before spawning java!
+        (world_dir / "server.properties").write_text(
+            "online-mode=false\nserver-ip=\nserver-port=25565\n",
+            encoding="utf-8",
+        )
+        mgr = GameServerManager(world_dir)
+        proxy_cfg = WorldSyncConfigResponse(
+            restricted=[],
+            ignored=[],
+            readonly=[],
+            proxy_enabled=True,
+            server_jar="server.jar",
+        )
+        with pytest.raises(CommandValidationError, match="server-ip"):
+            await mgr.start(proxy_cfg, java_executable="/usr/bin/java")
+
+        # Safe cases: loopback IPs, online-mode=true, proxy_enabled=False, or explicit opt-out.
+        for safe_ip in ("127.0.0.1", "::1", "localhost"):
+            (world_dir / "server.properties").write_text(
+                f"online-mode=false\nserver-ip={safe_ip}\n",
+                encoding="utf-8",
+            )
+            validate_server_properties_for_proxy(world_dir, proxy_enabled=True)
+
+        (world_dir / "server.properties").write_text(
+            "online-mode=true\nserver-ip=\n",
+            encoding="utf-8",
+        )
+        validate_server_properties_for_proxy(world_dir, proxy_enabled=True)
+
+        (world_dir / "server.properties").write_text(
+            "online-mode=false\nserver-ip=0.0.0.0\n",
+            encoding="utf-8",
+        )
+        validate_server_properties_for_proxy(world_dir, proxy_enabled=False)
+        validate_server_properties_for_proxy(
+            world_dir, proxy_enabled=True, allow_non_loopback=True
+        )
+
+    def test_f20_and_nv04_setup_pins_launcher_sha256_and_warns_on_insecure_modes(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        import logging
+
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import (
+            compute_launcher_sha256,
+            render_launcher_config_payload,
+            write_setup_files,
+        )
+        from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, DEFAULT_SYNC_POLICY
+
+        # Setup repo_root with a real client_launcher/launcher.py file to hash-pin.
+        repo_root = tmp_path / "repo"
+        (repo_root / "client_launcher").mkdir(parents=True)
+        launcher_bytes = b"print('peerhost-launcher-v3')\n"
+        (repo_root / "client_launcher" / "launcher.py").write_bytes(launcher_bytes)
+        expected_sha = sha256_bytes(launcher_bytes)
+        assert compute_launcher_sha256(repo_root) == expected_sha
+
+        lan_plan = SetupPlan(
+            language="en",
+            public_mode="lan",
+            anti_kick=False,
+            tunnel_provider="none",
+            coordinator_runtime="manual",
+            public_api_host="192.168.1.10",
+            game_hostname="192.168.1.10",
+            target_uid=os.getuid(),
+            target_gid=os.getgid(),
+        )
+        secrets = generate_secrets(lan_plan)
+        with caplog.at_level(logging.WARNING):
+            rendered = write_setup_files(repo_root, lan_plan, secrets)
+
+        # F-20: onboarding launcher.json is generated with pinned launcher_sha256!
+        launcher_json_path = rendered.onboarding_dir / "launcher.json"
+        assert launcher_json_path.is_file()
+        launcher_cfg = json.loads(launcher_json_path.read_text(encoding="utf-8"))
+        assert launcher_cfg["launcher_sha256"] == expected_sha
+        assert launcher_cfg["require_pinned_launcher_hash"] is True
+
+        # Optional get_pip_sha256 pinning sets require_pinned_runtime_hashes=True.
+        pip_sha = "a" * 64
+        pinned_payload = render_launcher_config_payload(
+            lan_plan, repo_root, get_pip_sha256=pip_sha
+        )
+        assert pinned_payload["get_pip_sha256"] == pip_sha
+        assert pinned_payload["require_pinned_runtime_hashes"] is True
+
+        # Policy blocks launcher.json and participant-settings.json from sync/dist leaks.
+        for secret_file in ("launcher.json", "participant-settings.json"):
+            assert DEFAULT_SYNC_POLICY.can_upload(secret_file)[0] is False
+            assert DEFAULT_DISTRIBUTION_POLICY.is_allowed(secret_file) is False
+
+        # NV-04: public_mode="lan" emits SECURITY WARNING in logs & CONNECT_GUIDE.txt.
+        assert any("SECURITY WARNING" in rec.getMessage() for rec in caplog.records)
+        guide_text = rendered.guide_path.read_text(encoding="utf-8")
+        assert "HTTP" in guide_text and "WARNING" in guide_text.upper()
+
+        # NV-04: ServerSettings.validate_runtime() warns loudly on allow_anonymous_read=True.
+        caplog.clear()
+        anon_settings = _server_settings(tmp_path / "anon", allow_anonymous_read=True)
+        with caplog.at_level(logging.WARNING):
+            anon_settings.validate_runtime()
+        assert any(
+            "SECURITY WARNING" in rec.getMessage() and "ALLOW_ANONYMOUS_READ" in rec.getMessage()
+            for rec in caplog.records
+        )
+
 
 
 

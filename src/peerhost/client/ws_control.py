@@ -1012,9 +1012,13 @@ class WsControlClient:
     async def _default_connect(self, url: str) -> Any:
         import websockets.asyncio.client as ws_client
 
+        from peerhost.shared.protocol import API_KEY_HEADER
+
+        headers = {API_KEY_HEADER: self._api_key} if self._api_key else None
         return ws_client.connect(
             url,
             origin=None,
+            additional_headers=headers,
             open_timeout=5.0,
             ping_interval=None,
             ping_timeout=None,

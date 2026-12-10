@@ -46,7 +46,7 @@ DEFAULT_TRUSTED_PROXY_IPS: tuple[str, ...] = ("127.0.0.1", "::1")
 # Configurable server bind address default (overridable via PEERHOST_HOST / PEERHOST_SERVER_HOST).
 DEFAULT_BIND_HOST: str = "0.0.0.0"  # noqa: S104  # nosec B104
 
-DEFAULT_RETAIN_SNAPSHOTS: int = 5
+DEFAULT_RETAIN_SNAPSHOTS: int = 30
 DEFAULT_MAX_ORPHAN_BLOB_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_BATCH_WIRE_BYTES: int = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MAX_BATCH_RAW_BYTES: int = 128 * 1024 * 1024  # 128 MiB
@@ -223,6 +223,7 @@ class ServerSettings(BaseSettings):
 
     # --- v3 Delta Sync, Snapshots, WS Failover & Game Proxy ---
     retain_snapshots: int = Field(default=DEFAULT_RETAIN_SNAPSHOTS, ge=1)
+    max_commits_per_minute: int = Field(default=12, ge=1)
     max_orphan_blob_bytes: int = Field(default=DEFAULT_MAX_ORPHAN_BLOB_BYTES, ge=0)
     orphan_gc_interval_seconds: float = Field(default=300.0, ge=0.0, allow_inf_nan=False)
     orphan_gc_grace_seconds: float = Field(default=600.0, ge=0.0, allow_inf_nan=False)

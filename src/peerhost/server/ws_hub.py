@@ -58,7 +58,7 @@ from peerhost.server.proxy import (
     SlotAllocator,
     format_slot_name,
 )
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import (
     EpochStaleError,
     SessionStore,
@@ -86,9 +86,9 @@ from peerhost.shared.protocol import (
 logger = logging.getLogger(__name__)
 
 WS_MAX_CONNECTIONS: int = 64
-WS_MAX_PREAUTH_PER_IP: int = 16
+WS_MAX_PREAUTH_PER_IP: int = 4
 WS_MAX_POSTAUTH_PER_IP: int = 16
-WS_AUTH_TIMEOUT_SECONDS: float = 5.0
+WS_AUTH_TIMEOUT_SECONDS: float = 2.0
 WS_MAX_FRAME_BYTES: int = 65_536
 WS_INBOUND_RATE_LIMIT: int = 30
 WS_INBOUND_RATE_WINDOW_SECONDS: float = 1.0
@@ -272,6 +272,7 @@ class WsHub:
         peer_registry: PeerRegistryStore | None = None,
         legacy_api_key_role: Literal["host", "participant", "disabled"] = "host",
         auth_failure_limiter: RateLimiter | None = None,
+        revoked_jti_limiter: RateLimiter | None = None,
         get_head_rev: Callable[[], int] | None = None,
         limbo_server: str = DEFAULT_LIMBO_SERVER,
         max_connections: int = WS_MAX_CONNECTIONS,
@@ -328,6 +329,9 @@ class WsHub:
         self._peer_registry = peer_registry
         self._legacy_api_key_role = legacy_api_key_role
         self._auth_failure_limiter = auth_failure_limiter
+        self._revoked_jti_limiter = (
+            revoked_jti_limiter if revoked_jti_limiter is not None else auth_failure_limiter
+        )
         self._get_head_rev_cb = get_head_rev
         self._limbo_server = validate_safe_identifier(limbo_server, name="limbo_server")
 
@@ -652,11 +656,25 @@ class WsHub:
         return "unknown"
 
     def _record_auth_failure(self, client_ip: str, *, revoked_jti: str | None = None) -> None:
-        if self._auth_failure_limiter is None:
-            return
-        if revoked_jti:
-            self._auth_failure_limiter.allow(f"revoked_jti:{revoked_jti}")
-        self._auth_failure_limiter.allow(f"auth_failure:{client_ip}")
+        if revoked_jti and self._revoked_jti_limiter is not None:
+            self._revoked_jti_limiter.allow(f"revoked_jti:{revoked_jti}")
+        if self._auth_failure_limiter is not None:
+            self._auth_failure_limiter.allow(f"auth_failure:{normalize_rate_limit_ip(client_ip)}")
+
+    async def _has_valid_upgrade_api_key(self, websocket: WebSocket) -> bool:
+        """Return ``True`` when the WS HTTP upgrade already carries a valid ``X-API-Key`` (F-12)."""
+        header_key = websocket.headers.get(API_KEY_HEADER.lower()) or websocket.headers.get(
+            API_KEY_HEADER
+        )
+        if not header_key:
+            return False
+        if is_peer_token_format(header_key):
+            if self._peer_registry is None:
+                return False
+            return (await self._peer_registry.authenticate_token(header_key)) is not None
+        if self._legacy_api_key_role != "disabled" and self._api_key:
+            return TokenService.verify_api_key(header_key, self._api_key)
+        return False
 
     async def handle_connection(
         self,
@@ -688,8 +706,10 @@ class WsHub:
             return
 
         resolved_ip = self._extract_client_ip(websocket, client_ip)
+        norm_ip = normalize_rate_limit_ip(resolved_ip)
 
-        # Pre-accept guard 3: global, global pre-auth, and per-IP pre-auth connection caps (SEC-03).
+        # Pre-accept guard 3: global cap always enforced; authenticated X-API-Key upgrade
+        # bypasses unauthenticated pre-auth slot pools so floods cannot starve peers (F-12).
         if self._total_connections >= self._max_connections:
             await _reject_before_accept(
                 websocket,
@@ -698,27 +718,30 @@ class WsHub:
                 reason="Server connection cap reached.",
             )
             return
-        total_preauth = sum(self._preauth_by_ip.values())
-        if total_preauth >= self._max_preauth_global:
-            await _reject_before_accept(
-                websocket,
-                status_code=503,
-                close_code=WS_CLOSE_TRY_AGAIN_LATER,
-                reason="Server pre-auth connection cap reached.",
-            )
-            return
-        current_preauth = self._preauth_by_ip.get(resolved_ip, 0)
-        if current_preauth >= self._max_preauth_per_ip:
-            await _reject_before_accept(
-                websocket,
-                status_code=429,
-                close_code=WS_CLOSE_TRY_AGAIN_LATER,
-                reason="Too many pending connections from IP.",
-            )
-            return
+
+        upgrade_authed = await self._has_valid_upgrade_api_key(websocket)
+        current_preauth = self._preauth_by_ip.get(norm_ip, 0)
+        if not upgrade_authed:
+            total_preauth = sum(self._preauth_by_ip.values())
+            if total_preauth >= self._max_preauth_global:
+                await _reject_before_accept(
+                    websocket,
+                    status_code=503,
+                    close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                    reason="Server pre-auth connection cap reached.",
+                )
+                return
+            if current_preauth >= self._max_preauth_per_ip:
+                await _reject_before_accept(
+                    websocket,
+                    status_code=429,
+                    close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                    reason="Too many pending connections from IP.",
+                )
+                return
 
         if self._auth_failure_limiter is not None:
-            allowed, _ = self._auth_failure_limiter.check(f"auth_failure:{resolved_ip}")
+            allowed, _ = self._auth_failure_limiter.check(f"auth_failure:{norm_ip}")
             if not allowed:
                 await _reject_before_accept(
                     websocket,
@@ -729,15 +752,18 @@ class WsHub:
                 return
 
         self._total_connections += 1
-        self._preauth_by_ip[resolved_ip] = current_preauth + 1
-        preauth_active = True
+        preauth_active = False
+        if not upgrade_authed:
+            self._preauth_by_ip[norm_ip] = current_preauth + 1
+            preauth_active = True
         conn: _PeerConnection | None = None
 
         try:
             await websocket.accept()
             conn = await self._authenticate_first_frame(websocket, resolved_ip)
-            self._decrement_preauth(resolved_ip)
-            preauth_active = False
+            if preauth_active:
+                self._decrement_preauth(norm_ip)
+                preauth_active = False
 
             if conn is None:
                 return
@@ -752,7 +778,7 @@ class WsHub:
             pass
         finally:
             if preauth_active:
-                self._decrement_preauth(resolved_ip)
+                self._decrement_preauth(norm_ip)
             self._total_connections = max(0, self._total_connections - 1)
             if conn is not None:
                 await self._cleanup_connection(conn)
@@ -772,9 +798,9 @@ class WsHub:
             self._postauth_by_ip[client_ip] = remaining
 
     def _is_jti_rate_limited(self, jti: str) -> bool:
-        if self._auth_failure_limiter is None:
+        if self._revoked_jti_limiter is None:
             return False
-        allowed, _ = self._auth_failure_limiter.check(f"revoked_jti:{jti}")
+        allowed, _ = self._revoked_jti_limiter.check(f"revoked_jti:{jti}")
         return not allowed
 
     async def _authenticate_first_frame(

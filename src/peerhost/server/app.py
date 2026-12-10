@@ -512,6 +512,10 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_requests=settings.rate_limit_requests,
         window_seconds=settings.rate_limit_window_seconds,
     )
+    revoked_jti_limiter = RateLimiter(
+        max_requests=settings.rate_limit_requests,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
     console_rate_limiter = RateLimiter(
         max_requests=_CONSOLE_RATE_LIMIT_REQUESTS,
         window_seconds=_CONSOLE_RATE_LIMIT_WINDOW_SECONDS,
@@ -566,17 +570,24 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         peer_registry=peer_registry,
         legacy_api_key_role=settings.legacy_api_key_role,
         auth_failure_limiter=auth_failure_limiter,
+        revoked_jti_limiter=revoked_jti_limiter,
         get_head_rev=lambda: int(getattr(app.state, "head_rev", 0)),
         limbo_server=settings.limbo_server,
         ping_interval_seconds=settings.ws_heartbeat_interval,
         suspect_seconds=suspect_seconds,
         dead_seconds=dead_seconds,
     )
+    audit_log = AuditLogStore(
+        settings.resolved_meta_dir / "audit.db",
+        max_rows=settings.admin_audit_max_rows,
+        event_bus=event_bus,
+    )
     admin_auth = AdminAuthService(
         secret_key=settings.secret_key,
         admin_key=settings.admin_key,
         api_key=settings.api_key,
         session_ttl_seconds=settings.admin_session_ttl_seconds,
+        on_revoke_jti=audit_log.record_revoked_jti,
     )
     admin_files = AdminFileStore(
         settings.resolved_world_dir,
@@ -588,11 +599,6 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_world_files=settings.max_world_files,
         is_host_locked=lambda: _is_session_locked_sync(app),
         on_mutated=lambda _rel: app.state.world_store.invalidate_manifest_cache(),
-    )
-    audit_log = AuditLogStore(
-        settings.resolved_meta_dir / "audit.db",
-        max_rows=settings.admin_audit_max_rows,
-        event_bus=event_bus,
     )
 
     telemetry = TelemetryCollector(
@@ -613,6 +619,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.distribution_store = distribution_store
     app.state.rate_limiter = rate_limiter
     app.state.auth_failure_limiter = auth_failure_limiter
+    app.state.revoked_jti_limiter = revoked_jti_limiter
     app.state.console_rate_limiter = console_rate_limiter
     app.state.peer_registry = peer_registry
     app.state.blob_fetch_semaphore = asyncio.Semaphore(settings.max_concurrent_blob_fetches)
@@ -777,6 +784,9 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         # Open isolated SQLite WAL stores lazily on lifespan startup.
         await snapshot_store.open()
         await anyio.to_thread.run_sync(audit_log.open)
+        persisted_revoked = await anyio.to_thread.run_sync(audit_log.load_active_revoked_jtis)
+        if persisted_revoked:
+            application.state.admin_auth.load_revoked_jtis(persisted_revoked)
 
         # Threat model T2: seed monotonic host_epoch from persisted snapshot history.
         max_snap_epoch = await snapshot_store.max_epoch()

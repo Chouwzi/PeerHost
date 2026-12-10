@@ -904,6 +904,29 @@ async def commit_world_snapshot(
             detail=f"{EPOCH_HEADER} header conflicts with expected_epoch in request body.",
         )
 
+    # F-05: Reject empty no-op commits on non-genesis snapshots so a rogue Host cannot
+    # rapidly roll snapshot retention without changing any world state.
+    if payload.base_rev > 0 and not payload.files and not payload.deleted:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "detail": "Snapshot commit must include at least one changed or deleted file.",
+                "code": "EMPTY_SNAPSHOT",
+            },
+        )
+
+    # F-05: Bound per-host snapshot commit frequency independently of batch upload quota.
+    commit_allowed, commit_retry = rate_limiter.allow(
+        f"snapshot_commit_host:{verified.subject}",
+        max_requests=settings.max_commits_per_minute,
+    )
+    if not commit_allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many snapshot commits for this Host. Please wait before retrying.",
+            headers={"Retry-After": str(commit_retry)},
+        )
+
     # F-07: Stream-verify fixed_4k whole-file BLAKE3 digests strictly BEFORE acquiring
     # commit_guard (.session.lock -> _write_lock) so slow disk hashing never stalls Host leases.
     try:

@@ -117,7 +117,9 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_BATCH_FRAMES: int = MAX_BLOBS_FETCH_REQUEST  # 4,096 frames
 DEFAULT_MAX_ORPHAN_BLOB_BYTES: int = 512 * 1024 * 1024  # 512 MiB unreferenced blob cap
-DEFAULT_RETAIN_SNAPSHOTS: int = 5
+DEFAULT_RETAIN_SNAPSHOTS: int = 30
+DEFAULT_EPOCH_PIN_TTL_SECONDS: float = 86_400.0
+DEFAULT_DAILY_ANCHOR_TTL_SECONDS: float = 7.0 * 86_400.0
 DEFAULT_SNAPSHOT_CACHE_SIZE: int = 4
 DEFAULT_CHECKPOINT_INTERVAL: int = 50
 DEFAULT_COLD_ARCHIVE_CHUNK_SIZE: int = 65_536
@@ -179,7 +181,9 @@ _SCHEMA_SQL: tuple[str, ...] = (
         uploaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK (uploaded_bytes >= 0),
         changed_files INTEGER NOT NULL DEFAULT 0 CHECK (changed_files >= 0),
         deleted_files INTEGER NOT NULL DEFAULT 0 CHECK (deleted_files >= 0),
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        pinned_until REAL,
+        pin_reason TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -903,6 +907,14 @@ class SnapshotStore:
             conn.execute("BEGIN IMMEDIATE")
             for stmt in _SCHEMA_SQL:
                 conn.execute(stmt)
+            # F-05: Backward-compatible migration for existing snapshots.db files.
+            snap_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(snapshots)").fetchall()
+            }
+            if "pinned_until" not in snap_cols:
+                conn.execute("ALTER TABLE snapshots ADD COLUMN pinned_until REAL")
+            if "pin_reason" not in snap_cols:
+                conn.execute("ALTER TABLE snapshots ADD COLUMN pin_reason TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (_SCHEMA_VERSION,),
@@ -1912,9 +1924,66 @@ class SnapshotStore:
             for rev in revs:
                 self._snapshot_cache.pop(rev, None)
 
+    def _pin_snapshot_durable_locked(
+        self,
+        conn: sqlite3.Connection,
+        rev: int,
+        *,
+        pinned_until: float,
+        reason: str,
+    ) -> bool:
+        cur = conn.execute(
+            "UPDATE snapshots "
+            "SET pinned_until = MAX(COALESCE(pinned_until, 0.0), ?), "
+            "    pin_reason = CASE WHEN pin_reason = '' THEN ? ELSE pin_reason END "
+            "WHERE rev = ?",
+            (float(pinned_until), reason[:64], rev),
+        )
+        return cur.rowcount > 0
+
+    def pin_snapshot_durable_sync(
+        self,
+        rev: int,
+        *,
+        ttl_seconds: float,
+        reason: str = "admin",
+    ) -> bool:
+        """Durably pin ``rev`` in SQLite for ``ttl_seconds`` so retention pruning keeps it."""
+        _validate_int_bound(rev, name="rev", minimum=1)
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive.")
+        pinned_until = time.time() + float(ttl_seconds)
+        with self._write_lock:
+            conn = self._ensure_open_locked()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                updated = self._pin_snapshot_durable_locked(
+                    conn, rev, pinned_until=pinned_until, reason=reason
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+        return updated
+
+    async def pin_snapshot_durable(
+        self,
+        rev: int,
+        *,
+        ttl_seconds: float,
+        reason: str = "admin",
+    ) -> bool:
+        """Async wrapper around :meth:`pin_snapshot_durable_sync`."""
+        return await anyio.to_thread.run_sync(
+            lambda: self.pin_snapshot_durable_sync(rev, ttl_seconds=ttl_seconds, reason=reason)
+        )
+
     def _prune_excess_snapshots_locked(self, conn: sqlite3.Connection, now_ts: float) -> list[int]:
         """Prune oldest unpinned snapshots exceeding ``retain_snapshots`` and adjust ref_counts."""
-        rows = conn.execute("SELECT rev FROM snapshots ORDER BY rev DESC").fetchall()
+        rows = conn.execute(
+            "SELECT rev, pinned_until FROM snapshots ORDER BY rev DESC"
+        ).fetchall()
         if len(rows) <= self._retain_snapshots:
             return []
 
@@ -1926,7 +1995,11 @@ class SnapshotStore:
         pruned: list[int] = []
         for row in rows[self._retain_snapshots :]:
             candidate_rev = int(row["rev"])
-            if candidate_rev in keep_revs or candidate_rev in pinned:
+            raw_pinned_until = row["pinned_until"]
+            is_durably_pinned = (
+                raw_pinned_until is not None and float(raw_pinned_until) > now_ts
+            )
+            if candidate_rev in keep_revs or candidate_rev in pinned or is_durably_pinned:
                 continue
             ref_deltas: Counter[str] = Counter()
             for frow in conn.execute(
@@ -2342,6 +2415,14 @@ class SnapshotStore:
                         f"max_world_bytes quota ({self._max_world_bytes} bytes)."
                     )
 
+                prev_meta = (
+                    conn.execute(
+                        "SELECT host_id, host_epoch, tree_digest FROM snapshots WHERE rev = ?",
+                        (head,),
+                    ).fetchone()
+                    if head > 0
+                    else None
+                )
                 new_rev = head + 1
                 detail = self._insert_snapshot_tree_locked(
                     conn,
@@ -2358,7 +2439,37 @@ class SnapshotStore:
                     changed_files=len(normalized_files),
                     deleted_files=deleted_count,
                 )
-                pruned_revs = self._prune_excess_snapshots_locked(conn, time.time())
+                now_ts = time.time()
+                # F-05: Epoch-boundary auto-pinning (24h TTL), deduplicated on tree_digest change.
+                if prev_meta is not None:
+                    prev_host_id = str(prev_meta["host_id"])
+                    prev_epoch = int(prev_meta["host_epoch"])
+                    prev_digest = str(prev_meta["tree_digest"])
+                    if (
+                        (prev_host_id != detail.summary.host_id or prev_epoch != host_epoch)
+                        and detail.summary.tree_digest != prev_digest
+                    ):
+                        self._pin_snapshot_durable_locked(
+                            conn,
+                            head,
+                            pinned_until=now_ts + DEFAULT_EPOCH_PIN_TTL_SECONDS,
+                            reason="epoch_boundary",
+                        )
+                # F-05: Daily anchor auto-pin (7d TTL, once/24h) when retain_snapshots >= 2.
+                if self._retain_snapshots >= 2 and detail.summary.file_count > 0:
+                    recent_anchor = conn.execute(
+                        "SELECT 1 FROM snapshots "
+                        "WHERE pin_reason = 'daily_anchor' AND pinned_until > ? LIMIT 1",
+                        (now_ts + (DEFAULT_DAILY_ANCHOR_TTL_SECONDS - 86_400.0),),
+                    ).fetchone()
+                    if recent_anchor is None:
+                        self._pin_snapshot_durable_locked(
+                            conn,
+                            new_rev,
+                            pinned_until=now_ts + DEFAULT_DAILY_ANCHOR_TTL_SECONDS,
+                            reason="daily_anchor",
+                        )
+                pruned_revs = self._prune_excess_snapshots_locked(conn, now_ts)
                 conn.execute("COMMIT")
                 self._maybe_checkpoint_locked(conn)
             except BaseException:

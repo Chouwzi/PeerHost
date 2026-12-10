@@ -35,7 +35,7 @@ from peerhost.server.peer_registry import (
     is_peer_token_format,
 )
 from peerhost.server.proxy import ProxyPort
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import (
     EpochStaleError,
     SessionStore,
@@ -114,6 +114,11 @@ def get_rate_limiter(request: Request) -> RateLimiter:
 def get_auth_failure_limiter(request: Request) -> RateLimiter:
     """Return the isolated :class:`RateLimiter` tracking failed auth attempts."""
     return cast(RateLimiter, _state_attr(request, "auth_failure_limiter"))
+
+
+def get_revoked_jti_limiter(request: Request) -> RateLimiter:
+    """Return the dedicated :class:`RateLimiter` isolating ``revoked_jti`` keys (F-14)."""
+    return cast(RateLimiter, _state_attr(request, "revoked_jti_limiter"))
 
 
 def get_snapshot_store(request: Request) -> SnapshotStore:
@@ -354,14 +359,17 @@ def record_auth_failure(
     client_ip: str,
     *,
     revoked_jti: str | None = None,
+    revoked_jti_limiter: RateLimiter | None = None,
 ) -> None:
     """Record a failed authentication attempt; raise HTTP 429 once the budget is exceeded."""
+    jti_limiter = revoked_jti_limiter if revoked_jti_limiter is not None else auth_failure_limiter
     if revoked_jti:
-        jti_allowed, jti_retry = auth_failure_limiter.allow(f"revoked_jti:{revoked_jti}")
+        jti_allowed, jti_retry = jti_limiter.allow(f"revoked_jti:{revoked_jti}")
     else:
         jti_allowed, jti_retry = True, 0
 
-    ip_allowed, ip_retry = auth_failure_limiter.allow(f"auth_failure:{client_ip}")
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    ip_allowed, ip_retry = auth_failure_limiter.allow(f"auth_failure:{norm_ip}")
     if not ip_allowed:
         raise_rate_limited(ip_retry)
     if not jti_allowed:
@@ -445,7 +453,8 @@ async def require_api_key(
         and not is_peer_token_format(x_api_key)
     ):
         return AuthPrincipal(peer_id=None, role="host", is_legacy=True)
-    allowed, retry_after = auth_failure_limiter.check(f"auth_failure:{client_ip}")
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    allowed, retry_after = auth_failure_limiter.check(f"auth_failure:{norm_ip}")
     if not allowed:
         raise_rate_limited(retry_after)
     principal = await resolve_api_key_principal(x_api_key, settings, peer_registry)
@@ -475,6 +484,8 @@ def decode_and_check_revoked_bearer(
     session_store: SessionStore,
     auth_failure_limiter: RateLimiter,
     client_ip: str,
+    *,
+    revoked_jti_limiter: RateLimiter | None = None,
 ) -> VerifiedToken:
     """Cryptographically decode ``token`` and reject throttled revoked JTIs without locking."""
     try:
@@ -487,7 +498,8 @@ def decode_and_check_revoked_bearer(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    jti_allowed, jti_retry = auth_failure_limiter.check(f"revoked_jti:{verified.jti}")
+    jti_limiter = revoked_jti_limiter if revoked_jti_limiter is not None else auth_failure_limiter
+    jti_allowed, jti_retry = jti_limiter.check(f"revoked_jti:{verified.jti}")
     if not jti_allowed:
         raise_rate_limited(jti_retry)
     return verified
@@ -498,11 +510,16 @@ async def require_host_session(
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    revoked_jti_limiter: Annotated[RateLimiter, Depends(get_revoked_jti_limiter)],
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> tuple[str, VerifiedToken]:
     """Verify the Bearer JWT once atomically against the active Lease Lock and optional epoch."""
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
     try:
         active_claims = await session_store.verify_active_host_claims(
@@ -511,10 +528,20 @@ async def require_host_session(
             verified=verified,
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -535,6 +562,7 @@ async def require_read_auth(
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    revoked_jti_limiter: Annotated[RateLimiter, Depends(get_revoked_jti_limiter)],
     peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
     x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
@@ -553,7 +581,7 @@ async def require_read_auth(
         except SessionUnauthorizedError:
             verified = None
         if verified is not None:
-            jti_allowed, _ = auth_failure_limiter.check(f"revoked_jti:{verified.jti}")
+            jti_allowed, _ = revoked_jti_limiter.check(f"revoked_jti:{verified.jti}")
             if jti_allowed:
                 try:
                     active_subject = await session_store.verify_active_host(
@@ -565,7 +593,8 @@ async def require_read_auth(
             else:
                 revoked_jti = verified.jti
 
-    ip_allowed, ip_retry = auth_failure_limiter.check(f"auth_failure:{client_ip}")
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    ip_allowed, ip_retry = auth_failure_limiter.check(f"auth_failure:{norm_ip}")
     if not ip_allowed:
         raise_rate_limited(ip_retry)
 
@@ -584,7 +613,12 @@ async def require_read_auth(
             is_legacy=True,
         )
 
-    record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=revoked_jti)
+    record_auth_failure(
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti=revoked_jti,
+        revoked_jti_limiter=revoked_jti_limiter,
+    )
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Authentication required.",
@@ -599,7 +633,7 @@ def check_rate_limit(scope: str) -> Callable[..., None]:
         client_ip: Annotated[str, Depends(get_client_ip)],
         rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     ) -> None:
-        allowed, retry_after = rate_limiter.allow(f"{scope}:{client_ip}")
+        allowed, retry_after = rate_limiter.allow(f"{scope}:{normalize_rate_limit_ip(client_ip)}")
         if not allowed:
             raise_rate_limited(retry_after)
 
@@ -619,7 +653,7 @@ def check_download_rate_limit(scope: str) -> Callable[..., None]:
             _MIN_DOWNLOAD_RATE_LIMIT,
         )
         allowed, retry_after = rate_limiter.allow(
-            f"{scope}:{client_ip}",
+            f"{scope}:{normalize_rate_limit_ip(client_ip)}",
             max_requests=download_limit,
         )
         if not allowed:

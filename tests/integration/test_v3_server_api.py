@@ -257,7 +257,7 @@ class TestV3ServerSettings:
         assert settings.tunnel_provider == "frp"
         assert settings.proxy_enabled is False
         assert settings.limbo_server == "limbo"
-        assert settings.retain_snapshots == 5
+        assert settings.retain_snapshots == 30
         assert settings.max_orphan_blob_bytes == 512 * 1024 * 1024
         assert settings.max_batch_wire_bytes == 64 * 1024 * 1024
         assert settings.max_batch_raw_bytes == 128 * 1024 * 1024
@@ -2280,7 +2280,8 @@ class TestWave7ServerApiHardening:
             _, total_after_origin = app.state.audit_log.query(limit=200, offset=0)
             assert total_after_origin == 0
 
-            # 5 invalid-key logins are audited, then 15 repeated 429 hits add 0 rows.
+            # F-13: Neither unauthenticated 401 invalid-key logins nor repeated 429 hits
+            # pollute audit_log (tracked via warning logs + bounded admin_login_failures counter).
             for _ in range(5):
                 bad_key = await client.post(
                     f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
@@ -2289,7 +2290,8 @@ class TestWave7ServerApiHardening:
                 )
                 assert bad_key.status_code == 401
             _, total_after_5 = app.state.audit_log.query(limit=200, offset=0)
-            assert total_after_5 == 5
+            assert total_after_5 == 0
+            assert app.state.admin_login_failures == 5
 
             for _ in range(15):
                 limited = await client.post(
@@ -2299,7 +2301,7 @@ class TestWave7ServerApiHardening:
                 )
                 assert limited.status_code == 429
             _, total_after_429 = app.state.audit_log.query(limit=200, offset=0)
-            assert total_after_429 == 5
+            assert total_after_429 == 0
 
     async def test_slot_release_on_delete_session_admin_release_and_monitor_expiry(
         self, tmp_path: Path

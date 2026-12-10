@@ -1476,3 +1476,316 @@ class TestTask5PeerRbacHandoffMaintenanceAndSlots:
         assert participant_payload.get("opt_in_host") is False
 
 
+class TestTask6PinningWsPreAuthAuditRateLimitAndRevocations:
+    """Task 6 (Wave 2): F-05 Pinning, F-12 WS Pre-Auth, F-13 Audit, F-14 RateLimit, F-19 Revoke."""
+
+    async def test_f05_durable_epoch_pinning_retention_30_empty_commit_and_rate_limit(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.snapshot_store import DEFAULT_RETAIN_SNAPSHOTS, SnapshotStore
+
+        assert DEFAULT_RETAIN_SNAPSHOTS == 30
+        default_settings = _server_settings(tmp_path / "defaults")
+        assert default_settings.retain_snapshots == 30
+
+        # 1. Durable epoch-boundary pin survives > retain_snapshots commits AND store restart.
+        store = SnapshotStore(
+            tmp_path / "pin.db",
+            tmp_path / "blobs",
+            retain_snapshots=3,
+        )
+        await store.open()
+        try:
+            b0 = b"clean-world-before-rogue"
+            h0 = blake3_bytes(b0)
+            w0 = encode_blob_batch([(h0, b0, False)])
+
+            async def _it0() -> AsyncIterator[bytes]:
+                yield w0
+
+            await store.put_blob_batch(_it0())
+            rev1 = await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="honest-host",
+                files=[
+                    SnapshotFileSpec(
+                        path="world/level.dat",
+                        mode="whole",
+                        size_bytes=len(b0),
+                        blake3_hex=h0,
+                        sha256_hex=sha256_bytes(b0),
+                        blob_hash=h0,
+                        mtime_ns=1,
+                        chunks=[],
+                    )
+                ],
+            )
+            assert rev1.summary.rev == 1
+
+            # Rogue host takes over on epoch 2 and commits 6 different revisions (> retain=3).
+            prev = 1
+            for i in range(6):
+                payload = f"rogue-spam-{i}".encode()
+                hi = blake3_bytes(payload)
+                wi = encode_blob_batch([(hi, payload, False)])
+
+                async def _iti(data: bytes = wi) -> AsyncIterator[bytes]:
+                    yield data
+
+                await store.put_blob_batch(_iti())
+                c = await store.commit_snapshot(
+                    base_rev=prev,
+                    host_epoch=2,
+                    host_id="rogue-host",
+                    files=[
+                        SnapshotFileSpec(
+                            path="world/level.dat",
+                            mode="whole",
+                            size_bytes=len(payload),
+                            blake3_hex=hi,
+                            sha256_hex=sha256_bytes(payload),
+                            blob_hash=hi,
+                            mtime_ns=i + 2,
+                            chunks=[],
+                        )
+                    ],
+                )
+                prev = c.summary.rev
+        finally:
+            await store.close()
+
+        # Re-open store from disk -> rev 1 (epoch boundary!) MUST still exist and be readable!
+        reopened = SnapshotStore(tmp_path / "pin.db", tmp_path / "blobs", retain_snapshots=3)
+        await reopened.open()
+        try:
+            detail_1, _ = await reopened.get_snapshot(1)
+            assert detail_1.summary.rev == 1
+            assert detail_1.summary.host_id == "honest-host"
+        finally:
+            await reopened.close()
+
+        # 2. HTTP POST /world/snapshots rejects empty no-op commit (base_rev > 0) with 400
+        #    EMPTY_SNAPSHOT and enforces per-host commit rate limit (429).
+        settings = _server_settings(tmp_path / "srv", max_commits_per_minute=2)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            claim = client.post(
+                "/world/session", json={"host_id": "h1"}, headers={"X-API-Key": "k" * 32}
+            )
+            tok = claim.json()["token"]
+            epoch = claim.json()["host_epoch"]
+            hdr = {"Authorization": f"Bearer {tok}", "X-PeerHost-Epoch": str(epoch)}
+
+            # Upload 3 distinct blobs
+            blobs = [f"v-{i}".encode() for i in range(3)]
+            hashes = [blake3_bytes(b) for b in blobs]
+            wire = encode_blob_batch([(h, b, False) for h, b in zip(hashes, blobs, strict=True)])
+            assert (
+                client.post(
+                    "/world/blobs/batch",
+                    content=wire,
+                    headers={**hdr, "Content-Type": "application/octet-stream"},
+                ).status_code
+                in (200, 201)
+            )
+
+            # Commit rev 1 succeeds
+            r1 = client.post(
+                "/world/snapshots",
+                json={
+                    "base_rev": 0,
+                    "expected_epoch": epoch,
+                    "files": [
+                        {
+                            "path": "world/a.dat",
+                            "mode": "whole",
+                            "size_bytes": len(blobs[0]),
+                            "blake3_hex": hashes[0],
+                            "sha256_hex": sha256_bytes(blobs[0]),
+                            "blob_hash": hashes[0],
+                            "mtime_ns": 1,
+                            "chunks": [],
+                        }
+                    ],
+                    "deleted": [],
+                },
+                headers=hdr,
+            )
+            assert r1.status_code == 201, r1.text
+
+            # Empty no-op commit when base_rev > 0 -> 400 EMPTY_SNAPSHOT
+            r_empty = client.post(
+                "/world/snapshots",
+                json={"base_rev": 1, "expected_epoch": epoch, "files": [], "deleted": []},
+                headers=hdr,
+            )
+            assert r_empty.status_code == 400, r_empty.text
+            assert r_empty.json().get("code") == "EMPTY_SNAPSHOT"
+
+            # Second real commit succeeds, third within 1 min hits 429 per-host commit limit
+            r2 = client.post(
+                "/world/snapshots",
+                json={
+                    "base_rev": 1,
+                    "expected_epoch": epoch,
+                    "files": [
+                        {
+                            "path": "world/a.dat",
+                            "mode": "whole",
+                            "size_bytes": len(blobs[1]),
+                            "blake3_hex": hashes[1],
+                            "sha256_hex": sha256_bytes(blobs[1]),
+                            "blob_hash": hashes[1],
+                            "mtime_ns": 2,
+                            "chunks": [],
+                        }
+                    ],
+                    "deleted": [],
+                },
+                headers=hdr,
+            )
+            assert r2.status_code == 201, r2.text
+
+            r3 = client.post(
+                "/world/snapshots",
+                json={
+                    "base_rev": 2,
+                    "expected_epoch": epoch,
+                    "files": [
+                        {
+                            "path": "world/a.dat",
+                            "mode": "whole",
+                            "size_bytes": len(blobs[2]),
+                            "blake3_hex": hashes[2],
+                            "sha256_hex": sha256_bytes(blobs[2]),
+                            "blob_hash": hashes[2],
+                            "mtime_ns": 3,
+                            "chunks": [],
+                        }
+                    ],
+                    "deleted": [],
+                },
+                headers=hdr,
+            )
+            assert r3.status_code == 429, r3.text
+
+    def test_f12_ws_preauth_caps_and_authenticated_upgrade_header_bypass(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.ws_hub import WS_AUTH_TIMEOUT_SECONDS, WS_MAX_PREAUTH_PER_IP
+
+        assert WS_MAX_PREAUTH_PER_IP == 4
+        assert WS_AUTH_TIMEOUT_SECONDS == 2.0
+
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver", client=("127.0.0.1", 50000)) as client:
+            hub = app.state.ws_hub
+            # Simulate attacker saturating the unauthenticated global & per-IP pre-auth pool.
+            hub._preauth_by_ip["127.0.0.1"] = hub._max_preauth_per_ip  # noqa: SLF001
+            hub._preauth_by_ip["203.0.113.99"] = hub._max_preauth_global  # noqa: SLF001
+
+            # Legitimate peer supplying valid X-API-Key on WS upgrade bypasses unauth pool!
+            with client.websocket_connect(
+                "/world/ws/control",
+                headers={"X-API-Key": "k" * 32},
+            ) as ws:
+                ws.send_json({"type": "auth", "host_id": "legit-peer", "api_key": "k" * 32})
+                reply = ws.receive_json()
+                assert reply["type"] == "auth_ok"
+                assert reply["host_id"] == "legit-peer"
+
+    def test_f13_unauth_admin_login_failures_do_not_pollute_audit_or_sse(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            # 3 failed unauthenticated admin login attempts
+            for _ in range(3):
+                r_bad = client.post(
+                    f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
+                    json={"admin_key": "wrong-key-value-1234567890"},
+                    headers={"Origin": "https://testserver"},
+                )
+                assert r_bad.status_code == 401
+
+            # Audit DB and admin EventBus history must NOT contain any denied auth.login flood!
+            audit_rows, _ = app.state.audit_log.query(limit=50)
+            denied_logins = [
+                row for row in audit_rows if row.action == "auth.login" and row.result == "denied"
+            ]
+            assert denied_logins == []
+            admin_hist = list(app.state.event_bus._admin_history)  # noqa: SLF001
+            assert not any(
+                ev.event == "audit_event" and ev.data.get("result") == "denied"
+                for ev in admin_hist
+            )
+
+    def test_f14_ipv6_slash64_bucketing_split_jti_limiter_and_bounded_evict(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
+
+        # 1. IPv6 addresses in the same /64 collapse to the same key; IPv4 preserved.
+        assert normalize_rate_limit_ip("2001:db8:1:2::1") == "2001:db8:1:2::/64"
+        assert normalize_rate_limit_ip("2001:db8:1:2:dead:beef::99") == "2001:db8:1:2::/64"
+        assert normalize_rate_limit_ip("203.0.113.10") == "203.0.113.10"
+        assert normalize_rate_limit_ip("::ffff:203.0.113.10") == "203.0.113.10"
+
+        # 2. Dedicated revoked_jti_limiter is completely isolated from auth_failure_limiter.
+        settings = _server_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            assert app.state.revoked_jti_limiter is not app.state.auth_failure_limiter
+            # Fill auth_failure_limiter to capacity with distinct IPs
+            app.state.revoked_jti_limiter.allow("revoked_jti:victim-jti", max_requests=1)
+            for i in range(50):
+                app.state.auth_failure_limiter.allow(f"auth_failure:198.51.100.{i}")
+            # victim-jti in revoked_jti_limiter MUST still be blocked (never evicted)!
+            allowed, _ = app.state.revoked_jti_limiter.check(
+                "revoked_jti:victim-jti", max_requests=1
+            )
+            assert allowed is False
+            _ = client
+
+        # 3. Bounded eviction keeps len <= max_keys without scanning entire huge map.
+        now = [100.0]
+        rl = RateLimiter(max_requests=5, window_seconds=10.0, max_keys=100, clock=lambda: now[0])
+        for i in range(100):
+            rl.allow(f"k-{i}")
+        now[0] = 200.0  # all expired
+        rl.allow("k-new")
+        assert len(rl) <= 100
+
+    def test_f19_revoked_admin_session_persists_across_coordinator_restart(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _server_settings(tmp_path)
+        app1 = create_app(settings)
+        with TestClient(app1, base_url="https://testserver") as client1:
+            admin_hdr = _admin_login(client1)
+            cookie_val = client1.cookies.get("ph_admin")
+            assert cookie_val
+            # Sanity check: raw Cookie header authenticates cleanly BEFORE logout.
+            r_pre = client1.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/auth/me",
+                headers={"Cookie": f"ph_admin={cookie_val}"},
+            )
+            assert r_pre.status_code == 200
+            # Logout revokes the admin cookie JTI and persists it to SQLite.
+            r_out = client1.post(f"{ROUTE_ADMIN_API_PREFIX}/auth/logout", headers=admin_hdr)
+            assert r_out.status_code == 200
+
+        # Restart Coordinator with a brand-new FastAPI app sharing the same storage_dir.
+        app2 = create_app(settings)
+        with TestClient(app2, base_url="https://testserver") as client2:
+            r_me = client2.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/auth/me",
+                headers={"Cookie": f"ph_admin={cookie_val}"},
+            )
+            assert r_me.status_code == 401, r_me.text
+
+
+

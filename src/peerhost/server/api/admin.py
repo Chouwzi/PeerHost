@@ -22,6 +22,7 @@ import hmac
 import io
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -186,6 +187,8 @@ from peerhost.shared.protocol import (
     SnapshotFileSpec,
     SnapshotSummary,
 )
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_STATIC_DIR: Path = (Path(__file__).resolve().parent.parent / "static").resolve()
 _JSON_MEDIA_TYPES: frozenset[str] = frozenset({"application/json"})
@@ -1536,8 +1539,12 @@ async def admin_login(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Verify ``PEERHOST_ADMIN_KEY`` and issue an HttpOnly ``ph_admin`` cookie session."""
-    # F-06: Reject rate-limited login floods before parsing request body.
-    allowed, retry_after = admin_auth.login_limiter.check(f"admin_login:{client_ip}")
+    # F-06 / F-14: Reject rate-limited login floods before body parse (IPv6 /64 normalized).
+    from peerhost.server.rate_limit import normalize_rate_limit_ip
+
+    allowed, retry_after = admin_auth.login_limiter.check(
+        f"admin_login:{normalize_rate_limit_ip(client_ip)}"
+    )
     if not allowed:
         raise AdminApiError(
             status.HTTP_429_TOO_MANY_REQUESTS,
@@ -1559,13 +1566,14 @@ async def admin_login(
             headers={"Retry-After": str(exc.retry_after)},
         ) from exc
     except AdminInvalidCredentialsError as exc:
-        await _audit(
-            audit_log,
-            action="auth.login",
-            target="admin",
-            client_ip=client_ip,
-            result="denied",
-            detail="Invalid admin key.",
+        # F-13: Do NOT write unauthenticated 401 login floods into audit_log or EventBus
+        # admin SSE history (prevents ring-buffer eviction of legitimate audit events).
+        failures = int(getattr(request.app.state, "admin_login_failures", 0)) + 1
+        request.app.state.admin_login_failures = failures
+        logger.warning(
+            "Rejected unauthenticated admin login attempt from %s (total_failures=%d).",
+            client_ip,
+            failures,
         )
         raise AdminApiError(
             status.HTTP_401_UNAUTHORIZED,

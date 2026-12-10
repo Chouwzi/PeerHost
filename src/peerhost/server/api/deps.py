@@ -794,9 +794,53 @@ def summarize_event_for_admin(event: str, data: Mapping[str, Any]) -> str:
         return f"{action} {target} ({result})".strip()
     if event == "resync_required":
         return "Event stream buffer overflow; view refreshed"
+    if event == "security_alert":
+        host_id = str(data.get("host_id") or "peer")
+        codes = data.get("codes")
+        code_text = (
+            ", ".join(str(c) for c in codes[:3])
+            if isinstance(codes, list) and codes
+            else "nbt"
+        )
+        return f"Security alert ({code_text}) from {host_id}"[:120]
     if event == "console_line":
         return str(data.get("line") or "")[:120]
     return event
+
+
+async def record_peer_security_audit(
+    app_state: Any,
+    *,
+    peer_id: str,
+    action: str,
+    target: str = "",
+    client_ip: str = "",
+    result: str = "ok",
+    detail: str = "",
+) -> None:
+    """Append a rate-limited peer security event under ``actor='peer:<id>'`` (F-04)."""
+    audit_log: AuditLogStore | None = getattr(app_state, "audit_log", None)
+    if audit_log is None:
+        return
+    clean_peer = peer_id.strip() or "unknown"
+    limiter: RateLimiter | None = getattr(app_state, "peer_audit_limiter", None)
+    if limiter is not None:
+        allowed, _ = limiter.allow(f"peer_audit:{clean_peer}")
+        if not allowed:
+            return
+    safe_result = result if result in ("ok", "denied", "error") else "ok"
+
+    def _write() -> None:
+        audit_log.record(
+            actor=f"peer:{clean_peer}",
+            action=action,
+            target=target,
+            client_ip=client_ip,
+            result=cast(Any, safe_result),
+            detail=detail,
+        )
+
+    await anyio.to_thread.run_sync(_write)
 
 
 def record_recent_event(
@@ -960,6 +1004,7 @@ __all__ = [
     "prepend_first_chunk",
     "raise_rate_limited",
     "record_auth_failure",
+    "record_peer_security_audit",
     "record_recent_event",
     "require_api_key",
     "require_bearer_token",

@@ -189,6 +189,7 @@ class ServerSettings(BaseSettings):
     admin_session_ttl_seconds: int = Field(default=DEFAULT_ADMIN_SESSION_TTL_SECONDS, ge=1)
     admin_audit_max_rows: int = Field(default=DEFAULT_ADMIN_AUDIT_MAX_ROWS, ge=1)
     policy_profile: Literal["balanced", "strict_world_allowlist"] = Field(default="balanced")
+    nbt_audit_mode: Literal["alert_and_pin", "enforce", "off"] = Field(default="alert_and_pin")
 
     # --- Session Lease & Limits ---
     heartbeat_interval: int = Field(default=10, ge=1)

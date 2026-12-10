@@ -26,6 +26,7 @@ from peerhost.server.api.deps import (
     parse_optional_json_model,
     raise_rate_limited,
     record_auth_failure,
+    record_peer_security_audit,
     record_recent_event,
     require_bearer_token,
     require_host_api_key,
@@ -133,6 +134,15 @@ async def claim_session(
     record_recent_event(
         request.app.state, event_id=event_id, event="session_claimed", data=event_payload
     )
+    await record_peer_security_audit(
+        request.app.state,
+        peer_id=payload.host_id,
+        action="peer_session_claim",
+        target=payload.host_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"epoch={result.host_epoch}",
+    )
     return result
 
 
@@ -219,7 +229,7 @@ async def initiate_session_handoff(
     effective_epoch = req.expected_epoch if req.expected_epoch is not None else header_epoch
 
     try:
-        return await ws_hub.initiate_handoff(
+        handoff_state = await ws_hub.initiate_handoff(
             target_host_id=req.target_host_id,
             reason=req.reason,
             expected_epoch=effective_epoch,
@@ -247,6 +257,17 @@ async def initiate_session_handoff(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": str(exc), "code": "HANDOFF_CONFLICT"},
         )
+
+    await record_peer_security_audit(
+        request.app.state,
+        peer_id=verified.subject,
+        action="peer_handoff_initiated",
+        target=req.target_host_id or "auto",
+        client_ip=client_ip,
+        result="ok",
+        detail=f"reason={req.reason}",
+    )
+    return handoff_state
 
 
 @router.get(
@@ -352,6 +373,15 @@ async def release_session(
     event_id = event_bus.publish("session_released", event_payload, channel="world")
     record_recent_event(
         request.app.state, event_id=event_id, event="session_released", data=event_payload
+    )
+    await record_peer_security_audit(
+        request.app.state,
+        peer_id=verified.subject,
+        action="peer_session_release",
+        target=verified.subject,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"epoch={released_epoch}",
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

@@ -1433,6 +1433,42 @@ class SnapshotStore:
                 with contextlib.suppress(OSError):
                     os.close(fd)
 
+    def read_blob_bytes_bounded_sync(self, blob_hash: str, *, max_bytes: int) -> bytes:
+        """Read a CAS blob via ``O_NOFOLLOW`` capped at ``max_bytes`` (for bounded NBT audit)."""
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative.")
+        validated, target = self._resolve_blob_path(blob_hash)
+        if validated == EMPTY_BLAKE3:
+            return b""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise InvalidBlobHashError(f"Symlinked blob shard rejected: {validated}.") from exc
+            raise BlobNotFoundError(f"Blob not found: {validated}.") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BlobNotFoundError(f"Blob is not a regular file: {validated}.")
+            cap = min(self._max_blob_bytes, max_bytes)
+            if st.st_size > cap:
+                raise BlobTooLargeError(
+                    f"Blob {validated} ({st.st_size} bytes) exceeds audit read cap ({cap} bytes)."
+                )
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                data = handle.read(cap + 1)
+                if len(data) > cap:
+                    raise BlobTooLargeError(
+                        f"Blob {validated} exceeds audit read cap ({cap} bytes)."
+                    )
+                return data
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
     async def get_blob_path(self, blob_hash: str) -> Path:
         """Validate ``blob_hash`` and return the resolved path to its immutable shard file."""
 
@@ -1935,7 +1971,9 @@ class SnapshotStore:
         cur = conn.execute(
             "UPDATE snapshots "
             "SET pinned_until = MAX(COALESCE(pinned_until, 0.0), ?), "
-            "    pin_reason = CASE WHEN pin_reason = '' THEN ? ELSE pin_reason END "
+            "    pin_reason = CASE "
+            "        WHEN pin_reason = '' OR pin_reason IN ('daily_anchor', 'epoch_boundary') "
+            "        THEN ? ELSE pin_reason END "
             "WHERE rev = ?",
             (float(pinned_until), reason[:64], rev),
         )

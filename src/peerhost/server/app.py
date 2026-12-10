@@ -520,6 +520,10 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_requests=_CONSOLE_RATE_LIMIT_REQUESTS,
         window_seconds=_CONSOLE_RATE_LIMIT_WINDOW_SECONDS,
     )
+    peer_audit_limiter = RateLimiter(
+        max_requests=30,
+        window_seconds=60,
+    )
     tunnel_manager = ApiTunnelManager(
         settings.resolved_tunnel_dir,
         tunnel_name=settings.api_tunnel_name,
@@ -621,6 +625,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.auth_failure_limiter = auth_failure_limiter
     app.state.revoked_jti_limiter = revoked_jti_limiter
     app.state.console_rate_limiter = console_rate_limiter
+    app.state.peer_audit_limiter = peer_audit_limiter
     app.state.peer_registry = peer_registry
     app.state.blob_fetch_semaphore = asyncio.Semaphore(settings.max_concurrent_blob_fetches)
     app.state.tunnel_manager = tunnel_manager
@@ -638,6 +643,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.admin_static_dir = _DEFAULT_ADMIN_STATIC_DIR
     app.state.monitor_task = None
     app.state.gc_task = None
+    app.state.background_tasks = set()
     app.state.initialized = True
 
 
@@ -849,6 +855,14 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                     gc_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await gc_task
+            bg_tasks: set[asyncio.Task[Any]] = getattr(application.state, "background_tasks", set())
+            for task in list(bg_tasks):
+                if not task.done():
+                    task.cancel()
+            for task in list(bg_tasks):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            bg_tasks.clear()
             await ws_hub.stop()
             event_bus.close_all()
             await proxy.close()

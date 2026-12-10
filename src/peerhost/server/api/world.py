@@ -6,10 +6,11 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import logging
 import os
 import time
-from collections.abc import AsyncIterator, Mapping
-from typing import Annotated
+from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import Annotated, Any
 
 import anyio
 from fastapi import (
@@ -54,11 +55,13 @@ from peerhost.server.api.deps import (
     parse_optional_epoch_header,
     prepend_first_chunk,
     record_auth_failure,
+    record_peer_security_audit,
     record_recent_event,
     require_bearer_token,
     require_host_session,
     require_read_auth,
     stream_fd_response,
+    utc_now_iso,
 )
 from peerhost.server.auth import TokenService, VerifiedToken
 from peerhost.server.config import ServerSettings
@@ -67,6 +70,14 @@ from peerhost.server.event_bus import (
     EventBus,
     EventBusCapacityError,
     parse_last_event_id,
+)
+from peerhost.server.nbt_audit import (
+    NBT_PARENT_PIN_TTL_SECONDS,
+    NbtAuditResult,
+    NbtFinding,
+    audit_snapshot_commit_sync,
+    is_mca_scan_target,
+    scan_mca_chunks_for_threats_sync,
 )
 from peerhost.server.peer_registry import (
     AuthPrincipal,
@@ -137,8 +148,120 @@ _ALLOWED_BLOB_BATCH_MEDIA_TYPES: frozenset[str] = frozenset(
     {BLOB_BATCH_CONTENT_TYPE, "application/octet-stream"}
 )
 _ZSTD_MEDIA_TYPE: str = "application/zstd"
+_MAX_BG_MCA_SCAN_TASKS: int = 4
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["world"])
+
+
+async def _emit_nbt_security_alert(
+    *,
+    app_state: Any,
+    event_bus: EventBus,
+    host_id: str,
+    client_ip: str,
+    rev: int,
+    parent_rev: int,
+    pinned_rev: int | None,
+    findings: Sequence[NbtFinding],
+    action: str = "peer_nbt_alert",
+    result: str = "ok",
+) -> None:
+    """Publish an admin-channel ``security_alert`` SSE and append a rate-limited peer audit row."""
+    codes = list(dict.fromkeys(f.code for f in findings))
+    summary_parts = [f"{f.code}({f.path})" for f in findings[:5]]
+    detail_str = "; ".join(summary_parts)
+    if len(findings) > 5:
+        detail_str += f" (+{len(findings) - 5} more)"
+    if pinned_rev is not None:
+        detail_str = f"pinned_rev={pinned_rev}; {detail_str}"
+
+    payload: dict[str, Any] = {
+        "host_id": host_id,
+        "rev": rev,
+        "parent_rev": parent_rev,
+        "pinned_rev": pinned_rev,
+        "codes": codes,
+        "findings": [f.to_dict() for f in findings[:20]],
+        "ts": utc_now_iso(),
+    }
+    event_id = event_bus.publish("security_alert", payload, channel="admin")
+    record_recent_event(app_state, event_id=event_id, event="security_alert", data=payload)
+    await record_peer_security_audit(
+        app_state,
+        peer_id=host_id,
+        action=action,
+        target=f"rev:{rev}",
+        client_ip=client_ip,
+        result=result,
+        detail=detail_str,
+    )
+
+
+def _schedule_mca_nbt_scan(
+    *,
+    app_state: Any,
+    snapshot_store: SnapshotStore,
+    event_bus: EventBus,
+    files: Sequence[Any],
+    host_id: str,
+    client_ip: str,
+    rev: int,
+    parent_rev: int,
+) -> None:
+    """Run bounded post-commit ``.mca`` threat scanning off the commit critical path (F-04)."""
+    mca_targets = [f for f in files if f.mode == "anvil_mca" and is_mca_scan_target(f.path)]
+    if not mca_targets:
+        return
+    bg_tasks: set[asyncio.Task[Any]] | None = getattr(app_state, "background_tasks", None)
+    if bg_tasks is None:
+        bg_tasks = set()
+        app_state.background_tasks = bg_tasks
+    if len(bg_tasks) >= _MAX_BG_MCA_SCAN_TASKS:
+        logger.warning(
+            "Skipping async .mca NBT scan for rev=%d: %d scan tasks already active.",
+            rev,
+            len(bg_tasks),
+        )
+        return
+
+    async def _run_scan() -> None:
+        try:
+            findings = await anyio.to_thread.run_sync(
+                scan_mca_chunks_for_threats_sync,
+                snapshot_store,
+                mca_targets,
+            )
+            if not findings:
+                return
+            pin_target = parent_rev if parent_rev >= 1 else rev
+            pinned_rev: int | None = None
+            if pin_target >= 1:
+                ok = await snapshot_store.pin_snapshot_durable(
+                    pin_target,
+                    ttl_seconds=NBT_PARENT_PIN_TTL_SECONDS,
+                    reason="mca_nbt_alert",
+                )
+                if ok:
+                    pinned_rev = pin_target
+            await _emit_nbt_security_alert(
+                app_state=app_state,
+                event_bus=event_bus,
+                host_id=host_id,
+                client_ip=client_ip,
+                rev=rev,
+                parent_rev=parent_rev,
+                pinned_rev=pinned_rev,
+                findings=findings,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Background .mca NBT scan failed for rev=%d.", rev)
+
+    task = asyncio.create_task(_run_scan(), name=f"peerhost-mca-nbt-scan-rev-{rev}")
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
 
 
 async def _record_peer_snapshot_sync(
@@ -465,6 +588,15 @@ async def upload_world_file(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
     except PolicyViolationError as exc:
+        await record_peer_security_audit(
+            request.app.state,
+            peer_id=verified.subject,
+            action="peer_policy_denied",
+            target=relative_path,
+            client_ip=client_ip,
+            result="denied",
+            detail=str(exc),
+        )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except PathConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
@@ -518,6 +650,7 @@ async def download_world_file(
 )
 async def delete_world_file(
     file_path: str,
+    request: Request,
     host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
@@ -549,6 +682,15 @@ async def delete_world_file(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
     except PolicyViolationError as exc:
+        await record_peer_security_audit(
+            request.app.state,
+            peer_id=verified.subject,
+            action="peer_policy_denied",
+            target=file_path,
+            client_ip=client_ip,
+            result="denied",
+            detail=str(exc),
+        )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except InvalidWorldPathError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -932,6 +1074,15 @@ async def commit_world_snapshot(
     try:
         verified_fixed_4k = await snapshot_store.verify_fixed_4k_specs(payload.files)
     except SnapshotPolicyError as exc:
+        await record_peer_security_audit(
+            request.app.state,
+            peer_id=verified.subject,
+            action="peer_policy_denied",
+            target="snapshot_commit",
+            client_ip=client_ip,
+            result="denied",
+            detail=str(exc),
+        )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except MissingBlobsError as exc:
         return JSONResponse(
@@ -944,6 +1095,40 @@ async def commit_world_snapshot(
         )
     except (SnapshotValidationError, BlobHashMismatchError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    # F-04: Pre-commit bounded NBT audit on level.dat & playerdata/*.dat (off lock!).
+    nbt_audit_result = NbtAuditResult()
+    if settings.nbt_audit_mode != "off":
+        nbt_audit_result = await anyio.to_thread.run_sync(
+            functools.partial(
+                audit_snapshot_commit_sync,
+                snapshot_store,
+                payload.files,
+                world_dir=settings.resolved_world_dir,
+            )
+        )
+        if settings.nbt_audit_mode == "enforce" and nbt_audit_result.blocking_findings:
+            blocking = nbt_audit_result.blocking_findings
+            await _emit_nbt_security_alert(
+                app_state=request.app.state,
+                event_bus=event_bus,
+                host_id=verified.subject,
+                client_ip=client_ip,
+                rev=payload.base_rev,
+                parent_rev=payload.base_rev,
+                pinned_rev=None,
+                findings=blocking,
+                action="peer_nbt_rejected",
+                result="denied",
+            )
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                content={
+                    "detail": "Snapshot rejected by Coordinator NBT security policy.",
+                    "code": "NBT_POLICY_VIOLATION",
+                    "findings": [f.to_dict() for f in blocking],
+                },
+            )
 
     # Amendment #2 global lock order:
     # SessionStore._async_lock -> .session.lock -> SnapshotStore._write_lock
@@ -1002,6 +1187,15 @@ async def commit_world_snapshot(
             detail=str(exc),
         ) from exc
     except SnapshotPolicyError as exc:
+        await record_peer_security_audit(
+            request.app.state,
+            peer_id=verified.subject,
+            action="peer_policy_denied",
+            target="snapshot_commit",
+            client_ip=client_ip,
+            result="denied",
+            detail=str(exc),
+        )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except (SnapshotValidationError, InvalidBlobHashError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -1033,6 +1227,42 @@ async def commit_world_snapshot(
     record_recent_event(
         request.app.state, event_id=event_id, event="snapshot_committed", data=event_payload
     )
+
+    # F-04: Durably pin parent_rev for 7 days and emit admin alert when NBT anomalies occurred.
+    if nbt_audit_result.has_findings:
+        pin_target = summary.parent_rev if summary.parent_rev >= 1 else summary.rev
+        pinned_rev: int | None = None
+        if pin_target >= 1:
+            ok = await snapshot_store.pin_snapshot_durable(
+                pin_target,
+                ttl_seconds=NBT_PARENT_PIN_TTL_SECONDS,
+                reason="nbt_alert",
+            )
+            if ok:
+                pinned_rev = pin_target
+        await _emit_nbt_security_alert(
+            app_state=request.app.state,
+            event_bus=event_bus,
+            host_id=verified.subject,
+            client_ip=client_ip,
+            rev=summary.rev,
+            parent_rev=summary.parent_rev,
+            pinned_rev=pinned_rev,
+            findings=nbt_audit_result.findings,
+        )
+
+    # F-04: Bounded async post-commit scanner for region/*.mca & entities/*.mca chunks.
+    if settings.nbt_audit_mode != "off":
+        _schedule_mca_nbt_scan(
+            app_state=request.app.state,
+            snapshot_store=snapshot_store,
+            event_bus=event_bus,
+            files=payload.files,
+            host_id=verified.subject,
+            client_ip=client_ip,
+            rev=summary.rev,
+            parent_rev=summary.parent_rev,
+        )
 
     if summary.etag:
         response.headers["ETag"] = summary.etag

@@ -235,3 +235,147 @@ class TestTask2ModelsProbeI18n:
                 assert not emoji_re.search(val), f"Emoji found in {lang}.{key}: {val!r}"
         assert "PeerHost" in tr("banner_title", "vi")
         assert "PeerHost" in tr("banner_title", "en")
+
+
+class TestTask3CryptoAndPki:
+    """Task 3: Secret generation, idempotent reuse/rotation, Ed25519 FRP PKI, X25519 rathole."""
+
+    def test_generate_secrets_distinct_reuse_partial_and_rotate(self) -> None:
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan
+
+        plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            tunnel_provider="frp",
+            backend_kind="velocity",
+            enable_admin=True,
+        )
+        fresh = generate_secrets(plan)
+        assert len(fresh.secret_key) == 64
+        assert len(fresh.api_key) == 64
+        assert len(fresh.admin_key) == 64
+        assert len(fresh.velocity_secret) == 48
+        assert len(fresh.frps_token) == 64
+        assert len({fresh.secret_key, fresh.api_key, fresh.admin_key}) == 3
+        assert fresh.rathole_token == ""
+
+        # Review Focus #1: partial / placeholder existing .env preserves valid keys, replaces bad.
+        partial_existing = {
+            "PEERHOST_SECRET_KEY": fresh.secret_key,
+            "PEERHOST_API_KEY": "changeme-too-short",
+            "PEERHOST_ADMIN_KEY": fresh.secret_key,  # collides with secret_key -> must regenerate
+            "PEERHOST_VELOCITY_SECRET": fresh.velocity_secret,
+            "PEERHOST_FRPS_TOKEN": fresh.frps_token,
+        }
+        reused = generate_secrets(plan, existing=partial_existing, rotate=False)
+        assert reused.secret_key == fresh.secret_key
+        assert reused.velocity_secret == fresh.velocity_secret
+        assert reused.frps_token == fresh.frps_token
+        assert reused.api_key != "changeme-too-short"
+        assert len(reused.api_key) == 64
+        assert reused.admin_key != fresh.secret_key
+        assert len({reused.secret_key, reused.api_key, reused.admin_key}) == 3
+
+        # Rotation replaces every key.
+        rotated = generate_secrets(plan, existing=partial_existing, rotate=True)
+        assert rotated.secret_key != fresh.secret_key
+        assert rotated.velocity_secret != fresh.velocity_secret
+        assert rotated.frps_token != fresh.frps_token
+
+        # Vanilla + admin disabled leaves optional secrets empty.
+        vanilla_plan = SetupPlan(
+            public_mode="lan",
+            anti_kick=True,
+            tunnel_provider="rathole",
+            backend_kind="vanilla",
+            enable_admin=False,
+        )
+        van_sec = generate_secrets(vanilla_plan)
+        assert van_sec.admin_key == ""
+        assert van_sec.velocity_secret == ""
+        assert len(van_sec.rathole_token) == 64
+        assert van_sec.rathole_private_key and van_sec.rathole_public_key
+
+    def test_generate_rathole_keypair_valid_x25519(self) -> None:
+        import base64
+
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+        from peerhost.setup.crypto import generate_rathole_keypair
+
+        priv_b64, pub_b64 = generate_rathole_keypair()
+        priv_bytes = base64.b64decode(priv_b64)
+        pub_bytes = base64.b64decode(pub_b64)
+        assert len(priv_bytes) == 32
+        assert len(pub_bytes) == 32
+        derived_pub = X25519PrivateKey.from_private_bytes(priv_bytes).public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw
+        )
+        assert derived_pub == pub_bytes
+
+    def test_ensure_frp_pki_isolation_perms_and_san_drift(self, tmp_path: Path) -> None:
+        import stat
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        from peerhost.setup.crypto import ensure_frp_pki, read_cert_sans
+
+        certs_dir = tmp_path / "certs"
+        secrets_dir = tmp_path / "secrets"
+
+        res1 = ensure_frp_pki(
+            certs_dir,
+            secrets_dir,
+            dns_names=["203-0-113-42.sslip.io"],
+            ip_addrs=["203.0.113.42"],
+        )
+        assert res1.regenerated_ca is True
+        assert res1.regenerated_server_cert is True
+        # Security invariant: ca.key strictly in secrets_dir (never inside certs_dir).
+        assert res1.ca_key_path == secrets_dir / "ca.key"
+        assert not (certs_dir / "ca.key").exists()
+        assert stat.S_IMODE(secrets_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(res1.ca_key_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(res1.server_key_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(res1.ca_cert_path.stat().st_mode) == 0o644
+        assert stat.S_IMODE(res1.server_cert_path.stat().st_mode) == 0o644
+
+        # Verify cryptographic Ed25519 signature of server.crt by ca.crt.
+        ca_cert = x509.load_pem_x509_certificate(res1.ca_cert_path.read_bytes())
+        srv_cert = x509.load_pem_x509_certificate(res1.server_cert_path.read_bytes())
+        ca_pub = ca_cert.public_key()
+        assert isinstance(ca_pub, Ed25519PublicKey)
+        ca_pub.verify(srv_cert.signature, srv_cert.tbs_certificate_bytes)
+
+        dns_sans, ip_sans = read_cert_sans(res1.server_cert_path)
+        assert {"203-0-113-42.sslip.io", "localhost"} <= dns_sans
+        assert {"203.0.113.42", "127.0.0.1"} <= ip_sans
+
+        # Re-run with identical SANs reuses CA and server cert.
+        res2 = ensure_frp_pki(
+            certs_dir,
+            secrets_dir,
+            dns_names=["203-0-113-42.sslip.io"],
+            ip_addrs=["203.0.113.42"],
+            force=False,
+        )
+        assert res2.regenerated_ca is False
+        assert res2.regenerated_server_cert is False
+
+        # Review Focus #2: switching domain keeps CA, regenerates server.crt with new DNS SAN.
+        res3 = ensure_frp_pki(
+            certs_dir,
+            secrets_dir,
+            dns_names=["mc.example.com"],
+            ip_addrs=["203.0.113.42"],
+            force=False,
+        )
+        assert res3.regenerated_ca is False
+        assert res3.regenerated_server_cert is True
+        dns_sans3, ip_sans3 = read_cert_sans(res3.server_cert_path)
+        assert "mc.example.com" in dns_sans3
+        assert "203.0.113.42" in ip_sans3

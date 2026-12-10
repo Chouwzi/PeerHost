@@ -379,3 +379,141 @@ class TestTask3CryptoAndPki:
         dns_sans3, ip_sans3 = read_cert_sans(res3.server_cert_path)
         assert "mc.example.com" in dns_sans3
         assert "203.0.113.42" in ip_sans3
+
+
+class TestTask4RenderAndValidation:
+    """Task 4: Pure renderers, generated docker-compose, client onboarding, and live validation."""
+
+    @pytest.mark.parametrize(
+        ("mode", "tunnel", "backend", "runtime", "uid"),
+        [
+            ("domain", "frp", "velocity", "systemd", 1000),
+            ("ip_sslip", "frp", "velocity", "systemd", 0),
+            ("ip_sslip", "rathole", "vanilla", "manual", 1000),
+            ("lan", "none", "velocity", "manual", 1000),
+        ],
+    )
+    def test_write_setup_files_full_matrix_and_schema_validation(
+        self,
+        tmp_path: Path,
+        mode: str,
+        tunnel: str,
+        backend: str,
+        runtime: str,
+        uid: int,
+    ) -> None:
+        import json
+        import stat
+
+        import yaml
+
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import write_setup_files
+
+        world_dir = tmp_path / "app" / "storage" / "world_data"
+        world_dir.mkdir(parents=True)
+
+        anti_kick = tunnel != "none"
+        plan = SetupPlan(
+            public_mode=mode,  # type: ignore[arg-type]
+            domain="mc.example.com" if mode == "domain" else "",
+            public_ipv4="203.0.113.42" if mode == "ip_sslip" else "",
+            lan_host="192.168.1.50" if mode == "lan" else "127.0.0.1",
+            anti_kick=anti_kick,
+            tunnel_provider=tunnel,  # type: ignore[arg-type]
+            backend_kind=backend,  # type: ignore[arg-type]
+            enable_admin=True,
+            coordinator_runtime=runtime,  # type: ignore[arg-type]
+            target_uid=uid,
+            target_gid=uid,
+            target_user="root" if uid == 0 else "ubuntu",
+            target_group="root" if uid == 0 else "ubuntu",
+        )
+        sec = generate_secrets(plan)
+        rendered = write_setup_files(tmp_path, plan, sec)
+
+        # World directory stays strictly untouched (zero secret leakage).
+        assert list(world_dir.iterdir()) == []
+
+        env_path = tmp_path / "deploy" / ".env"
+        assert env_path.is_file()
+        assert stat.S_IMODE(env_path.stat().st_mode) == 0o600
+
+        # Onboarding bundle security & schema.
+        onboarding = rendered.onboarding_dir
+        assert stat.S_IMODE(onboarding.stat().st_mode) == 0o700
+        host_cfg_path = onboarding / "host-settings.json"
+        guide_path = onboarding / "CONNECT_GUIDE.txt"
+        assert stat.S_IMODE(host_cfg_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(guide_path.stat().st_mode) == 0o600
+        host_cfg = json.loads(host_cfg_path.read_text(encoding="utf-8"))
+        assert host_cfg["allow_insecure_http"] is (mode == "lan")
+        assert host_cfg["server_url"] == plan.public_api_url
+
+        if tunnel == "frp":
+            assert (onboarding / "ca.crt").is_file()
+            assert host_cfg["frp_tls_trusted_ca_file"] == "./ca.crt"
+            frps_parsed = tomllib.loads((tmp_path / "deploy" / "frps.toml").read_text("utf-8"))
+            assert frps_parsed["proxyBindAddr"] == "127.0.0.1"
+            assert frps_parsed["transport"]["tls"]["force"] is True
+            assert frps_parsed["transport"]["tls"]["certFile"] == "/etc/frp/certs/server.crt"
+            assert "trustedCaFile" not in frps_parsed["transport"]["tls"]
+            assert not (tmp_path / "deploy" / "certs" / "ca.key").exists()
+            assert (tmp_path / "deploy" / "secrets" / "ca.key").is_file()
+        elif tunnel == "rathole":
+            rh_raw = (tmp_path / "deploy" / "rathole-server.toml").read_text("utf-8")
+            assert "${" not in rh_raw
+            rh_parsed = tomllib.loads(rh_raw)
+            assert rh_parsed["server"]["services"]["slot-0"]["bind_addr"] == "127.0.0.1:25600"
+            assert rh_parsed["server"]["services"]["slot-31"]["bind_addr"] == "127.0.0.1:25631"
+            assert host_cfg["rathole_remote_public_key"] == sec.rathole_public_key
+
+        if anti_kick:
+            gate_raw = (tmp_path / "deploy" / "gate.yml").read_text("utf-8")
+            assert "${" not in gate_raw
+            gate_parsed = yaml.safe_load(gate_raw)
+            assert gate_parsed["api"]["bind"] == "127.0.0.1:8080"
+            assert gate_parsed["config"]["lite"]["enabled"] is False
+            expected_fwd = "velocity" if backend == "velocity" else "none"
+            assert gate_parsed["config"]["forwarding"]["mode"] == expected_fwd
+
+            limbo_parsed = tomllib.loads(
+                (tmp_path / "deploy" / "picolimbo.toml").read_text("utf-8")
+            )
+            assert limbo_parsed["bind"] == "127.0.0.1:25570"
+            assert limbo_parsed["forwarding"]["method"] == (
+                "MODERN" if backend == "velocity" else "NONE"
+            )
+
+        # Generated docker-compose emits ONLY enabled services and matches host UID.
+        if plan.needs_docker:
+            assert rendered.compose_path is not None
+            compose = yaml.safe_load(rendered.compose_path.read_text("utf-8"))
+            svcs = compose["services"]
+            assert ("caddy" in svcs) is plan.needs_caddy
+            assert ("gate" in svcs) is anti_kick
+            assert ("picolimbo" in svcs) is anti_kick
+            assert ("frps" in svcs) is (anti_kick and tunnel == "frp")
+            assert ("rathole" in svcs) is (anti_kick and tunnel == "rathole")
+            for name in ("gate", "picolimbo", "frps", "rathole"):
+                if name in svcs:
+                    assert svcs[name]["user"] == "${PEERHOST_UID}:${PEERHOST_GID}"
+                    assert svcs[name]["cap_drop"] == ["ALL"]
+            if "gate" in svcs:
+                assert (tmp_path / "deploy" / "runtime" / "gate_cache").is_dir()
+                if backend == "vanilla":
+                    assert "GATE_VELOCITY_SECRET" not in svcs["gate"].get("environment", {})
+        else:
+            assert rendered.compose_path is None
+
+        # systemd unit vs run script
+        assert rendered.run_script_path.is_file()
+        assert stat.S_IMODE(rendered.run_script_path.stat().st_mode) == 0o750
+        if runtime == "systemd":
+            assert rendered.service_path is not None and rendered.service_path.is_file()
+            unit_text = rendered.service_path.read_text("utf-8")
+            assert f"User={'root' if uid == 0 else 'ubuntu'}" in unit_text
+            assert "--no-proxy-headers" in unit_text
+        else:
+            assert rendered.service_path is None

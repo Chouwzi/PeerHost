@@ -22,36 +22,62 @@ import asyncio
 import contextlib
 import fnmatch
 import hashlib
+import inspect
 import logging
+import math
 import os
+import re
+import secrets
 import stat
 import sys
+import tarfile
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 
 import anyio
 from watchfiles import Change, awatch
 
 from peerhost.client.api_client import (
+    DEFAULT_MAX_BATCH_WIRE_BYTES,
+    MAX_PHB1_FRAMES,
     CoordinatorError,
     CoordinatorPort,
+    DeltaCoordinatorPort,
+    EpochStaleError,
     ForbiddenError,
     IntegrityError,
     NetworkError,
+    NotFoundError,
     PayloadTooLargeError,
+    RateLimitedError,
     ServerError,
     UnauthorizedError,
 )
 from peerhost.client.config import DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_MANIFEST_ENTRIES
+from peerhost.shared.anvil import (
+    AnvilFormatError,
+    ChunkSlot,
+    assemble_fixed_blocks,
+    assemble_mca,
+    should_zstd_compress_chunk,
+    slots_from_sparse,
+    split_fixed_blocks,
+    split_mca_chunks,
+)
 from peerhost.shared.files import (
+    EMPTY_BLAKE3,
+    HASH_CHUNK_SIZE,
     StatCache,
     async_sha256_file,
+    blake3_bytes,
+    is_valid_blake3,
     is_valid_sha256,
     unlink_quietly,
+    verify_blake3,
     verify_sha256,
 )
 from peerhost.shared.paths import (
@@ -61,10 +87,33 @@ from peerhost.shared.paths import (
     normalize_rel_path,
     resolve_within,
 )
+from peerhost.shared.phb1 import ZSTD_MAGIC
 from peerhost.shared.policy import DEFAULT_SYNC_POLICY, SyncPolicy
-from peerhost.shared.protocol import ManifestFileEntry, WorldSyncConfigResponse
+from peerhost.shared.protocol import (
+    ManifestFileEntry,
+    SnapshotDetailResponse,
+    SnapshotFileSpec,
+    WorldSyncConfigResponse,
+)
 
 _default_logger = logging.getLogger(__name__)
+
+DEFAULT_DOWNLOAD_MAX_RETRIES: int = 3
+DEFAULT_WATCH_DEBOUNCE_MS: int = 300
+_MAX_RETRY_AFTER_SECONDS: float = 30.0
+_MAX_FETCH_BATCH_EST_BYTES: int = 32 * 1024 * 1024  # 32 MiB (< 64 MiB PHB1 wire cap)
+_MAX_COLD_ARCHIVE_ZSTD_WINDOW: int = 16 * 1024 * 1024  # 16 MiB
+_COLD_ARCHIVE_RATIO_FLOOR_BYTES: int = 16 * 1024 * 1024  # 16 MiB (allows sparse zero .mca headers)
+_COLD_ARCHIVE_MAX_EXPANSION_RATIO: int = 200
+_DEFAULT_MAX_COLD_ARCHIVE_BYTES: int = 2 * 1024 * 1024 * 1024  # 2 GiB
+_MAX_COLD_PAX_HEADERS: int = 32
+_MAX_COLD_PAX_BYTES: int = 16 * 1024  # 16 KiB
+_MAX_COLD_GNULONG_BYTES: int = 16 * 1024  # 16 KiB
+_MAX_COLD_EXT_HEADER_DEPTH: int = 2
+_COLD_ZSTD_VERIFY_SLICE_BYTES: int = 64
+_PAX_RECORD_LEN_RE = re.compile(rb"([0-9]{1,8}) ")
+_UNSUPPORTED_V3_STATUS_CODES: frozenset[int] = frozenset({404, 405, 501})
+_MAX_STANDALONE_DIRTY_PASSES: int = 3
 
 
 @runtime_checkable
@@ -128,8 +177,16 @@ def _matches_any_glob(rel_path: str, patterns: Sequence[str]) -> bool:
     return False
 
 
-def _ensure_safe_parent_dirs(resolved_root: Path, normalized_rel: str) -> None:
+def _ensure_safe_parent_dirs(
+    resolved_root: Path,
+    normalized_rel: str,
+    *,
+    created_dirs: list[Path] | None = None,
+) -> None:
     """Create missing parent directories under ``resolved_root`` without following symlinks."""
+    if resolved_root.is_symlink():
+        raise PathTraversalError(f"Root path is a symlink: {resolved_root!r}")
+    resolved_root.mkdir(parents=True, exist_ok=True)
     parts = normalized_rel.split("/")
     current = resolved_root
     for segment in parts[:-1]:
@@ -145,6 +202,8 @@ def _ensure_safe_parent_dirs(resolved_root: Path, normalized_rel: str) -> None:
             current.mkdir(exist_ok=True)
             if current.is_symlink():
                 raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+            if created_dirs is not None:
+                created_dirs.append(current)
     if has_symlink_component(resolved_root, normalized_rel):
         raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
 
@@ -181,12 +240,898 @@ def _scan_safe_local_files(watch_dir: Path) -> list[tuple[str, Path, int]]:
     return results
 
 
+def _supports_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return ``True`` if ``fn`` accepts keyword argument ``name`` (or ``**kwargs``)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _is_transient_permission_error(exc: BaseException) -> bool:
+    """Return ``True`` for transient file lock errors (e.g. Windows WinError 32)."""
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) == 32
+
+
+def _import_zstandard() -> Any:
+    try:
+        import zstandard
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'zstandard' package is required for cold-clone zstd archive extraction. "
+            "Install it via client dependencies ('pip install zstandard')."
+        ) from exc
+    return zstandard
+
+
+def _import_blake3() -> Any:
+    try:
+        import blake3
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'blake3' package is required for cold-clone archive BLAKE3 verification. "
+            "Install it via client dependencies ('pip install blake3')."
+        ) from exc
+    return blake3
+
+
+def _read_regular_bytes_nofollow(resolved_root: Path, normalized_rel: str) -> bytes | None:
+    """Read a regular non-symlink file strictly under ``resolved_root``, or return ``None``."""
+    safe_target = resolve_within(resolved_root, normalized_rel, reject_symlinks=True)
+    if has_symlink_component(resolved_root, normalized_rel):
+        raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(safe_target, flags)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    transferred = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        handle = os.fdopen(fd, "rb")
+        transferred = True
+    finally:
+        if not transferred:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    with handle:
+        return handle.read()
+
+
+def _atomic_write_target_bytes(
+    resolved_root: Path,
+    normalized_rel: str,
+    target: Path,
+    payload: bytes,
+    *,
+    allow_world_cloudflared: bool = False,
+) -> tuple[os.stat_result, str]:
+    """Atomically write ``payload`` to ``target`` via sibling temp file, fsync, and replace."""
+    _ensure_safe_parent_dirs(resolved_root, normalized_rel)
+    safe_target = resolve_within(resolved_root, normalized_rel, reject_symlinks=True)
+    if safe_target != target or has_symlink_component(resolved_root, normalized_rel):
+        raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+    sha256_hex = hashlib.sha256(payload).hexdigest()
+    fd, raw_tmp = tempfile.mkstemp(dir=target.parent, prefix=".ph-", suffix=".tmp")
+    tmp_path = Path(raw_tmp)
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        with handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        safe_after = resolve_within(resolved_root, normalized_rel, reject_symlinks=True)
+        if safe_after != target or has_symlink_component(resolved_root, normalized_rel):
+            raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+        _maybe_mark_executable(
+            tmp_path,
+            normalized_rel,
+            allow_world_cloudflared=allow_world_cloudflared,
+        )
+        os.replace(tmp_path, target)
+        return os.lstat(target), sha256_hex
+    except BaseException:
+        unlink_quietly(tmp_path)
+        raise
+
+
+def _is_world_dir_cold_sync(watch_dir: Path, policy: SyncPolicy) -> bool:
+    """Return ``True`` when ``watch_dir`` has no existing managed World files."""
+    if not watch_dir.exists():
+        return True
+    for rel_path, _, _ in _scan_safe_local_files(watch_dir):
+        if policy.should_include_in_manifest(rel_path):
+            return False
+    return True
+
+
+class _BoundedStreamReader:
+    """Wraps a raw decompression stream to enforce a strict cumulative byte limit."""
+
+    def __init__(self, inner: Any, *, max_bytes: int) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+        self._read_bytes = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            to_read = HASH_CHUNK_SIZE
+        elif size == 0:
+            return b""
+        else:
+            to_read = size
+        chunk: bytes = self._inner.read(to_read)
+        if not chunk:
+            return b""
+        self._read_bytes += len(chunk)
+        if self._read_bytes > self._max_bytes:
+            raise PayloadTooLargeError(
+                f"Cold archive uncompressed stream exceeded limit ({self._max_bytes} bytes)."
+            )
+        return chunk
+
+
+def _pax_headers_utf8_size(headers: Mapping[str, Any]) -> int:
+    """Return total serialized UTF-8 byte length of POSIX PAX header records."""
+    total = 0
+    for key, value in headers.items():
+        key_bytes = str(key).encode("utf-8", errors="surrogateescape")
+        val_bytes = str(value).encode("utf-8", errors="surrogateescape")
+        body_len = len(key_bytes) + len(val_bytes) + 3  # space + '=' + '\n'
+        rec_len = body_len + len(str(body_len))
+        if len(str(rec_len)) != len(str(body_len)):
+            rec_len = body_len + len(str(rec_len))
+        total += rec_len
+    return total
+
+
+def _validate_pax_headers(headers: Mapping[str, Any]) -> None:
+    """Enforce count, UTF-8 byte cap, and GNU sparse header rejection on PAX headers."""
+    if len(headers) > _MAX_COLD_PAX_HEADERS:
+        raise PayloadTooLargeError(
+            f"Cold archive PAX header count {len(headers)} exceeds limit "
+            f"({_MAX_COLD_PAX_HEADERS})."
+        )
+    if _pax_headers_utf8_size(headers) > _MAX_COLD_PAX_BYTES:
+        raise PayloadTooLargeError(
+            f"Cold archive PAX headers exceed limit ({_MAX_COLD_PAX_BYTES} bytes)."
+        )
+    for key in headers:
+        key_str = str(key)
+        if key_str == "GNU.sparse" or key_str.startswith("GNU.sparse."):
+            raise IntegrityError(
+                f"Cold archive contains forbidden GNU sparse PAX header: {key_str!r}"
+            )
+
+
+class _PrependBytesReader:
+    """Replay already-inspected bytes ahead of a streaming or seekable ``TarFile`` reader."""
+
+    def __init__(self, prefix: bytes, inner: Any) -> None:
+        self._prefix = prefix
+        self._pos = 0
+        self._inner = inner
+
+    def read(self, size: int = -1) -> bytes:
+        rem = len(self._prefix) - self._pos
+        if rem <= 0:
+            return self._inner.read(size)  # type: ignore[no-any-return]
+        if size < 0:
+            head = self._prefix[self._pos :]
+            self._pos = len(self._prefix)
+            return head + self._inner.read(size)  # type: ignore[no-any-return]
+        if size <= rem:
+            end = self._pos + size
+            head = self._prefix[self._pos : end]
+            self._pos = end
+            return head
+        head = self._prefix[self._pos :]
+        self._pos = len(self._prefix)
+        return head + self._inner.read(size - rem)  # type: ignore[no-any-return]
+
+    def tell(self) -> int:
+        rem = len(self._prefix) - self._pos
+        return int(self._inner.tell()) - rem
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _check_raw_pax_bytes(buf: bytes, *, declared_size: int, errors: str) -> None:
+    """Reject ``GNU.sparse`` keys and excessive PAX record counts before stdlib parsing."""
+    if len(buf) < declared_size:
+        raise IntegrityError("Cold archive PAX header is truncated.")
+    pos = 0
+    count = 0
+    buf_len = len(buf)
+    while pos < buf_len and buf[pos] != 0x00:
+        match = _PAX_RECORD_LEN_RE.match(buf, pos)
+        if match is None:
+            raise IntegrityError("Cold archive contains malformed PAX header record.")
+        length = int(match.group(1))
+        if length < 5 or pos + length > buf_len:
+            raise IntegrityError("Cold archive contains malformed PAX header length.")
+        end_offset = pos + length - 1
+        if buf[end_offset] != 0x0A:
+            raise IntegrityError("Cold archive contains unterminated PAX header record.")
+        raw_keyword, equals, _ = buf[match.end(1) + 1 : end_offset].partition(b"=")
+        if not raw_keyword or equals != b"=":
+            raise IntegrityError("Cold archive contains malformed PAX header entry.")
+        count += 1
+        if count > _MAX_COLD_PAX_HEADERS:
+            raise PayloadTooLargeError(
+                f"Cold archive PAX header count {count} exceeds limit ({_MAX_COLD_PAX_HEADERS})."
+            )
+        decoded_key = raw_keyword.decode("utf-8", errors)
+        if (
+            raw_keyword == b"GNU.sparse"
+            or raw_keyword.startswith(b"GNU.sparse.")
+            or decoded_key == "GNU.sparse"
+            or decoded_key.startswith("GNU.sparse.")
+        ):
+            raise IntegrityError(
+                f"Cold archive contains forbidden GNU sparse PAX header: {decoded_key!r}"
+            )
+        pos += length
+
+
+class _StrictColdTarInfo(tarfile.TarInfo):
+    """Hardened ``TarInfo`` rejecting global PAX, sparse entries, and oversized metadata."""
+
+    @staticmethod
+    def _enter_ext_header(tarfile_obj: tarfile.TarFile) -> int:
+        depth = int(getattr(tarfile_obj, "_peerhost_ext_header_depth", 0)) + 1
+        if depth > _MAX_COLD_EXT_HEADER_DEPTH:
+            raise IntegrityError(
+                "Cold archive chained extended/long header depth exceeds limit "
+                f"({_MAX_COLD_EXT_HEADER_DEPTH})."
+            )
+        tarfile_obj._peerhost_ext_header_depth = depth  # type: ignore[attr-defined]
+        return depth
+
+    @staticmethod
+    def _exit_ext_header(tarfile_obj: tarfile.TarFile, depth: int) -> None:
+        tarfile_obj._peerhost_ext_header_depth = depth - 1  # type: ignore[attr-defined]
+
+    def _proc_member(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type == tarfile.XGLTYPE:
+            raise IntegrityError("Cold archive contains forbidden global PAX header (XGLTYPE).")
+        if self.type == tarfile.SOLARIS_XHDTYPE:
+            raise IntegrityError("Cold archive contains forbidden Solaris extended PAX header.")
+        if self.type == tarfile.GNUTYPE_SPARSE:
+            raise IntegrityError(
+                f"Cold archive contains forbidden GNU sparse entry: {self.name!r}"
+            )
+        if self.type == tarfile.XHDTYPE and (self.size < 0 or self.size > _MAX_COLD_PAX_BYTES):
+            raise PayloadTooLargeError(
+                f"Cold archive PAX header size {self.size} exceeds limit "
+                f"({_MAX_COLD_PAX_BYTES} bytes)."
+            )
+        if self.type in (tarfile.GNUTYPE_LONGNAME, tarfile.GNUTYPE_LONGLINK) and (
+            self.size < 0 or self.size > _MAX_COLD_GNULONG_BYTES
+        ):
+            raise PayloadTooLargeError(
+                f"Cold archive GNU long header size {self.size} exceeds limit "
+                f"({_MAX_COLD_GNULONG_BYTES} bytes)."
+            )
+        return super()._proc_member(tarfile_obj)  # type: ignore[misc,no-any-return]
+
+    def _proc_pax(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        depth = self._enter_ext_header(tarfile_obj)
+        orig_fileobj = tarfile_obj.fileobj
+        if orig_fileobj is None:
+            self._exit_ext_header(tarfile_obj, depth)
+            raise IntegrityError("Cold archive tar stream is missing underlying file object.")
+        try:
+            if tarfile_obj.pax_headers:
+                raise IntegrityError("Cold archive contains forbidden global PAX headers.")
+            block_len = int(self._block(self.size))  # type: ignore[attr-defined]
+            buf = orig_fileobj.read(block_len)
+            _check_raw_pax_bytes(
+                buf,
+                declared_size=self.size,
+                errors=tarfile_obj.errors or "surrogateescape",
+            )
+            tarfile_obj.fileobj = _PrependBytesReader(buf, orig_fileobj)
+            return super()._proc_pax(tarfile_obj)  # type: ignore[misc,no-any-return]
+        finally:
+            tarfile_obj.fileobj = orig_fileobj
+            self._exit_ext_header(tarfile_obj, depth)
+
+    def _proc_gnulong(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        depth = self._enter_ext_header(tarfile_obj)
+        try:
+            return super()._proc_gnulong(tarfile_obj)  # type: ignore[misc,no-any-return]
+        finally:
+            self._exit_ext_header(tarfile_obj, depth)
+
+    def _proc_gnusparse_00(self, next_info: Any, raw_pax_headers: Any) -> None:
+        raise IntegrityError("Cold archive contains forbidden GNU sparse PAX header (0.0).")
+
+    def _proc_gnusparse_01(self, next_info: Any, pax_headers: Any) -> None:
+        raise IntegrityError("Cold archive contains forbidden GNU sparse PAX header (0.1).")
+
+    def _proc_gnusparse_10(self, next_info: Any, pax_headers: Any, tarfile_obj: Any) -> None:
+        raise IntegrityError("Cold archive contains forbidden GNU sparse PAX header (1.0).")
+
+    def _apply_pax_info(
+        self,
+        pax_headers: Mapping[str, str],
+        encoding: str,
+        errors: str,
+    ) -> None:
+        _validate_pax_headers(pax_headers)
+        super()._apply_pax_info(pax_headers, encoding, errors)  # type: ignore[misc]
+
+
+def _verify_cold_zstd_header_sync(
+    raw_fh: BinaryIO,
+    zstd: Any,
+    *,
+    effective_stream_limit: int,
+) -> None:
+    """Validate leading 4-byte standard ``ZSTD_MAGIC`` and single-frame header bounds."""
+    raw_fh.seek(0)
+    head = raw_fh.read(32)
+    if len(head) < 4:
+        raise IntegrityError("Cold archive is empty or truncated before zstd frame magic.")
+    if head[:4] != ZSTD_MAGIC:
+        if 0x50 <= head[0] <= 0x5F and head[1:4] == b"\x2a\x4d\x18":
+            raise IntegrityError("Cold archive must not contain skippable zstd frames.")
+        raise IntegrityError("Cold archive does not start with valid zstd frame magic.")
+    params = zstd.get_frame_parameters(head)
+    if params.dict_id != 0:
+        raise IntegrityError("Cold archive must not require a zstd dictionary.")
+    if params.content_size == zstd.CONTENTSIZE_ERROR:
+        raise IntegrityError("Cold archive has invalid zstd frame content size.")
+    if params.window_size > _MAX_COLD_ARCHIVE_ZSTD_WINDOW:
+        raise PayloadTooLargeError(
+            f"Cold archive zstd window size ({params.window_size}) exceeds limit "
+            f"({_MAX_COLD_ARCHIVE_ZSTD_WINDOW} bytes)."
+        )
+    if (
+        params.content_size != zstd.CONTENTSIZE_UNKNOWN
+        and int(params.content_size) > effective_stream_limit
+    ):
+        raise PayloadTooLargeError(
+            f"Cold archive declared uncompressed size ({int(params.content_size)}) "
+            f"exceeds limit ({effective_stream_limit} bytes)."
+        )
+    raw_fh.seek(0)
+
+
+def _verify_single_zstd_frame_sync(
+    raw_fh: BinaryIO,
+    zstd: Any,
+    *,
+    effective_stream_limit: int,
+) -> None:
+    """Verify ``raw_fh`` holds strictly one complete zstd frame with zero trailing bytes."""
+    raw_fh.seek(0)
+    dctx = zstd.ZstdDecompressor(max_window_size=_MAX_COLD_ARCHIVE_ZSTD_WINDOW)
+    dobj = dctx.decompressobj(write_size=HASH_CHUNK_SIZE, read_across_frames=False)
+    total_out = 0
+    while not dobj.eof:
+        raw_chunk = raw_fh.read(HASH_CHUNK_SIZE)
+        if not raw_chunk:
+            break
+        view = memoryview(raw_chunk)
+        chunk_len = len(view)
+        offset = 0
+        while offset < chunk_len and not dobj.eof:
+            next_offset = offset + _COLD_ZSTD_VERIFY_SLICE_BYTES
+            piece = dobj.decompress(view[offset:next_offset])
+            total_out += len(piece)
+            if total_out > effective_stream_limit:
+                raise PayloadTooLargeError(
+                    "Cold archive uncompressed stream exceeded limit "
+                    f"({effective_stream_limit} bytes)."
+                )
+            offset = next_offset
+        if dobj.eof and offset < chunk_len:
+            raise IntegrityError(
+                "Cold archive contains trailing bytes or multiple zstd frames after frame EOF."
+            )
+    tail = dobj.flush()
+    if tail:
+        total_out += len(tail)
+        if total_out > effective_stream_limit:
+            raise PayloadTooLargeError(
+                f"Cold archive uncompressed stream exceeded limit ({effective_stream_limit} bytes)."
+            )
+    if not dobj.eof:
+        raise IntegrityError("Cold archive zstd frame is truncated before end-of-frame.")
+    if dobj.unused_data or dobj.unconsumed_tail or raw_fh.read(1):
+        raise IntegrityError(
+            "Cold archive contains trailing bytes or multiple zstd frames after frame EOF."
+        )
+
+
+def _verify_cold_entry_against_spec(
+    normalized_rel: str,
+    staged_path: Path,
+    written: int,
+    actual_blake3: str,
+    spec: SnapshotFileSpec,
+    *,
+    max_file_bytes: int,
+) -> None:
+    """Verify a staged cold-archive file against its authoritative :class:`SnapshotFileSpec`."""
+    if spec.mode == "anvil_empty":
+        if spec.size_bytes != 0 or written != 0 or not verify_blake3(actual_blake3, EMPTY_BLAKE3):
+            raise IntegrityError(
+                f"Cold archive anvil_empty entry '{normalized_rel}' integrity mismatch "
+                f"(expected 0 bytes, got {written})."
+            )
+        return
+
+    if spec.mode == "whole":
+        expected_b3 = spec.blob_hash or spec.blake3_hex
+        if written != spec.size_bytes:
+            raise IntegrityError(
+                f"Cold archive entry '{normalized_rel}' size mismatch "
+                f"(expected {spec.size_bytes}, got {written})."
+            )
+        if not verify_blake3(actual_blake3, expected_b3) or not verify_blake3(
+            actual_blake3, spec.blake3_hex
+        ):
+            raise IntegrityError(f"Cold archive entry '{normalized_rel}' BLAKE3 mismatch.")
+        return
+
+    if spec.mode == "fixed_4k":
+        if written != spec.size_bytes:
+            raise IntegrityError(
+                f"Cold archive entry '{normalized_rel}' size mismatch "
+                f"(expected {spec.size_bytes}, got {written})."
+            )
+        if not verify_blake3(actual_blake3, spec.blake3_hex):
+            raise IntegrityError(f"Cold archive fixed_4k entry '{normalized_rel}' BLAKE3 mismatch.")
+        return
+
+    if spec.mode == "anvil_mca":
+        if not is_valid_blake3(spec.blake3_hex):
+            raise IntegrityError(
+                f"Cold archive anvil_mca entry '{normalized_rel}' has invalid expected BLAKE3."
+            )
+        if written == spec.size_bytes and verify_blake3(actual_blake3, spec.blake3_hex):
+            return
+        # Server cold archives stream canonically compacted .mca files, whereas snapshots of
+        # fragmented Host regions may record the larger uncompacted byte size and digest.
+        if spec.chunks and written <= spec.size_bytes:
+            try:
+                raw_mca = staged_path.read_bytes()
+                parsed = split_mca_chunks(raw_mca, max_bytes=max_file_bytes)
+            except (AnvilFormatError, OSError) as exc:
+                raise IntegrityError(
+                    f"Cold archive anvil_mca entry '{normalized_rel}' is malformed: {exc}"
+                ) from exc
+            sorted_expected = sorted(spec.chunks, key=lambda c: c.slot_idx)
+            if (
+                not parsed.is_empty
+                and len(parsed.occupied_slots) == len(sorted_expected)
+                and all(
+                    ls.slot_idx == es.slot_idx
+                    and ls.compression_type == es.compression_type
+                    and ls.timestamp == es.timestamp_sec
+                    and ls.payload_size == es.payload_size
+                    and verify_blake3(ls.blob_hash, es.blob_hash)
+                    for ls, es in zip(parsed.occupied_slots, sorted_expected, strict=True)
+                )
+            ):
+                canonical = assemble_mca(
+                    slots_from_sparse(parsed.occupied_slots),
+                    lambda h: b"" if h == EMPTY_BLAKE3 else parsed.blobs[h],
+                    is_empty=False,
+                    max_bytes=max_file_bytes,
+                )
+                if raw_mca == canonical:
+                    return
+        raise IntegrityError(
+            f"Cold archive anvil_mca entry '{normalized_rel}' size/BLAKE3 mismatch "
+            f"(expected {spec.size_bytes} bytes, got {written})."
+        )
+
+    raise IntegrityError(
+        f"Unsupported snapshot mode {spec.mode!r} for cold archive entry '{normalized_rel}'."
+    )
+
+
+def _reserve_sibling_backup_path(target: Path) -> Path:
+    fd, raw_bak = tempfile.mkstemp(dir=target.parent, prefix=".ph-bak-", suffix=".tmp")
+    os.close(fd)
+    return Path(raw_bak)
+
+
+def _extract_cold_archive_sync(
+    archive_path: Path,
+    resolved_root: Path,
+    policy: SyncPolicy,
+    *,
+    max_file_bytes: int,
+    max_entries: int,
+    max_uncompressed_bytes: int,
+    allow_world_cloudflared: bool,
+    expected_specs: Mapping[str, SnapshotFileSpec] | None = None,
+) -> tuple[list[tuple[str, os.stat_result, str]], int]:
+    """Safely extract a single-frame ``zstd``-compressed POSIX tar archive into ``resolved_root``.
+
+    Rejects skippable/multi-frame zstd payloads, trailing bytes after frame EOF, path traversal,
+    symlinks, hardlinks, devices, FIFOs, GNU sparse entries/PAX headers, global PAX headers
+    (``XGLTYPE``), oversized per-member PAX headers, duplicate or case-colliding paths on all
+    platforms, and decompression bombs. Stages regular files matching
+    :meth:`SyncPolicy.should_include_in_manifest`, verifies completeness, sizes, and BLAKE3
+    hashes against ``expected_specs`` when provided, and commits with full backup rollback on any
+    failure.
+    """
+    zstd = _import_zstandard()
+    blake3_mod = _import_blake3() if expected_specs is not None else None
+    compressed_size = archive_path.stat().st_size
+    ratio_limit = max(
+        _COLD_ARCHIVE_RATIO_FLOOR_BYTES,
+        compressed_size * _COLD_ARCHIVE_MAX_EXPANSION_RATIO,
+    )
+    effective_stream_limit = min(max_uncompressed_bytes, ratio_limit)
+
+    if resolved_root.is_symlink():
+        raise PathTraversalError(f"Root path is a symlink: {resolved_root!r}")
+
+    seen_paths: set[str] = set()
+    seen_folded: set[str] = set()
+    extracted_paths: set[str] = set()
+    staged: list[tuple[str, Path, Path, str]] = []
+    remaining_staged: list[Path] = []
+    created_dirs: list[Path] = []
+    newly_created: list[Path] = []
+    backups: list[tuple[Path, Path]] = []
+    extracted: list[tuple[str, os.stat_result, str]] = []
+    skipped = 0
+    entry_count = 0
+    cumulative_extracted = 0
+
+    decomp = zstd.ZstdDecompressor(max_window_size=_MAX_COLD_ARCHIVE_ZSTD_WINDOW)
+    try:
+        try:
+            with archive_path.open("rb") as raw_fh:
+                _verify_cold_zstd_header_sync(
+                    raw_fh,
+                    zstd,
+                    effective_stream_limit=effective_stream_limit,
+                )
+                with decomp.stream_reader(
+                    raw_fh,
+                    read_across_frames=False,
+                    closefd=False,
+                ) as zstd_stream:
+                    bounded = _BoundedStreamReader(zstd_stream, max_bytes=effective_stream_limit)
+                    with tarfile.open(  # type: ignore[call-overload]
+                        fileobj=bounded,
+                        mode="r|",
+                        tarinfo=_StrictColdTarInfo,
+                    ) as tar:
+                        for member in tar:
+                            try:
+                                if tar.pax_headers:
+                                    raise IntegrityError(
+                                        "Cold archive contains forbidden global PAX headers."
+                                    )
+                                if member.type == tarfile.XGLTYPE:
+                                    raise IntegrityError(
+                                        "Cold archive contains forbidden global PAX header "
+                                        "(XGLTYPE)."
+                                    )
+                                member_pax = member.pax_headers or {}
+                                if member_pax:
+                                    _validate_pax_headers(member_pax)
+                                if (
+                                    member.issparse()
+                                    or getattr(member, "sparse", None) is not None
+                                    or member.type == tarfile.GNUTYPE_SPARSE
+                                ):
+                                    raise IntegrityError(
+                                        "Cold archive contains forbidden GNU sparse entry: "
+                                        f"{member.name!r}"
+                                    )
+
+                                entry_count += 1
+                                if entry_count > max_entries:
+                                    raise PayloadTooLargeError(
+                                        "Cold archive entry count exceeds "
+                                        f"max_manifest_entries={max_entries}."
+                                    )
+
+                                raw_name = member.name
+                                if (
+                                    not raw_name
+                                    or raw_name.startswith("/")
+                                    or raw_name.startswith("\\")
+                                ):
+                                    raise PathTraversalError(
+                                        "Cold archive contains absolute or empty path: "
+                                        f"{raw_name!r}"
+                                    )
+                                if member.issym() or member.islnk():
+                                    raise PathTraversalError(
+                                        f"Cold archive contains forbidden link entry: {raw_name!r}"
+                                    )
+                                if (
+                                    member.isdev()
+                                    or member.ischr()
+                                    or member.isblk()
+                                    or member.isfifo()
+                                ):
+                                    raise PathTraversalError(
+                                        "Cold archive contains forbidden special device entry: "
+                                        f"{raw_name!r}"
+                                    )
+                                if member.isdir():
+                                    stripped_dir = raw_name.rstrip("/")
+                                    if stripped_dir and stripped_dir != ".":
+                                        norm_dir = normalize_rel_path(stripped_dir)
+                                        resolve_within(
+                                            resolved_root, norm_dir, reject_symlinks=True
+                                        )
+                                    continue
+                                if not member.isreg():
+                                    raise PathTraversalError(
+                                        "Cold archive contains non-regular tar entry: "
+                                        f"{raw_name!r}"
+                                    )
+
+                                normalized_rel = normalize_rel_path(raw_name)
+                                target = resolve_within(
+                                    resolved_root, normalized_rel, reject_symlinks=True
+                                )
+
+                                if normalized_rel in seen_paths:
+                                    raise IntegrityError(
+                                        f"Cold archive contains duplicate entry: {normalized_rel!r}"
+                                    )
+                                # Reject case-colliding paths unconditionally (even on Linux).
+                                folded = normalized_rel.casefold()
+                                if folded in seen_folded:
+                                    raise IntegrityError(
+                                        "Cold archive contains case-colliding entry: "
+                                        f"{normalized_rel!r}"
+                                    )
+                                seen_folded.add(folded)
+                                seen_paths.add(normalized_rel)
+
+                                if member.size < 0 or member.size > max_file_bytes:
+                                    raise PayloadTooLargeError(
+                                        f"Cold archive entry '{normalized_rel}' size {member.size} "
+                                        f"exceeds max_download_bytes={max_file_bytes}."
+                                    )
+                                if cumulative_extracted + member.size > effective_stream_limit:
+                                    raise PayloadTooLargeError(
+                                        "Cold archive cumulative extracted bytes exceed limit "
+                                        f"({effective_stream_limit} bytes)."
+                                    )
+
+                                member_stream = tar.extractfile(member)
+                                if member_stream is None:
+                                    raise IntegrityError(
+                                        f"Cold archive regular entry '{normalized_rel}' "
+                                        "missing payload."
+                                    )
+
+                                if not policy.should_include_in_manifest(normalized_rel):
+                                    # Drain unread bytes cleanly on streaming tar reader while
+                                    # counting strictly against the cumulative extraction cap.
+                                    drained = 0
+                                    while True:
+                                        chunk = member_stream.read(HASH_CHUNK_SIZE)
+                                        if not chunk:
+                                            break
+                                        drained += len(chunk)
+                                        cumulative_extracted += len(chunk)
+                                        if (
+                                            drained > max_file_bytes
+                                            or drained > member.size
+                                            or cumulative_extracted > effective_stream_limit
+                                        ):
+                                            raise PayloadTooLargeError(
+                                                f"Cold archive skipped entry '{normalized_rel}' "
+                                                "exceeded extraction size limit."
+                                            )
+                                    if drained != member.size:
+                                        raise IntegrityError(
+                                            f"Cold archive skipped entry '{normalized_rel}' "
+                                            f"truncated (expected {member.size}, got {drained})."
+                                        )
+                                    skipped += 1
+                                    continue
+
+                                if (
+                                    expected_specs is not None
+                                    and normalized_rel not in expected_specs
+                                ):
+                                    raise IntegrityError(
+                                        "Cold archive contains unexpected entry not in snapshot: "
+                                        f"{normalized_rel!r}"
+                                    )
+
+                                _ensure_safe_parent_dirs(
+                                    resolved_root,
+                                    normalized_rel,
+                                    created_dirs=created_dirs,
+                                )
+                                fd, raw_tmp = tempfile.mkstemp(
+                                    dir=target.parent,
+                                    prefix=".ph-",
+                                    suffix=".tmp",
+                                )
+                                tmp_path = Path(raw_tmp)
+                                remaining_staged.append(tmp_path)
+                                sha256_hasher = hashlib.sha256()
+                                blake3_hasher = (
+                                    blake3_mod.blake3() if blake3_mod is not None else None
+                                )
+                                written = 0
+                                try:
+                                    out_fh = os.fdopen(fd, "wb")
+                                except BaseException:
+                                    with contextlib.suppress(OSError):
+                                        os.close(fd)
+                                    raise
+                                with out_fh:
+                                    while True:
+                                        chunk = member_stream.read(HASH_CHUNK_SIZE)
+                                        if not chunk:
+                                            break
+                                        written += len(chunk)
+                                        cumulative_extracted += len(chunk)
+                                        if (
+                                            written > max_file_bytes
+                                            or written > member.size
+                                            or cumulative_extracted > effective_stream_limit
+                                        ):
+                                            raise PayloadTooLargeError(
+                                                f"Cold archive entry '{normalized_rel}' exceeded "
+                                                "declared or cumulative extraction size limit."
+                                            )
+                                        out_fh.write(chunk)
+                                        sha256_hasher.update(chunk)
+                                        if blake3_hasher is not None:
+                                            blake3_hasher.update(chunk)
+                                    out_fh.flush()
+                                    os.fsync(out_fh.fileno())
+                                if written != member.size:
+                                    raise IntegrityError(
+                                        f"Cold archive entry '{normalized_rel}' truncated "
+                                        f"(expected {member.size}, got {written})."
+                                    )
+                                if expected_specs is not None and blake3_hasher is not None:
+                                    actual_b3 = (
+                                        blake3_hasher.hexdigest() if written > 0 else EMPTY_BLAKE3
+                                    )
+                                    _verify_cold_entry_against_spec(
+                                        normalized_rel,
+                                        tmp_path,
+                                        written,
+                                        actual_b3,
+                                        expected_specs[normalized_rel],
+                                        max_file_bytes=max_file_bytes,
+                                    )
+                                _maybe_mark_executable(
+                                    tmp_path,
+                                    normalized_rel,
+                                    allow_world_cloudflared=allow_world_cloudflared,
+                                )
+                                staged.append(
+                                    (normalized_rel, target, tmp_path, sha256_hasher.hexdigest())
+                                )
+                                extracted_paths.add(normalized_rel)
+                            finally:
+                                tar.members.clear()
+                    # Drain any remaining tar EOF zero-padding inside the zstd frame and reject
+                    # non-zero trailing bytes (including corrupted headers after offset 0).
+                    while True:
+                        rem = bounded.read(HASH_CHUNK_SIZE)
+                        if not rem:
+                            break
+                        if rem.strip(b"\x00"):
+                            raise IntegrityError(
+                                "Cold archive contains trailing non-zero bytes after tar EOF."
+                            )
+                _verify_single_zstd_frame_sync(
+                    raw_fh,
+                    zstd,
+                    effective_stream_limit=effective_stream_limit,
+                )
+        except (tarfile.TarError, zstd.ZstdError, RecursionError) as exc:
+            raise IntegrityError(f"Malformed cold-clone zstd tar archive: {exc}") from exc
+
+        if expected_specs is not None:
+            missing = sorted(set(expected_specs.keys()) - extracted_paths)
+            if missing:
+                raise IntegrityError(
+                    f"Cold archive missing {len(missing)} expected snapshot file(s), "
+                    f"starting with {missing[0]!r}."
+                )
+
+        if staged:
+            resolved_root.mkdir(parents=True, exist_ok=True)
+        # Phase 2: commit verified staged files with sibling backups for full rollback on error.
+        for normalized_rel, target, tmp_path, sha256_hex in staged:
+            safe_after = resolve_within(
+                resolved_root,
+                normalized_rel,
+                reject_symlinks=True,
+            )
+            if safe_after != target or has_symlink_component(resolved_root, normalized_rel):
+                raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+            try:
+                existing_stat = os.lstat(target)
+            except FileNotFoundError:
+                existing_stat = None
+            if existing_stat is not None:
+                if stat.S_ISLNK(existing_stat.st_mode):
+                    raise PathTraversalError(
+                        f"Path contains a symlink component: {normalized_rel!r}"
+                    )
+                if not stat.S_ISREG(existing_stat.st_mode):
+                    raise IntegrityError(
+                        f"Cold archive target is not a regular file: {normalized_rel!r}"
+                    )
+                bak_path = _reserve_sibling_backup_path(target)
+                try:
+                    os.replace(target, bak_path)
+                except BaseException:
+                    unlink_quietly(bak_path)
+                    raise
+                backups.append((target, bak_path))
+            else:
+                newly_created.append(target)
+
+            os.replace(tmp_path, target)
+            with contextlib.suppress(ValueError):
+                remaining_staged.remove(tmp_path)
+            st = os.lstat(target)
+            extracted.append((normalized_rel, st, sha256_hex))
+    except BaseException:
+        for leftover in remaining_staged:
+            unlink_quietly(leftover)
+        for created_target in reversed(newly_created):
+            unlink_quietly(created_target)
+        for orig_target, bak_path in reversed(backups):
+            if bak_path.exists():
+                with contextlib.suppress(OSError):
+                    os.replace(bak_path, orig_target)
+        for created_dir in reversed(created_dirs):
+            with contextlib.suppress(OSError):
+                created_dir.rmdir()
+        raise
+
+    for _, bak_path in backups:
+        unlink_quietly(bak_path)
+    return extracted, skipped
+
+
 def _prune_stale_local_files(
     watch_dir: Path,
     valid_server_paths: set[str],
     policy: SyncPolicy,
     *,
     delete_user_safe: bool,
+    preserve_protected: bool = False,
 ) -> list[str]:
     """Delete local files absent from ``valid_server_paths``, honoring policy protections."""
     removed: list[str] = []
@@ -202,6 +1147,8 @@ def _prune_stale_local_files(
         if policy.is_ignored(rel_path) or policy.is_meta(rel_path):
             continue
         if policy.is_host_credential_path(rel_path):
+            continue
+        if preserve_protected and (policy.is_restricted(rel_path) or policy.is_readonly(rel_path)):
             continue
         if not delete_user_safe and policy.is_user_safe(rel_path):
             continue
@@ -234,6 +1181,14 @@ def _maybe_mark_executable(
         os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
 
 
+@dataclass(slots=True)
+class _ActiveWatchContext:
+    token: str
+    stop_event: asyncio.Event
+    on_session_lost: Callable[[], None] | None
+    on_epoch_stale: Callable[[EpochStaleError], None] | None
+
+
 class SyncEngine:
     """Bidirectional streaming World synchronizer shared by Host and Participant modes."""
 
@@ -248,17 +1203,34 @@ class SyncEngine:
         sync_concurrency: int = 5,
         upload_debounce_seconds: float = 1.0,
         upload_max_retries: int = 3,
+        download_max_retries: int = DEFAULT_DOWNLOAD_MAX_RETRIES,
+        watch_debounce_ms: int = DEFAULT_WATCH_DEBOUNCE_MS,
         retry_base_delay_seconds: float = 0.5,
         max_upload_bytes: int | None = None,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
         max_manifest_entries: int = DEFAULT_MAX_MANIFEST_ENTRIES,
         allow_world_cloudflared: bool = False,
+        expected_epoch: int | None = None,
+        epoch_provider: Callable[[], int | None] | None = None,
+        on_epoch_stale: Callable[[EpochStaleError], None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if sync_concurrency < 1:
             raise ValueError("sync_concurrency must be >= 1.")
         if upload_max_retries < 1:
             raise ValueError("upload_max_retries must be >= 1.")
+        if (
+            isinstance(download_max_retries, bool)
+            or not isinstance(download_max_retries, int)
+            or download_max_retries < 1
+        ):
+            raise ValueError("download_max_retries must be >= 1.")
+        if (
+            isinstance(watch_debounce_ms, bool)
+            or not isinstance(watch_debounce_ms, int)
+            or watch_debounce_ms < 0
+        ):
+            raise ValueError("watch_debounce_ms must be >= 0.")
         if upload_debounce_seconds < 0:
             raise ValueError("upload_debounce_seconds must be >= 0.")
         if retry_base_delay_seconds < 0:
@@ -275,6 +1247,12 @@ class SyncEngine:
             or max_manifest_entries < 1
         ):
             raise ValueError("max_manifest_entries must be >= 1.")
+        if expected_epoch is not None and (
+            isinstance(expected_epoch, bool)
+            or not isinstance(expected_epoch, int)
+            or expected_epoch < 0
+        ):
+            raise ValueError("expected_epoch must be a non-negative integer.")
 
         self._coordinator = coordinator
         self._watch_dir = watch_dir.resolve()
@@ -284,20 +1262,38 @@ class SyncEngine:
         self._sync_concurrency = sync_concurrency
         self._upload_debounce_seconds = upload_debounce_seconds
         self._upload_max_retries = upload_max_retries
+        self._download_max_retries = download_max_retries
+        self._watch_debounce_ms = watch_debounce_ms
         self._retry_base_delay = retry_base_delay_seconds
         self._max_upload_bytes = max_upload_bytes
         self._max_download_bytes = max_download_bytes
         self._max_manifest_entries = max_manifest_entries
         self._allow_world_cloudflared = bool(allow_world_cloudflared)
+        self._expected_epoch: int | None = expected_epoch
+        self._epoch_provider = epoch_provider
+        self._on_epoch_stale = on_epoch_stale
+        self._epoch_halted: bool = False
         self._log = logger or _default_logger
 
+        self._upload_accepts_epoch = _supports_kwarg(
+            coordinator.upload_world_file,
+            "expected_epoch",
+        )
         self._upload_semaphore = asyncio.Semaphore(sync_concurrency)
         self._in_flight: set[str] = set()
+        self._dirty_while_in_flight: set[str] = set()
+        self._deleted_while_in_flight: set[str] = set()
         self._suppress_until: dict[str, float] = {}
         self._pending_tasks: dict[str, asyncio.Task[None]] = {}
         self._revert_tasks: dict[str, asyncio.Task[None]] = {}
+        self._delete_tasks: dict[str, asyncio.Task[None]] = {}
+        self._delete_unsupported: bool = False
+        self._active_watch_ctx: _ActiveWatchContext | None = None
         self._known_server_hashes: dict[str, str] = {}
         self._known_server_sizes: dict[str, int] = {}
+        self._last_snapshot_etag: str | None = None
+        self._last_snapshot_rev: int = 0
+        self._last_snapshot_detail: SnapshotDetailResponse | None = None
 
     @property
     def watch_dir(self) -> Path:
@@ -313,6 +1309,77 @@ class SyncEngine:
     def stat_cache(self) -> StatCache:
         """Shared :class:`StatCache` avoiding redundant disk hashing across polls."""
         return self._stat_cache
+
+    @property
+    def last_snapshot_rev(self) -> int:
+        """Most recent snapshot revision synchronized via :meth:`sync_from_snapshot`."""
+        return self._last_snapshot_rev
+
+    @property
+    def last_snapshot_detail(self) -> SnapshotDetailResponse | None:
+        """Most recent :class:`SnapshotDetailResponse` fetched during snapshot sync."""
+        return self._last_snapshot_detail
+
+    @property
+    def epoch_halted(self) -> bool:
+        """``True`` when uploads were halted immediately after an :class:`EpochStaleError`."""
+        return self._epoch_halted
+
+    def set_expected_epoch(self, epoch: int | None) -> None:
+        """Update the fenced ``expected_epoch`` and clear any prior stale-epoch halt."""
+        if epoch is not None and (
+            isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0
+        ):
+            raise ValueError("expected_epoch must be a non-negative integer.")
+        self._expected_epoch = epoch
+        self._epoch_halted = False
+
+    def invalidate_snapshot_cache(self) -> None:
+        """Clear cached snapshot ETag so the next :meth:`sync_from_snapshot` fetches fresh state."""
+        self._last_snapshot_etag = None
+
+    def _current_expected_epoch(self, explicit: int | None = None) -> int | None:
+        if explicit is not None:
+            return explicit
+        if self._epoch_provider is not None:
+            return self._epoch_provider()
+        return self._expected_epoch
+
+    def _handle_epoch_stale(
+        self,
+        exc: EpochStaleError,
+        *,
+        stop_event: asyncio.Event | None = None,
+        on_epoch_stale: Callable[[EpochStaleError], None] | None = None,
+    ) -> None:
+        self._epoch_halted = True
+        self._dirty_while_in_flight.clear()
+        self._deleted_while_in_flight.clear()
+        self.cancel_pending_uploads()
+        if stop_event is not None:
+            stop_event.set()
+        callback = on_epoch_stale or self._on_epoch_stale
+        if callback is not None:
+            callback(exc)
+
+    def _retry_after_delay(self, retry_after: float | None, attempt: int) -> float:
+        """Compute bounded retry delay honoring ``Retry-After`` with small jitter."""
+        if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0.0:
+            capped = min(float(retry_after), _MAX_RETRY_AFTER_SECONDS)
+            if self._retry_base_delay <= 0:
+                return capped
+            max_jitter_ms = max(1, int(min(100.0, capped * 100.0)))
+            jitter = secrets.randbelow(max_jitter_ms) / 1000.0
+            return min(_MAX_RETRY_AFTER_SECONDS, capped + jitter)
+        if self._retry_base_delay <= 0:
+            return 0.0
+        return float(min(self._retry_base_delay * (2**attempt), 10.0))
+
+    def _permission_retry_delay(self, attempt: int) -> float:
+        """Return bounded backoff delay for transient ``PermissionError`` (WinError 32)."""
+        if self._retry_base_delay <= 0:
+            return 0.0
+        return float(min(self._retry_base_delay * 0.3 * (2**attempt), 2.0))
 
     def update_policy(self, config: WorldSyncConfigResponse) -> SyncPolicy:
         """Derive and apply the active :class:`SyncPolicy` from server config."""
@@ -395,84 +1462,133 @@ class SyncEngine:
             os.replace(src_tmp, target)
             return os.lstat(target)
 
-        hasher = hashlib.sha256()
-        tmp_path: Path | None = None
-        handle: BinaryIO | None = None
-        written_bytes = 0
-        try:
-            fd, raw_tmp = await anyio.to_thread.run_sync(_prepare_and_mkstemp)
-            tmp_path = Path(raw_tmp)
+        for attempt in range(self._download_max_retries):
+            hasher = hashlib.sha256()
+            tmp_path: Path | None = None
+            handle: BinaryIO | None = None
+            written_bytes = 0
             try:
-                handle = os.fdopen(fd, "wb")
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                raise
+                fd, raw_tmp = await anyio.to_thread.run_sync(_prepare_and_mkstemp)
+                tmp_path = Path(raw_tmp)
+                try:
+                    handle = os.fdopen(fd, "wb")
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    raise
 
-            active_handle = handle
+                active_handle = handle
 
-            async def _on_chunk(chunk: bytes) -> None:
-                nonlocal written_bytes
-                if not chunk:
-                    return
-                next_total = written_bytes + len(chunk)
-                if next_total > limit:
-                    raise PayloadTooLargeError(
-                        f"Downloaded file '{normalized_rel}' exceeded size limit ({limit} bytes)."
+                async def _on_chunk(
+                    chunk: bytes,
+                    _handle: BinaryIO = active_handle,
+                    _hasher: Any = hasher,
+                ) -> None:
+                    nonlocal written_bytes
+                    if not chunk:
+                        return
+                    next_total = written_bytes + len(chunk)
+                    if next_total > limit:
+                        raise PayloadTooLargeError(
+                            f"Downloaded file '{normalized_rel}' exceeded size limit "
+                            f"({limit} bytes)."
+                        )
+                    await anyio.to_thread.run_sync(_handle.write, chunk)
+                    _hasher.update(chunk)
+                    written_bytes = next_total
+                    if report_progress:
+                        self._progress.on_advance(normalized_rel, len(chunk))
+
+                await self._coordinator.download_world_file(normalized_rel, _on_chunk)
+                await anyio.to_thread.run_sync(active_handle.flush)
+                await anyio.to_thread.run_sync(os.fsync, active_handle.fileno())
+                await anyio.to_thread.run_sync(active_handle.close)
+                handle = None
+
+                if (
+                    expected_size is not None
+                    and expected_size >= 0
+                    and written_bytes != expected_size
+                ):
+                    raise IntegrityError(
+                        f"Downloaded file '{normalized_rel}' size mismatch "
+                        f"(expected {expected_size}, got {written_bytes})."
                     )
-                await anyio.to_thread.run_sync(active_handle.write, chunk)
-                hasher.update(chunk)
-                written_bytes = next_total
-                if report_progress:
-                    self._progress.on_advance(normalized_rel, len(chunk))
 
-            await self._coordinator.download_world_file(normalized_rel, _on_chunk)
-            await anyio.to_thread.run_sync(active_handle.flush)
-            await anyio.to_thread.run_sync(os.fsync, active_handle.fileno())
-            await anyio.to_thread.run_sync(active_handle.close)
-            handle = None
+                actual_hash = hasher.hexdigest()
+                if not verify_sha256(actual_hash, expected_hash):
+                    raise IntegrityError(
+                        f"Downloaded file '{normalized_rel}' failed SHA-256 verification."
+                    )
 
-            if expected_size is not None and expected_size >= 0 and written_bytes != expected_size:
-                raise IntegrityError(
-                    f"Downloaded file '{normalized_rel}' size mismatch "
-                    f"(expected {expected_size}, got {written_bytes})."
+                file_stat = await anyio.to_thread.run_sync(_commit_temp, tmp_path)
+                tmp_path = None
+
+                self._stat_cache.set(
+                    normalized_rel,
+                    file_stat.st_mtime_ns,
+                    file_stat.st_size,
+                    actual_hash,
                 )
-
-            actual_hash = hasher.hexdigest()
-            if not verify_sha256(actual_hash, expected_hash):
-                raise IntegrityError(
-                    f"Downloaded file '{normalized_rel}' failed SHA-256 verification."
-                )
-
-            file_stat = await anyio.to_thread.run_sync(_commit_temp, tmp_path)
-            tmp_path = None
-
-            self._stat_cache.set(
-                normalized_rel,
-                file_stat.st_mtime_ns,
-                file_stat.st_size,
-                actual_hash,
-            )
-            self._known_server_hashes[normalized_rel] = actual_hash
-            self._known_server_sizes[normalized_rel] = file_stat.st_size
-            return written_bytes
-        except BaseException:
-            try:
-                with anyio.CancelScope(shield=True):
+                self._known_server_hashes[normalized_rel] = actual_hash
+                self._known_server_sizes[normalized_rel] = file_stat.st_size
+                return written_bytes
+            except (RateLimitedError, ServerError, NetworkError) as exc:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        if handle is not None:
+                            with contextlib.suppress(OSError):
+                                await anyio.to_thread.run_sync(handle.close)
+                            handle = None
+                        if tmp_path is not None:
+                            await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
+                            tmp_path = None
+                finally:
                     if handle is not None:
                         with contextlib.suppress(OSError):
-                            await anyio.to_thread.run_sync(handle.close)
-                        handle = None
+                            handle.close()
                     if tmp_path is not None:
-                        await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
-                        tmp_path = None
-            finally:
-                if handle is not None:
-                    with contextlib.suppress(OSError):
-                        handle.close()
-                if tmp_path is not None:
-                    unlink_quietly(tmp_path)
-            raise
+                        unlink_quietly(tmp_path)
+                if attempt + 1 >= self._download_max_retries:
+                    raise
+                delay = (
+                    self._retry_after_delay(exc.retry_after, attempt)
+                    if isinstance(exc, RateLimitedError)
+                    else (
+                        min(self._retry_base_delay * (2**attempt), 10.0)
+                        if self._retry_base_delay > 0
+                        else 0.0
+                    )
+                )
+                self._log.warning(
+                    "[Sync] Transient download error for %s (attempt %d/%d): %s",
+                    normalized_rel,
+                    attempt + 1,
+                    self._download_max_retries,
+                    exc,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            except BaseException:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        if handle is not None:
+                            with contextlib.suppress(OSError):
+                                await anyio.to_thread.run_sync(handle.close)
+                            handle = None
+                        if tmp_path is not None:
+                            await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
+                            tmp_path = None
+                finally:
+                    if handle is not None:
+                        with contextlib.suppress(OSError):
+                            handle.close()
+                    if tmp_path is not None:
+                        unlink_quietly(tmp_path)
+                raise
+        raise NetworkError(  # pragma: no cover - loop always returns or raises
+            f"Exhausted {self._download_max_retries} download attempts for '{normalized_rel}'."
+        )
 
     async def sync_from_server(
         self,
@@ -710,6 +1826,797 @@ class SyncEngine:
             phase_name="Priority Sync",
         )
 
+    async def _fetch_blob_batch_with_retry(
+        self,
+        coordinator: DeltaCoordinatorPort,
+        hashes: Sequence[str],
+        *,
+        zstd_hashes: Sequence[str] = (),
+        token: str | None = None,
+    ) -> dict[str, bytes]:
+        """Fetch a ``PHB1`` blob batch with bounded retries and strict BLAKE3 verification."""
+        for attempt in range(self._download_max_retries):
+            try:
+                batch = await coordinator.fetch_blob_batch(
+                    hashes,
+                    zstd_hashes=zstd_hashes,
+                    token=token,
+                )
+            except (RateLimitedError, ServerError, NetworkError) as exc:
+                if attempt + 1 >= self._download_max_retries:
+                    raise
+                delay = (
+                    self._retry_after_delay(exc.retry_after, attempt)
+                    if isinstance(exc, RateLimitedError)
+                    else (
+                        min(self._retry_base_delay * (2**attempt), 10.0)
+                        if self._retry_base_delay > 0
+                        else 0.0
+                    )
+                )
+                self._log.warning(
+                    "[Sync] Transient blob batch fetch error (attempt %d/%d): %s",
+                    attempt + 1,
+                    self._download_max_retries,
+                    exc,
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                continue
+
+            verified: dict[str, bytes] = {}
+            for expected_hash, raw_payload in batch.items():
+                if not is_valid_blake3(expected_hash):
+                    raise IntegrityError(
+                        f"Blob batch returned invalid BLAKE3 hash key: {expected_hash!r}."
+                    )
+                payload = bytes(raw_payload)
+                actual = blake3_bytes(payload) if payload else EMPTY_BLAKE3
+                if not verify_blake3(actual, expected_hash):
+                    raise IntegrityError(
+                        f"Blob '{expected_hash}' failed BLAKE3 verification "
+                        f"(got '{actual}')."
+                    )
+                verified[expected_hash] = payload
+            return verified
+        raise NetworkError(  # pragma: no cover - loop always returns or raises
+            f"Exhausted {self._download_max_retries} blob batch fetch attempts."
+        )
+
+    async def _sync_via_cold_archive(
+        self,
+        coordinator: DeltaCoordinatorPort,
+        policy: SyncPolicy,
+        *,
+        rev: int | None,
+        cache_dir: Path | None,
+        token: str | None,
+        phase_name: str,
+        snapshot_detail: SnapshotDetailResponse | None = None,
+    ) -> SyncReport | None:
+        """Attempt cold-clone via ``zstd`` tar stream; return ``None`` if endpoint unsupported."""
+        stage_parent: Path | None = None
+        if cache_dir is not None:
+            candidate_cache = cache_dir.expanduser()
+            if not candidate_cache.is_symlink():
+                resolved_cache = candidate_cache.resolve()
+                if resolved_cache != self._watch_dir and not resolved_cache.is_relative_to(
+                    self._watch_dir
+                ):
+                    stage_parent = resolved_cache
+
+        def _create_temp_archive() -> tuple[int, str]:
+            if stage_parent is not None:
+                stage_parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                return tempfile.mkstemp(dir=stage_parent, prefix=".ph-cold-", suffix=".tar.zst")
+            return tempfile.mkstemp(prefix=".ph-cold-", suffix=".tar.zst")
+
+        max_archive_bytes = max(self._max_download_bytes, _DEFAULT_MAX_COLD_ARCHIVE_BYTES)
+        tmp_archive: Path | None = None
+        handle: BinaryIO | None = None
+        downloaded_wire = 0
+        try:
+            expected_specs: dict[str, SnapshotFileSpec] | None = None
+            if snapshot_detail is not None:
+                expected_specs = {}
+                seen_expected_folded: set[str] = set()
+                for spec in snapshot_detail.files:
+                    norm = normalize_rel_path(spec.path)
+                    resolve_within(self._watch_dir, norm, reject_symlinks=True)
+                    if not policy.should_include_in_manifest(norm):
+                        continue
+                    if norm in expected_specs:
+                        raise IntegrityError(
+                            f"Snapshot contains duplicate entry for cold clone: {norm!r}"
+                        )
+                    folded = norm.casefold()
+                    if folded in seen_expected_folded:
+                        raise IntegrityError(
+                            f"Snapshot contains case-colliding entry for cold clone: {norm!r}"
+                        )
+                    seen_expected_folded.add(folded)
+                    if spec.size_bytes < 0 or spec.size_bytes > self._max_download_bytes:
+                        raise PayloadTooLargeError(
+                            f"Snapshot entry '{norm}' size {spec.size_bytes} exceeds "
+                            f"max_download_bytes={self._max_download_bytes}."
+                        )
+                    expected_specs[norm] = spec
+
+            fd, raw_tmp = await anyio.to_thread.run_sync(_create_temp_archive)
+            tmp_archive = Path(raw_tmp)
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+
+            active_handle = handle
+            self._progress.on_phase(f"{phase_name} (Cold Clone)", 0)
+
+            async def _write_archive_chunk(chunk: bytes) -> None:
+                nonlocal downloaded_wire
+                if not chunk:
+                    return
+                await anyio.to_thread.run_sync(active_handle.write, chunk)
+                downloaded_wire += len(chunk)
+                self._progress.on_advance("<cold-archive>", len(chunk))
+
+            try:
+                for attempt in range(self._download_max_retries):
+                    try:
+                        if attempt > 0:
+                            await anyio.to_thread.run_sync(active_handle.seek, 0)
+                            await anyio.to_thread.run_sync(active_handle.truncate, 0)
+                            downloaded_wire = 0
+                        await coordinator.download_cold_archive(
+                            _write_archive_chunk,
+                            rev=rev,
+                            token=token,
+                            max_bytes=max_archive_bytes,
+                        )
+                        break
+                    except (RateLimitedError, ServerError, NetworkError) as exc:
+                        if attempt + 1 >= self._download_max_retries:
+                            raise
+                        delay = (
+                            self._retry_after_delay(exc.retry_after, attempt)
+                            if isinstance(exc, RateLimitedError)
+                            else (
+                                min(self._retry_base_delay * (2**attempt), 10.0)
+                                if self._retry_base_delay > 0
+                                else 0.0
+                            )
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+            finally:
+                self._progress.on_complete(f"{phase_name} (Cold Clone)")
+
+            await anyio.to_thread.run_sync(active_handle.flush)
+            await anyio.to_thread.run_sync(active_handle.close)
+            handle = None
+
+            archive_file = tmp_archive
+            specs_for_extract = expected_specs
+            extracted, skipped = await anyio.to_thread.run_sync(
+                lambda: _extract_cold_archive_sync(
+                    archive_file,
+                    self._watch_dir,
+                    policy,
+                    max_file_bytes=self._max_download_bytes,
+                    max_entries=self._max_manifest_entries,
+                    max_uncompressed_bytes=max_archive_bytes,
+                    allow_world_cloudflared=self._allow_world_cloudflared,
+                    expected_specs=specs_for_extract,
+                )
+            )
+            report = SyncReport(
+                success=True,
+                downloaded=len(extracted),
+                skipped=skipped,
+                bytes_transferred=downloaded_wire,
+                total_candidates=len(extracted),
+            )
+            for rel_path, st, sha256_hex in extracted:
+                self._stat_cache.set(rel_path, st.st_mtime_ns, st.st_size, sha256_hex)
+                self._known_server_hashes[rel_path] = sha256_hex
+                self._known_server_sizes[rel_path] = st.st_size
+                report.manifest_hashes[rel_path] = sha256_hex
+            return report
+        except UnauthorizedError:
+            raise
+        except CoordinatorError as exc:
+            if exc.status_code in _UNSUPPORTED_V3_STATUS_CODES:
+                self._log.debug(
+                    "[Sync] Cold-clone archive endpoint unavailable (HTTP %s); falling back to "
+                    "blob fetch.",
+                    exc.status_code,
+                )
+                return None
+            if isinstance(exc, (IntegrityError, PayloadTooLargeError)):
+                self._log.error("[Sync] Rejected cold-clone archive: %s", exc)
+                return SyncReport(success=False, failed=["<cold-archive>"])
+            self._log.warning(
+                "[Sync] Cold-clone download failed (%s); falling back to blob fetch.",
+                exc,
+            )
+            return None
+        except (PathTraversalError, ValueError, OSError) as exc:
+            self._log.error("[Sync] Rejected unsafe or failed cold-clone archive: %s", exc)
+            return SyncReport(success=False, failed=["<cold-archive>"])
+        finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    if handle is not None:
+                        with contextlib.suppress(OSError):
+                            await anyio.to_thread.run_sync(handle.close)
+                        handle = None
+                    if tmp_archive is not None:
+                        await anyio.to_thread.run_sync(unlink_quietly, tmp_archive)
+                        tmp_archive = None
+            finally:
+                if handle is not None:
+                    with contextlib.suppress(OSError):
+                        handle.close()
+                if tmp_archive is not None:
+                    unlink_quietly(tmp_archive)
+
+    @staticmethod
+    def _load_optional_cache_blob(cache_dir: Path | None, blob_hash: str) -> bytes | None:
+        if cache_dir is None or not is_valid_blake3(blob_hash):
+            return None
+        candidate = cache_dir / "blobs" / blob_hash[:2] / blob_hash
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return None
+            data = candidate.read_bytes()
+        except OSError:
+            return None
+        actual = blake3_bytes(data) if data else EMPTY_BLAKE3
+        return data if verify_blake3(actual, blob_hash) else None
+
+    @staticmethod
+    def _plan_fetch_batches(
+        needed_hashes: Sequence[str],
+        size_hints: Mapping[str, int],
+    ) -> list[list[str]]:
+        batches: list[list[str]] = []
+        current: list[str] = []
+        current_est = 0
+        budget = min(_MAX_FETCH_BATCH_EST_BYTES, DEFAULT_MAX_BATCH_WIRE_BYTES)
+        for digest in needed_hashes:
+            est = max(0, size_hints.get(digest, 0)) + 64
+            if current and (len(current) >= MAX_PHB1_FRAMES or current_est + est > budget):
+                batches.append(current)
+                current = []
+                current_est = 0
+            current.append(digest)
+            current_est += est
+        if current:
+            batches.append(current)
+        return batches
+
+    async def sync_from_snapshot(
+        self,
+        snapshot_detail: SnapshotDetailResponse | None = None,
+        *,
+        config: WorldSyncConfigResponse | None = None,
+        rev: int | None = None,
+        mirror: bool = True,
+        delete_user_safe: bool = False,
+        cold_clone_fallback: bool = True,
+        cache_dir: Path | None = None,
+        token: str | None = None,
+        phase_name: str = "Snapshot Sync",
+    ) -> SyncReport:
+        """Synchronize local World files from a v3 atomic Snapshot using local blob reuse.
+
+        Reuses identical local Anvil ``.mca`` chunk slots and ``fixed_4k`` blocks without
+        re-downloading them, fetches only missing blobs in bounded ``PHB1`` batches,
+        verifies every BLAKE3 digest, assembles atomically via :func:`assemble_mca` /
+        :func:`assemble_fixed_blocks`, and prunes removed managed files without ever
+        deleting restricted, read-only, ignored, meta, or host-credential files.
+
+        Falls back to cold-clone ``zstd`` tar extraction when ``watch_dir`` is empty and
+        ``cold_clone_fallback=True``, and degrades cleanly to :meth:`sync_from_server`
+        when talking to a v2 Coordinator (404/405/501 or non-:class:`DeltaCoordinatorPort`).
+        """
+        policy = self.update_policy(config) if config is not None else self._policy
+        if not isinstance(self._coordinator, DeltaCoordinatorPort):
+            return await self.sync_from_server(
+                config=None,
+                mirror=mirror,
+                delete_user_safe=delete_user_safe,
+                phase_name=phase_name,
+            )
+
+        coordinator: DeltaCoordinatorPort = self._coordinator
+        is_cold = await anyio.to_thread.run_sync(
+            _is_world_dir_cold_sync, self._watch_dir, policy
+        )
+        pending_etag: str | None = None
+
+        if snapshot_detail is None:
+            if_none_match = self._last_snapshot_etag if (rev is None and not is_cold) else None
+            try:
+                fetched_detail, pending_etag = await coordinator.get_snapshot(
+                    rev=rev,
+                    if_none_match=if_none_match,
+                    token=token,
+                )
+            except UnauthorizedError:
+                raise
+            except CoordinatorError as exc:
+                if exc.status_code in _UNSUPPORTED_V3_STATUS_CODES:
+                    self._log.debug(
+                        "[Sync] Snapshot endpoint unavailable (HTTP %s); falling back to v2 "
+                        "manifest sync.",
+                        exc.status_code,
+                    )
+                    return await self.sync_from_server(
+                        config=None,
+                        mirror=mirror,
+                        delete_user_safe=delete_user_safe,
+                        phase_name=phase_name,
+                    )
+                raise
+            if fetched_detail is None:
+                return SyncReport(
+                    success=True,
+                    skipped=len(self._known_server_hashes),
+                    manifest_hashes=dict(self._known_server_hashes),
+                )
+            snapshot_detail = fetched_detail
+        else:
+            pending_etag = snapshot_detail.summary.etag or None
+
+        if len(snapshot_detail.files) > self._max_manifest_entries:
+            raise PayloadTooLargeError(
+                f"Snapshot contains {len(snapshot_detail.files)} entries, exceeding "
+                f"max_manifest_entries={self._max_manifest_entries}."
+            )
+
+        if cold_clone_fallback and is_cold and snapshot_detail.files:
+            target_rev = rev if rev is not None else snapshot_detail.summary.rev
+            cold_report = await self._sync_via_cold_archive(
+                coordinator,
+                policy,
+                rev=target_rev if target_rev > 0 else None,
+                cache_dir=cache_dir,
+                token=token,
+                phase_name=phase_name,
+                snapshot_detail=snapshot_detail,
+            )
+            if cold_report is not None:
+                if cold_report.success:
+                    self._last_snapshot_rev = snapshot_detail.summary.rev
+                    self._last_snapshot_detail = snapshot_detail
+                    if pending_etag:
+                        self._last_snapshot_etag = pending_etag
+                return cold_report
+
+        report = SyncReport(success=True)
+        valid_snapshot_paths: set[str] = set()
+        seen_paths: set[str] = set()
+        seen_folded: dict[str, str] = {}
+        case_insensitive = sys.platform in {"win32", "darwin"}
+        validated_specs: list[tuple[str, Path, SnapshotFileSpec]] = []
+
+        for spec in snapshot_detail.files:
+            try:
+                normalized_rel = normalize_rel_path(spec.path)
+                target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+            except PathTraversalError as exc:
+                self._log.error("[Sync] Rejected unsafe snapshot path %r: %s", spec.path, exc)
+                report.failed.append(spec.path)
+                continue
+
+            if not policy.should_include_in_manifest(normalized_rel):
+                report.skipped += 1
+                continue
+
+            if normalized_rel in seen_paths:
+                self._log.error("[Sync] Duplicate snapshot entry for path: %s", normalized_rel)
+                report.failed.append(normalized_rel)
+                continue
+            if case_insensitive:
+                folded = normalized_rel.casefold()
+                prev = seen_folded.get(folded)
+                if prev is not None:
+                    self._log.error(
+                        "[Sync] Case-colliding snapshot entries: %s vs %s",
+                        prev,
+                        normalized_rel,
+                    )
+                    report.failed.append(normalized_rel)
+                    continue
+                seen_folded[folded] = normalized_rel
+
+            seen_paths.add(normalized_rel)
+            valid_snapshot_paths.add(normalized_rel)
+
+            if spec.size_bytes > self._max_download_bytes:
+                self._log.error(
+                    "[Sync] Rejected snapshot entry %s (%d B > max_download_bytes=%d).",
+                    normalized_rel,
+                    spec.size_bytes,
+                    self._max_download_bytes,
+                )
+                report.failed.append(normalized_rel)
+                continue
+
+            validated_specs.append((normalized_rel, target, spec))
+
+        resolved_cache_dir: Path | None = None
+        if cache_dir is not None:
+            expanded = cache_dir.expanduser()
+            if not expanded.is_symlink():
+                resolved_cache_dir = expanded.resolve()
+
+        def _inspect_local_and_plan() -> tuple[
+            list[tuple[str, Path, SnapshotFileSpec]],
+            dict[str, bytes],
+            set[str],
+            set[str],
+            dict[str, int],
+            list[str],
+            dict[str, str],
+            dict[str, int],
+            int,
+        ]:
+            to_materialize: list[tuple[str, Path, SnapshotFileSpec]] = []
+            local_blobs: dict[str, bytes] = {}
+            needed_blobs: set[str] = set()
+            zstd_wanted: set[str] = set()
+            size_hints: dict[str, int] = {}
+            failed_local: list[str] = []
+            unchanged_hashes: dict[str, str] = {}
+            unchanged_sizes: dict[str, int] = {}
+            skipped_count = 0
+
+            # Pre-collect all blob hashes referenced by this snapshot so local reuse only
+            # retains relevant payloads in RAM.
+            referenced_hashes: set[str] = set()
+            for _, _, spec in validated_specs:
+                if spec.mode == "whole":
+                    whole_h = spec.blob_hash or spec.blake3_hex
+                    if spec.size_bytes > 0 and whole_h != EMPTY_BLAKE3:
+                        referenced_hashes.add(whole_h)
+                        size_hints[whole_h] = max(size_hints.get(whole_h, 0), spec.size_bytes)
+                elif spec.mode in ("anvil_mca", "fixed_4k"):
+                    for chunk in spec.chunks:
+                        if chunk.payload_size > 0 and chunk.blob_hash != EMPTY_BLAKE3:
+                            referenced_hashes.add(chunk.blob_hash)
+                            size_hints[chunk.blob_hash] = max(
+                                size_hints.get(chunk.blob_hash, 0),
+                                chunk.payload_size,
+                            )
+
+            for normalized_rel, target, spec in validated_specs:
+                try:
+                    local_data = _read_regular_bytes_nofollow(self._watch_dir, normalized_rel)
+                except PathTraversalError as exc:
+                    self._log.error("[Sync] Rejected symlinked path %r: %s", normalized_rel, exc)
+                    failed_local.append(normalized_rel)
+                    continue
+
+                if spec.mode == "anvil_empty":
+                    if local_data is not None and len(local_data) == 0:
+                        sha_hex = hashlib.sha256(b"").hexdigest()
+                        unchanged_hashes[normalized_rel] = sha_hex
+                        unchanged_sizes[normalized_rel] = 0
+                        skipped_count += 1
+                    else:
+                        to_materialize.append((normalized_rel, target, spec))
+                    continue
+
+                if spec.mode == "whole":
+                    target_hash = spec.blob_hash or spec.blake3_hex
+                    if local_data is not None and len(local_data) == spec.size_bytes:
+                        local_b3 = blake3_bytes(local_data) if local_data else EMPTY_BLAKE3
+                        if verify_blake3(local_b3, target_hash):
+                            sha_hex = hashlib.sha256(local_data).hexdigest()
+                            unchanged_hashes[normalized_rel] = sha_hex
+                            unchanged_sizes[normalized_rel] = len(local_data)
+                            skipped_count += 1
+                            continue
+                    if (
+                        spec.size_bytes > 0
+                        and target_hash != EMPTY_BLAKE3
+                        and target_hash not in local_blobs
+                    ):
+                        cached_blob = self._load_optional_cache_blob(
+                            resolved_cache_dir, target_hash
+                        )
+                        if cached_blob is not None:
+                            local_blobs[target_hash] = cached_blob
+                        else:
+                            needed_blobs.add(target_hash)
+                    to_materialize.append((normalized_rel, target, spec))
+                    continue
+
+                if spec.mode == "anvil_mca":
+                    if local_data is not None:
+                        local_b3 = blake3_bytes(local_data) if local_data else EMPTY_BLAKE3
+                        if len(local_data) == spec.size_bytes and verify_blake3(
+                            local_b3, spec.blake3_hex
+                        ):
+                            sha_hex = hashlib.sha256(local_data).hexdigest()
+                            unchanged_hashes[normalized_rel] = sha_hex
+                            unchanged_sizes[normalized_rel] = len(local_data)
+                            skipped_count += 1
+                            continue
+                        try:
+                            local_split = split_mca_chunks(
+                                local_data,
+                                max_bytes=self._max_download_bytes,
+                            )
+                        except AnvilFormatError:
+                            local_split = None
+                        if local_split is not None and not local_split.is_empty:
+                            sorted_expected = sorted(spec.chunks, key=lambda c: c.slot_idx)
+                            if len(local_split.occupied_slots) == len(sorted_expected) and all(
+                                ls.slot_idx == es.slot_idx
+                                and ls.compression_type == es.compression_type
+                                and ls.timestamp == es.timestamp_sec
+                                and ls.payload_size == es.payload_size
+                                and ls.blob_hash == es.blob_hash
+                                for ls, es in zip(
+                                    local_split.occupied_slots,
+                                    sorted_expected,
+                                    strict=True,
+                                )
+                            ):
+                                sha_hex = hashlib.sha256(local_data).hexdigest()
+                                unchanged_hashes[normalized_rel] = sha_hex
+                                unchanged_sizes[normalized_rel] = len(local_data)
+                                skipped_count += 1
+                                continue
+                            for b_hash, b_bytes in local_split.blobs.items():
+                                if b_hash in referenced_hashes and b_hash not in local_blobs:
+                                    local_blobs[b_hash] = b_bytes
+
+                    for chunk in spec.chunks:
+                        if chunk.payload_size == 0 or chunk.blob_hash == EMPTY_BLAKE3:
+                            continue
+                        if chunk.blob_hash not in local_blobs:
+                            cached_blob = self._load_optional_cache_blob(
+                                resolved_cache_dir, chunk.blob_hash
+                            )
+                            if cached_blob is not None:
+                                local_blobs[chunk.blob_hash] = cached_blob
+                            else:
+                                needed_blobs.add(chunk.blob_hash)
+                                if should_zstd_compress_chunk(chunk.compression_type):
+                                    zstd_wanted.add(chunk.blob_hash)
+                    to_materialize.append((normalized_rel, target, spec))
+                    continue
+
+                if spec.mode == "fixed_4k":
+                    if local_data is not None:
+                        local_b3 = blake3_bytes(local_data) if local_data else EMPTY_BLAKE3
+                        if len(local_data) == spec.size_bytes and verify_blake3(
+                            local_b3, spec.blake3_hex
+                        ):
+                            sha_hex = hashlib.sha256(local_data).hexdigest()
+                            unchanged_hashes[normalized_rel] = sha_hex
+                            unchanged_sizes[normalized_rel] = len(local_data)
+                            skipped_count += 1
+                            continue
+                        try:
+                            local_fb = split_fixed_blocks(
+                                local_data,
+                                max_bytes=self._max_download_bytes,
+                            )
+                        except AnvilFormatError:
+                            local_fb = None
+                        if local_fb is not None:
+                            for b_hash, b_bytes in local_fb.blobs.items():
+                                if b_hash in referenced_hashes and b_hash not in local_blobs:
+                                    local_blobs[b_hash] = b_bytes
+
+                    for chunk in spec.chunks:
+                        if chunk.payload_size == 0 or chunk.blob_hash == EMPTY_BLAKE3:
+                            continue
+                        if chunk.blob_hash not in local_blobs:
+                            cached_blob = self._load_optional_cache_blob(
+                                resolved_cache_dir, chunk.blob_hash
+                            )
+                            if cached_blob is not None:
+                                local_blobs[chunk.blob_hash] = cached_blob
+                            else:
+                                needed_blobs.add(chunk.blob_hash)
+                    to_materialize.append((normalized_rel, target, spec))
+                    continue
+
+                failed_local.append(normalized_rel)
+
+            # Remove any blob satisfied by a later local file reuse.
+            needed_blobs.difference_update(local_blobs.keys())
+            return (
+                to_materialize,
+                local_blobs,
+                needed_blobs,
+                zstd_wanted,
+                size_hints,
+                failed_local,
+                unchanged_hashes,
+                unchanged_sizes,
+                skipped_count,
+            )
+
+        (
+            to_materialize,
+            local_blobs,
+            needed_blobs,
+            zstd_wanted,
+            size_hints,
+            failed_local,
+            unchanged_hashes,
+            unchanged_sizes,
+            skipped_count,
+        ) = await anyio.to_thread.run_sync(_inspect_local_and_plan)
+
+        report.skipped += skipped_count
+        report.failed.extend(failed_local)
+        report.manifest_hashes.update(unchanged_hashes)
+        self._known_server_hashes.update(unchanged_hashes)
+        self._known_server_sizes.update(unchanged_sizes)
+        report.total_candidates = len(to_materialize)
+
+        fetched_blobs: dict[str, bytes] = {}
+        ordered_needed = sorted(needed_blobs)
+        if ordered_needed:
+            est_total = sum(size_hints.get(h, 0) for h in ordered_needed)
+            self._progress.on_phase(phase_name, est_total)
+            try:
+                for batch in self._plan_fetch_batches(ordered_needed, size_hints):
+                    batch_zstd = [h for h in batch if h in zstd_wanted]
+                    got = await self._fetch_blob_batch_with_retry(
+                        coordinator,
+                        batch,
+                        zstd_hashes=batch_zstd,
+                        token=token,
+                    )
+                    for h, payload in got.items():
+                        fetched_blobs[h] = payload
+                        report.bytes_transferred += len(payload)
+                        self._progress.on_advance(h[:12], len(payload))
+            finally:
+                self._progress.on_complete(phase_name)
+
+        def _get_blob(digest: str) -> bytes:
+            if digest == EMPTY_BLAKE3:
+                return b""
+            if digest in local_blobs:
+                return local_blobs[digest]
+            if digest in fetched_blobs:
+                return fetched_blobs[digest]
+            raise IntegrityError(f"Missing required snapshot blob '{digest}'.")
+
+        def _assemble_and_write(
+            normalized_rel: str,
+            target: Path,
+            spec: SnapshotFileSpec,
+        ) -> tuple[os.stat_result, str]:
+            if spec.mode == "anvil_empty":
+                payload = b""
+            elif spec.mode == "whole":
+                target_hash = spec.blob_hash or spec.blake3_hex
+                if spec.size_bytes == 0 or target_hash == EMPTY_BLAKE3:
+                    payload = b""
+                else:
+                    payload = _get_blob(target_hash)
+                if len(payload) != spec.size_bytes:
+                    raise IntegrityError(
+                        f"Snapshot whole file '{normalized_rel}' size mismatch "
+                        f"(expected {spec.size_bytes}, got {len(payload)})."
+                    )
+                actual_b3 = blake3_bytes(payload) if payload else EMPTY_BLAKE3
+                if not verify_blake3(actual_b3, target_hash):
+                    raise IntegrityError(
+                        f"Snapshot whole file '{normalized_rel}' BLAKE3 mismatch."
+                    )
+            elif spec.mode == "anvil_mca":
+                sparse_slots = [
+                    ChunkSlot(
+                        slot_idx=c.slot_idx,
+                        compression_type=c.compression_type,
+                        timestamp=c.timestamp_sec,
+                        blob_hash=c.blob_hash,
+                        payload_size=c.payload_size,
+                    )
+                    for c in spec.chunks
+                ]
+                slots = slots_from_sparse(sparse_slots)
+                payload = assemble_mca(
+                    slots,
+                    _get_blob,
+                    is_empty=False,
+                    max_bytes=self._max_download_bytes,
+                )
+            elif spec.mode == "fixed_4k":
+                sorted_chunks = sorted(spec.chunks, key=lambda c: c.slot_idx)
+                for expected_idx, chunk in enumerate(sorted_chunks):
+                    if chunk.slot_idx != expected_idx:
+                        raise AnvilFormatError(
+                            f"Non-contiguous fixed_4k slot index for '{normalized_rel}': "
+                            f"expected {expected_idx}, got {chunk.slot_idx}."
+                        )
+                block_hashes = [c.blob_hash for c in sorted_chunks]
+                payload = assemble_fixed_blocks(
+                    block_hashes,
+                    _get_blob,
+                    expected_size=spec.size_bytes,
+                    max_bytes=self._max_download_bytes,
+                )
+                actual_b3 = blake3_bytes(payload) if payload else EMPTY_BLAKE3
+                if not verify_blake3(actual_b3, spec.blake3_hex):
+                    raise IntegrityError(
+                        f"Snapshot fixed_4k file '{normalized_rel}' BLAKE3 mismatch."
+                    )
+            else:
+                raise IntegrityError(
+                    f"Unsupported snapshot mode {spec.mode!r} for '{normalized_rel}'."
+                )
+
+            return _atomic_write_target_bytes(
+                self._watch_dir,
+                normalized_rel,
+                target,
+                payload,
+                allow_world_cloudflared=self._allow_world_cloudflared,
+            )
+
+        for normalized_rel, target, spec in to_materialize:
+            self._in_flight.add(normalized_rel)
+            try:
+                st, sha_hex = await anyio.to_thread.run_sync(
+                    _assemble_and_write, normalized_rel, target, spec
+                )
+            except (AnvilFormatError, IntegrityError, PathTraversalError, OSError) as exc:
+                self._log.error(
+                    "[Sync] Failed assembling snapshot file %s: %s",
+                    normalized_rel,
+                    exc,
+                )
+                report.failed.append(normalized_rel)
+            else:
+                self._stat_cache.set(normalized_rel, st.st_mtime_ns, st.st_size, sha_hex)
+                self._known_server_hashes[normalized_rel] = sha_hex
+                self._known_server_sizes[normalized_rel] = st.st_size
+                report.manifest_hashes[normalized_rel] = sha_hex
+                report.downloaded += 1
+            finally:
+                self._in_flight.discard(normalized_rel)
+
+        if mirror:
+            removed = await anyio.to_thread.run_sync(
+                lambda: _prune_stale_local_files(
+                    self._watch_dir,
+                    valid_snapshot_paths,
+                    policy,
+                    delete_user_safe=delete_user_safe,
+                    preserve_protected=True,
+                )
+            )
+            for rel_path in removed:
+                self._stat_cache.invalidate(rel_path)
+                self._known_server_hashes.pop(rel_path, None)
+                self._known_server_sizes.pop(rel_path, None)
+                self._log.info("[Prune] Removed stale snapshot file: %s", rel_path)
+            report.deleted = len(removed)
+
+        self._stat_cache.prune(valid_snapshot_paths)
+        report.success = len(report.failed) == 0
+        if report.success:
+            self._last_snapshot_rev = snapshot_detail.summary.rev
+            self._last_snapshot_detail = snapshot_detail
+            if pending_etag:
+                self._last_snapshot_etag = pending_etag
+        return report
+
     async def _resolve_expected_hash(self, normalized_rel: str) -> str | None:
         if not self._policy.should_include_in_manifest(normalized_rel):
             return None
@@ -819,6 +2726,30 @@ class SyncEngine:
             if added:
                 self._in_flight.discard(normalized_rel)
 
+    async def _call_upload_world_file(
+        self,
+        normalized_rel: str,
+        target: Path,
+        file_hash: str,
+        token: str,
+        epoch: int | None,
+    ) -> Any:
+        if epoch is not None and self._upload_accepts_epoch:
+            upload_fn: Any = self._coordinator.upload_world_file
+            return await upload_fn(
+                normalized_rel,
+                target,
+                file_hash,
+                token,
+                expected_epoch=epoch,
+            )
+        return await self._coordinator.upload_world_file(
+            normalized_rel,
+            target,
+            file_hash,
+            token,
+        )
+
     async def upload_file(
         self,
         relative_path: str,
@@ -826,14 +2757,22 @@ class SyncEngine:
         *,
         known_hash: str | None = None,
         revert_on_policy_violation: bool = False,
+        expected_epoch: int | None = None,
     ) -> bool:
         """Upload a single local World file with bounded retries and fresh per-attempt hashing.
 
         Re-computes SHA-256 **inside** the retry loop so HTTP 400 integrity mismatches
         caused by concurrent Minecraft saves retry with an up-to-date digest.
-        Rejects excluded/host-credential paths and symlinks. Raises
-        :class:`UnauthorizedError` immediately on HTTP 401.
+        Retries transient HTTP ``429`` (honoring ``Retry-After``), HTTP ``408`` / network
+        errors, HTTP ``5xx``, and transient file lock ``PermissionError`` (e.g. WinError 32).
+        Marks concurrent or mid-upload mutations in ``_dirty_while_in_flight`` and
+        re-schedules / re-uploads so updates are never silently dropped.
+        Halts immediately on :class:`EpochStaleError` and raises :class:`UnauthorizedError`
+        immediately on HTTP 401.
         """
+        if self._epoch_halted:
+            return False
+
         try:
             normalized_rel = normalize_rel_path(relative_path)
             target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
@@ -875,68 +2814,83 @@ class SyncEngine:
             return False
 
         if normalized_rel in self._in_flight:
-            self._log.debug("[Upload] Skipping already in-flight file: %s", normalized_rel)
+            self._dirty_while_in_flight.add(normalized_rel)
+            self._deleted_while_in_flight.discard(normalized_rel)
+            self._log.debug(
+                "[Upload] Marked already in-flight file dirty for re-schedule: %s",
+                normalized_rel,
+            )
             return False
 
         self._in_flight.add(normalized_rel)
+        fatal_stop = False
+        uploaded_any = False
+        effective_known_hash = known_hash
+        dirty_pass = 0
         try:
             async with self._upload_semaphore:
-                for attempt in range(self._upload_max_retries):
-                    try:
-                        before_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
-                        if before_stat is None:
-                            return False
-                        if (
-                            self._max_upload_bytes is not None
-                            and before_stat.st_size > self._max_upload_bytes
-                        ):
-                            self._log.warning(
-                                "[Upload] Skipping %s (%d B exceeds max_upload_bytes=%d).",
+                while True:
+                    pass_uploaded = False
+                    for attempt in range(self._upload_max_retries):
+                        if self._epoch_halted:
+                            return uploaded_any
+                        try:
+                            before_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
+                            if before_stat is None:
+                                return uploaded_any
+                            if (
+                                self._max_upload_bytes is not None
+                                and before_stat.st_size > self._max_upload_bytes
+                            ):
+                                self._log.warning(
+                                    "[Upload] Skipping %s (%d B exceeds max_upload_bytes=%d).",
+                                    normalized_rel,
+                                    before_stat.st_size,
+                                    self._max_upload_bytes,
+                                )
+                                return uploaded_any
+
+                            # Always hash freshly inside the retry loop to avoid stale digests.
+                            file_hash = await async_sha256_file(target)
+                            if await anyio.to_thread.run_sync(
+                                has_symlink_component, self._watch_dir, normalized_rel
+                            ):
+                                self._log.warning(
+                                    "[Upload] Aborting upload for symlinked path: %s",
+                                    normalized_rel,
+                                )
+                                return uploaded_any
+                        except (FileNotFoundError, PathTraversalError) as exc:
+                            self._log.debug(
+                                "[Upload] File unavailable (%s): %s",
                                 normalized_rel,
-                                before_stat.st_size,
-                                self._max_upload_bytes,
+                                exc,
                             )
-                            return False
-
-                        # Always hash freshly inside the retry loop to avoid stale digests.
-                        file_hash = await async_sha256_file(target)
-                        if await anyio.to_thread.run_sync(
-                            has_symlink_component, self._watch_dir, normalized_rel
-                        ):
-                            self._log.warning(
-                                "[Upload] Aborting upload for symlinked path: %s",
+                            return uploaded_any
+                        except OSError as exc:
+                            if _is_transient_permission_error(exc):
+                                self._log.debug(
+                                    "[Upload] Locked file %s during hash (attempt %d/%d): %s",
+                                    normalized_rel,
+                                    attempt + 1,
+                                    self._upload_max_retries,
+                                    exc,
+                                )
+                                if attempt + 1 < self._upload_max_retries:
+                                    delay = self._permission_retry_delay(attempt)
+                                    if delay > 0:
+                                        await asyncio.sleep(delay)
+                                    continue
+                                return uploaded_any
+                            self._log.debug(
+                                "[Upload] File unavailable (%s): %s",
                                 normalized_rel,
+                                exc,
                             )
-                            return False
-                    except (FileNotFoundError, PermissionError, PathTraversalError, OSError) as exc:
-                        self._log.debug(
-                            "[Upload] File unavailable (%s): %s",
-                            normalized_rel,
-                            exc,
-                        )
-                        return False
+                            return uploaded_any
 
-                    if known_hash is not None and verify_sha256(file_hash, known_hash):
-                        self._stat_cache.set(
-                            normalized_rel,
-                            before_stat.st_mtime_ns,
-                            before_stat.st_size,
-                            file_hash,
-                        )
-                        return False
-
-                    try:
-                        await self._coordinator.upload_world_file(
-                            normalized_rel,
-                            target,
-                            file_hash,
-                            token,
-                        )
-                        after_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
-                        if (
-                            after_stat is not None
-                            and after_stat.st_mtime_ns == before_stat.st_mtime_ns
-                            and after_stat.st_size == before_stat.st_size
+                        if effective_known_hash is not None and verify_sha256(
+                            file_hash, effective_known_hash
                         ):
                             self._stat_cache.set(
                                 normalized_rel,
@@ -944,67 +2898,335 @@ class SyncEngine:
                                 before_stat.st_size,
                                 file_hash,
                             )
-                        else:
-                            self._stat_cache.invalidate(normalized_rel)
-                        self._known_server_hashes[normalized_rel] = file_hash
-                        self._known_server_sizes[normalized_rel] = before_stat.st_size
-                        self._log.debug("[Upload] Uploaded %s", normalized_rel)
-                        return True
-                    except UnauthorizedError:
-                        raise
-                    except ForbiddenError:
-                        self._log.warning(
-                            "[Upload] Server rejected protected file: %s",
-                            normalized_rel,
-                        )
-                        if revert_on_policy_violation:
-                            await self.revert_file(normalized_rel)
-                        return False
-                    except PayloadTooLargeError as exc:
-                        self._log.error("[Upload] File too large (%s): %s", normalized_rel, exc)
-                        return False
-                    except IntegrityError:
-                        self._stat_cache.invalidate(normalized_rel)
-                        self._log.warning(
-                            "[Upload] Integrity mismatch for %s (attempt %d/%d); re-hashing.",
-                            normalized_rel,
-                            attempt + 1,
-                            self._upload_max_retries,
-                        )
-                        if attempt + 1 < self._upload_max_retries and self._retry_base_delay > 0:
-                            await asyncio.sleep(min(self._retry_base_delay * (attempt + 1), 5.0))
-                    except (ServerError, NetworkError) as exc:
-                        self._log.warning(
-                            "[Upload] Transient error uploading %s (attempt %d/%d): %s",
-                            normalized_rel,
-                            attempt + 1,
-                            self._upload_max_retries,
-                            exc,
-                        )
-                        if attempt + 1 < self._upload_max_retries and self._retry_base_delay > 0:
-                            delay = min(self._retry_base_delay * (2**attempt), 10.0)
-                            await asyncio.sleep(delay)
-                    except (FileNotFoundError, PermissionError) as exc:
-                        self._log.debug("[Upload] Locked/vanished file %s: %s", normalized_rel, exc)
-                        return False
-                    except CoordinatorError as exc:
-                        self._log.error("[Upload] Unexpected error for %s: %s", normalized_rel, exc)
-                        return False
+                            return uploaded_any
 
-                self._log.error(
-                    "[Upload] Exhausted %d retries for %s.",
-                    self._upload_max_retries,
-                    normalized_rel,
-                )
-                return False
+                        epoch = self._current_expected_epoch(expected_epoch)
+                        try:
+                            await self._call_upload_world_file(
+                                normalized_rel,
+                                target,
+                                file_hash,
+                                token,
+                                epoch,
+                            )
+                            after_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
+                            if (
+                                after_stat is not None
+                                and after_stat.st_mtime_ns == before_stat.st_mtime_ns
+                                and after_stat.st_size == before_stat.st_size
+                            ):
+                                self._stat_cache.set(
+                                    normalized_rel,
+                                    before_stat.st_mtime_ns,
+                                    before_stat.st_size,
+                                    file_hash,
+                                )
+                            elif after_stat is None:
+                                self._stat_cache.invalidate(normalized_rel)
+                                if self._active_watch_ctx is not None:
+                                    self._deleted_while_in_flight.add(normalized_rel)
+                            else:
+                                self._stat_cache.invalidate(normalized_rel)
+                                self._dirty_while_in_flight.add(normalized_rel)
+                            self._known_server_hashes[normalized_rel] = file_hash
+                            self._known_server_sizes[normalized_rel] = before_stat.st_size
+                            self._log.debug("[Upload] Uploaded %s", normalized_rel)
+                            uploaded_any = True
+                            pass_uploaded = True
+                            break
+                        except UnauthorizedError:
+                            fatal_stop = True
+                            raise
+                        except EpochStaleError as exc:
+                            fatal_stop = True
+                            self._log.warning(
+                                "[Upload] Epoch stale uploading %s (server epoch=%d); halting.",
+                                normalized_rel,
+                                exc.current_epoch,
+                            )
+                            ctx = self._active_watch_ctx
+                            self._handle_epoch_stale(
+                                exc,
+                                stop_event=ctx.stop_event if ctx is not None else None,
+                                on_epoch_stale=ctx.on_epoch_stale if ctx is not None else None,
+                            )
+                            raise
+                        except ForbiddenError:
+                            self._log.warning(
+                                "[Upload] Server rejected protected file: %s",
+                                normalized_rel,
+                            )
+                            if revert_on_policy_violation:
+                                await self.revert_file(normalized_rel)
+                            return uploaded_any
+                        except PayloadTooLargeError as exc:
+                            self._log.error(
+                                "[Upload] File too large (%s): %s", normalized_rel, exc
+                            )
+                            return uploaded_any
+                        except RateLimitedError as exc:
+                            self._log.warning(
+                                "[Upload] Rate limited uploading %s (attempt %d/%d, "
+                                "retry_after=%s): %s",
+                                normalized_rel,
+                                attempt + 1,
+                                self._upload_max_retries,
+                                exc.retry_after,
+                                exc,
+                            )
+                            if attempt + 1 < self._upload_max_retries:
+                                delay = self._retry_after_delay(exc.retry_after, attempt)
+                                if delay > 0:
+                                    await asyncio.sleep(delay)
+                        except IntegrityError:
+                            self._stat_cache.invalidate(normalized_rel)
+                            self._log.warning(
+                                "[Upload] Integrity mismatch for %s (attempt %d/%d); re-hashing.",
+                                normalized_rel,
+                                attempt + 1,
+                                self._upload_max_retries,
+                            )
+                            if (
+                                attempt + 1 < self._upload_max_retries
+                                and self._retry_base_delay > 0
+                            ):
+                                await asyncio.sleep(
+                                    min(self._retry_base_delay * (attempt + 1), 5.0)
+                                )
+                        except (ServerError, NetworkError) as exc:
+                            self._log.warning(
+                                "[Upload] Transient error uploading %s (attempt %d/%d): %s",
+                                normalized_rel,
+                                attempt + 1,
+                                self._upload_max_retries,
+                                exc,
+                            )
+                            if (
+                                attempt + 1 < self._upload_max_retries
+                                and self._retry_base_delay > 0
+                            ):
+                                delay = min(self._retry_base_delay * (2**attempt), 10.0)
+                                await asyncio.sleep(delay)
+                        except FileNotFoundError as exc:
+                            self._log.debug("[Upload] Vanished file %s: %s", normalized_rel, exc)
+                            return uploaded_any
+                        except OSError as exc:
+                            if _is_transient_permission_error(exc):
+                                self._log.debug(
+                                    "[Upload] Locked file %s during upload (attempt %d/%d): %s",
+                                    normalized_rel,
+                                    attempt + 1,
+                                    self._upload_max_retries,
+                                    exc,
+                                )
+                                if attempt + 1 < self._upload_max_retries:
+                                    delay = self._permission_retry_delay(attempt)
+                                    if delay > 0:
+                                        await asyncio.sleep(delay)
+                                    continue
+                            self._log.debug(
+                                "[Upload] OS error reading %s: %s", normalized_rel, exc
+                            )
+                            return uploaded_any
+                        except CoordinatorError as exc:
+                            self._log.error(
+                                "[Upload] Unexpected error for %s: %s", normalized_rel, exc
+                            )
+                            return uploaded_any
+
+                    if not pass_uploaded:
+                        self._log.error(
+                            "[Upload] Exhausted %d retries for %s.",
+                            self._upload_max_retries,
+                            normalized_rel,
+                        )
+                        return uploaded_any
+
+                    # When running under watch_and_sync, yield _in_flight and re-schedule via
+                    # _pending_tasks in finally so concurrent paths aren't starved.
+                    if self._active_watch_ctx is not None:
+                        return uploaded_any
+
+                    if (
+                        normalized_rel in self._dirty_while_in_flight
+                        and dirty_pass < _MAX_STANDALONE_DIRTY_PASSES
+                    ):
+                        self._dirty_while_in_flight.discard(normalized_rel)
+                        effective_known_hash = self._known_server_hashes.get(normalized_rel)
+                        dirty_pass += 1
+                        continue
+                    return uploaded_any
+        except asyncio.CancelledError:
+            fatal_stop = True
+            raise
         finally:
             self._in_flight.discard(normalized_rel)
+            if fatal_stop or self._epoch_halted:
+                self._dirty_while_in_flight.discard(normalized_rel)
+                self._deleted_while_in_flight.discard(normalized_rel)
+            else:
+                ctx = self._active_watch_ctx
+                if ctx is not None and not ctx.stop_event.is_set():
+                    if normalized_rel in self._dirty_while_in_flight:
+                        self._dirty_while_in_flight.discard(normalized_rel)
+                        self._schedule_debounced_upload(
+                            normalized_rel,
+                            ctx.token,
+                            ctx.stop_event,
+                            ctx.on_session_lost,
+                            on_epoch_stale=ctx.on_epoch_stale,
+                            delay=0.0,
+                        )
+                    elif normalized_rel in self._deleted_while_in_flight:
+                        self._deleted_while_in_flight.discard(normalized_rel)
+                        self._schedule_debounced_delete(
+                            normalized_rel,
+                            ctx.token,
+                            ctx.stop_event,
+                            ctx.on_session_lost,
+                            on_epoch_stale=ctx.on_epoch_stale,
+                            delay=0.0,
+                        )
+
+    async def delete_file(
+        self,
+        relative_path: str,
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Delete a removed local World file on the Coordinator when supported (v3).
+
+        Gracefully returns ``False`` (no-op) when connected to a v2 Coordinator without
+        ``delete_world_file`` or receiving HTTP ``404``/``405``/``501``. Skips deletion if
+        the file reappeared locally (e.g. atomic rename save).
+        """
+        if self._epoch_halted or self._delete_unsupported:
+            return False
+
+        delete_fn: Any = getattr(self._coordinator, "delete_world_file", None)
+        if not isinstance(self._coordinator, DeltaCoordinatorPort) and not callable(delete_fn):
+            return False
+
+        try:
+            normalized_rel = normalize_rel_path(relative_path)
+            target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+        except PathTraversalError as exc:
+            self._log.warning("[Delete] Rejected unsafe path %r: %s", relative_path, exc)
+            return False
+
+        if self._is_excluded_path(normalized_rel):
+            return False
+        allowed, _ = self._policy.can_upload(normalized_rel)
+        if not allowed:
+            return False
+
+        # Re-check the file is still absent so atomic rename saves never delete live data.
+        still_present = await anyio.to_thread.run_sync(
+            lambda: target.exists() or target.is_symlink()
+        )
+        if still_present:
+            return False
+
+        if normalized_rel in self._in_flight:
+            self._deleted_while_in_flight.add(normalized_rel)
+            self._dirty_while_in_flight.discard(normalized_rel)
+            return False
+
+        accepts_epoch = _supports_kwarg(delete_fn, "expected_epoch")
+        self._in_flight.add(normalized_rel)
+        try:
+            async with self._upload_semaphore:
+                for attempt in range(self._upload_max_retries):
+                    if self._epoch_halted:
+                        return False
+                    epoch = self._current_expected_epoch(expected_epoch)
+                    try:
+                        if epoch is not None and accepts_epoch:
+                            await delete_fn(normalized_rel, token, expected_epoch=epoch)
+                        else:
+                            await delete_fn(normalized_rel, token)
+                    except UnauthorizedError:
+                        raise
+                    except EpochStaleError as exc:
+                        self._log.warning(
+                            "[Delete] Epoch stale deleting %s (server epoch=%d); halting.",
+                            normalized_rel,
+                            exc.current_epoch,
+                        )
+                        ctx = self._active_watch_ctx
+                        self._handle_epoch_stale(
+                            exc,
+                            stop_event=ctx.stop_event if ctx is not None else None,
+                            on_epoch_stale=ctx.on_epoch_stale if ctx is not None else None,
+                        )
+                        raise
+                    except NotFoundError:
+                        self._stat_cache.invalidate(normalized_rel)
+                        self._known_server_hashes.pop(normalized_rel, None)
+                        self._known_server_sizes.pop(normalized_rel, None)
+                        return False
+                    except RateLimitedError as exc:
+                        if attempt + 1 < self._upload_max_retries:
+                            delay = self._retry_after_delay(exc.retry_after, attempt)
+                            if delay > 0:
+                                await asyncio.sleep(delay)
+                            continue
+                        return False
+                    except (ServerError, NetworkError) as exc:
+                        if exc.status_code == 501:
+                            self._delete_unsupported = True
+                            return False
+                        if attempt + 1 < self._upload_max_retries:
+                            if self._retry_base_delay > 0:
+                                await asyncio.sleep(
+                                    min(self._retry_base_delay * (2**attempt), 10.0)
+                                )
+                            continue
+                        return False
+                    except CoordinatorError as exc:
+                        if exc.status_code in (404, 405, 501):
+                            if exc.status_code in (405, 501):
+                                self._delete_unsupported = True
+                            return False
+                        self._log.warning(
+                            "[Delete] Failed deleting %s on Coordinator: %s",
+                            normalized_rel,
+                            exc,
+                        )
+                        return False
+
+                    self._stat_cache.invalidate(normalized_rel)
+                    self._known_server_hashes.pop(normalized_rel, None)
+                    self._known_server_sizes.pop(normalized_rel, None)
+                    self._log.debug("[Delete] Removed remote file: %s", normalized_rel)
+                    return True
+            return False
+        finally:
+            self._in_flight.discard(normalized_rel)
+            ctx = self._active_watch_ctx
+            if (
+                not self._epoch_halted
+                and ctx is not None
+                and not ctx.stop_event.is_set()
+                and normalized_rel in self._dirty_while_in_flight
+            ):
+                self._dirty_while_in_flight.discard(normalized_rel)
+                self._schedule_debounced_upload(
+                    normalized_rel,
+                    ctx.token,
+                    ctx.stop_event,
+                    ctx.on_session_lost,
+                    on_epoch_stale=ctx.on_epoch_stale,
+                    delay=0.0,
+                )
 
     async def scan_and_upload(
         self,
         token: str,
         *,
         known_hashes: Mapping[str, str] | None = None,
+        expected_epoch: int | None = None,
         phase_name: str = "Uploading",
     ) -> SyncReport:
         """Scan ``watch_dir`` and upload new or modified files concurrently.
@@ -1098,7 +3320,12 @@ class SyncEngine:
         self._progress.on_phase(phase_name, total_bytes)
 
         async def _upload_worker(rel_path: str, size: int, expected_hash: str | None) -> bool:
-            uploaded = await self.upload_file(rel_path, token, known_hash=expected_hash)
+            uploaded = await self.upload_file(
+                rel_path,
+                token,
+                known_hash=expected_hash,
+                expected_epoch=expected_epoch,
+            )
             if uploaded:
                 self._progress.on_advance(rel_path, size)
             return uploaded
@@ -1112,7 +3339,7 @@ class SyncEngine:
             self._progress.on_complete(phase_name)
 
         for (rel_path, size, _), result in zip(dirty_files, results, strict=True):
-            if isinstance(result, UnauthorizedError):
+            if isinstance(result, (UnauthorizedError, EpochStaleError)):
                 raise result
             if isinstance(result, asyncio.CancelledError):
                 raise result
@@ -1131,18 +3358,33 @@ class SyncEngine:
         token: str,
         stop_event: asyncio.Event,
         on_session_lost: Callable[[], None] | None,
+        *,
+        on_epoch_stale: Callable[[EpochStaleError], None] | None = None,
+        delay: float | None = None,
     ) -> None:
+        if self._epoch_halted:
+            return
+        pending_del = self._delete_tasks.pop(normalized_rel, None)
+        if pending_del is not None and not pending_del.done():
+            pending_del.cancel()
+
         existing = self._pending_tasks.pop(normalized_rel, None)
         if existing is not None and not existing.done():
             existing.cancel()
 
+        wait_seconds = self._upload_debounce_seconds if delay is None else max(0.0, delay)
+
         async def _delayed() -> None:
             try:
-                if self._upload_debounce_seconds > 0:
-                    await asyncio.sleep(self._upload_debounce_seconds)
+                if wait_seconds > 0:
+                    await asyncio.sleep(wait_seconds)
+                if self._epoch_halted or stop_event.is_set():
+                    return
+                known_hash = self._known_server_hashes.get(normalized_rel)
                 await self.upload_file(
                     normalized_rel,
                     token,
+                    known_hash=known_hash,
                     revert_on_policy_violation=True,
                 )
             except UnauthorizedError:
@@ -1150,6 +3392,13 @@ class SyncEngine:
                 stop_event.set()
                 if on_session_lost is not None:
                     on_session_lost()
+            except EpochStaleError as exc:
+                # _handle_epoch_stale handles active watcher contexts; cover direct calls too.
+                if self._active_watch_ctx is None:
+                    stop_event.set()
+                    if on_epoch_stale is not None:
+                        on_epoch_stale(exc)
+                return
             except asyncio.CancelledError:
                 raise
             finally:
@@ -1160,6 +3409,62 @@ class SyncEngine:
         self._pending_tasks[normalized_rel] = asyncio.create_task(
             _delayed(),
             name=f"peerhost-upload-{normalized_rel}",
+        )
+
+    def _schedule_debounced_delete(
+        self,
+        normalized_rel: str,
+        token: str,
+        stop_event: asyncio.Event,
+        on_session_lost: Callable[[], None] | None,
+        *,
+        on_epoch_stale: Callable[[EpochStaleError], None] | None = None,
+        delay: float | None = None,
+    ) -> None:
+        if self._epoch_halted or self._delete_unsupported:
+            return
+        delete_fn = getattr(self._coordinator, "delete_world_file", None)
+        if not isinstance(self._coordinator, DeltaCoordinatorPort) and not callable(delete_fn):
+            return
+
+        pending_up = self._pending_tasks.pop(normalized_rel, None)
+        if pending_up is not None and not pending_up.done():
+            pending_up.cancel()
+
+        existing = self._delete_tasks.pop(normalized_rel, None)
+        if existing is not None and not existing.done():
+            existing.cancel()
+
+        wait_seconds = self._upload_debounce_seconds if delay is None else max(0.0, delay)
+
+        async def _delayed_delete() -> None:
+            try:
+                if wait_seconds > 0:
+                    await asyncio.sleep(wait_seconds)
+                if self._epoch_halted or stop_event.is_set():
+                    return
+                await self.delete_file(normalized_rel, token)
+            except UnauthorizedError:
+                self._log.error("[Sync] Session unauthorized (401) during delete.")
+                stop_event.set()
+                if on_session_lost is not None:
+                    on_session_lost()
+            except EpochStaleError as exc:
+                if self._active_watch_ctx is None:
+                    stop_event.set()
+                    if on_epoch_stale is not None:
+                        on_epoch_stale(exc)
+                return
+            except asyncio.CancelledError:
+                raise
+            finally:
+                current = asyncio.current_task()
+                if self._delete_tasks.get(normalized_rel) is current:
+                    self._delete_tasks.pop(normalized_rel, None)
+
+        self._delete_tasks[normalized_rel] = asyncio.create_task(
+            _delayed_delete(),
+            name=f"peerhost-delete-{normalized_rel}",
         )
 
     def _schedule_revert(
@@ -1191,18 +3496,58 @@ class SyncEngine:
             name=f"peerhost-revert-{normalized_rel}",
         )
 
+    def _build_watch_filter(self) -> Callable[[Change, str], bool]:
+        """Return an early ``watchfiles`` filter rejecting ignored paths and protected deletes."""
+        watch_dir = self._watch_dir
+
+        def _filter(change: Change, raw_path: str) -> bool:
+            if change not in (Change.added, Change.modified, Change.deleted):
+                return False
+            candidate = Path(os.path.abspath(raw_path))
+            if change != Change.deleted:
+                try:
+                    if candidate.is_symlink() or candidate.is_dir():
+                        return False
+                except OSError:
+                    return False
+            try:
+                raw_rel = candidate.relative_to(watch_dir).as_posix()
+                normalized_rel = normalize_rel_path(raw_rel)
+                resolve_within(watch_dir, normalized_rel, reject_symlinks=True)
+            except (ValueError, PathTraversalError, OSError):
+                return False
+            if self._is_excluded_path(normalized_rel):
+                return False
+            if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(
+                normalized_rel
+            ):
+                return change != Change.deleted
+            return True
+
+        return _filter
+
     def _handle_watch_changes(
         self,
         changes: Iterable[tuple[Change, str]],
         token: str,
         stop_event: asyncio.Event,
         on_session_lost: Callable[[], None] | None,
+        *,
+        on_epoch_stale: Callable[[EpochStaleError], None] | None = None,
     ) -> None:
+        if self._epoch_halted:
+            return
+        self._active_watch_ctx = _ActiveWatchContext(
+            token=token,
+            stop_event=stop_event,
+            on_session_lost=on_session_lost,
+            on_epoch_stale=on_epoch_stale,
+        )
         for change, raw_path in changes:
-            if change not in (Change.added, Change.modified):
+            if change not in (Change.added, Change.modified, Change.deleted):
                 continue
             candidate = Path(os.path.abspath(raw_path))
-            if candidate.is_symlink():
+            if change != Change.deleted and candidate.is_symlink():
                 continue
             try:
                 raw_rel = candidate.relative_to(self._watch_dir).as_posix()
@@ -1211,7 +3556,7 @@ class SyncEngine:
             except (ValueError, PathTraversalError, OSError):
                 continue
 
-            if normalized_rel in self._in_flight or self._is_suppressed(normalized_rel):
+            if self._is_suppressed(normalized_rel):
                 continue
             if self._is_excluded_path(normalized_rel):
                 continue
@@ -1219,14 +3564,44 @@ class SyncEngine:
             if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(
                 normalized_rel
             ):
-                self._log.warning(
-                    "[Sync] Protected file modified locally; scheduling revert: %s",
-                    normalized_rel,
-                )
-                self._schedule_revert(normalized_rel, stop_event, on_session_lost)
+                if change != Change.deleted:
+                    self._log.warning(
+                        "[Sync] Protected file modified locally; scheduling revert: %s",
+                        normalized_rel,
+                    )
+                    self._schedule_revert(normalized_rel, stop_event, on_session_lost)
                 continue
 
-            self._schedule_debounced_upload(normalized_rel, token, stop_event, on_session_lost)
+            if change == Change.deleted:
+                if normalized_rel in self._in_flight:
+                    self._deleted_while_in_flight.add(normalized_rel)
+                    self._dirty_while_in_flight.discard(normalized_rel)
+                    continue
+                self._schedule_debounced_delete(
+                    normalized_rel,
+                    token,
+                    stop_event,
+                    on_session_lost,
+                    on_epoch_stale=on_epoch_stale,
+                )
+                continue
+
+            if normalized_rel in self._in_flight:
+                self._dirty_while_in_flight.add(normalized_rel)
+                self._deleted_while_in_flight.discard(normalized_rel)
+                self._log.debug(
+                    "[Sync] Queued dirty flag for in-flight file: %s",
+                    normalized_rel,
+                )
+                continue
+
+            self._schedule_debounced_upload(
+                normalized_rel,
+                token,
+                stop_event,
+                on_session_lost,
+                on_epoch_stale=on_epoch_stale,
+            )
 
     async def watch_and_sync(
         self,
@@ -1234,47 +3609,90 @@ class SyncEngine:
         stop_event: asyncio.Event,
         *,
         on_session_lost: Callable[[], None] | None = None,
+        on_epoch_stale: Callable[[EpochStaleError], None] | None = None,
     ) -> None:
-        """Watch ``watch_dir`` for changes, debouncing uploads and reverting protected files."""
+        """Watch ``watch_dir`` for changes, debouncing uploads/deletes with early filtering."""
         self._log.debug("[Sync] Watching directory: %s", self._watch_dir)
         await anyio.to_thread.run_sync(
             lambda: self._watch_dir.mkdir(parents=True, exist_ok=True),
         )
-        async for changes in awatch(self._watch_dir, stop_event=stop_event):
-            if stop_event.is_set():
-                break
-            self._handle_watch_changes(changes, token, stop_event, on_session_lost)
-
-    async def wait_for_pending_uploads(self, timeout: float = 30.0) -> int:
-        """Await all currently scheduled debounced uploads and reverts up to ``timeout`` seconds."""
-        tasks = [
-            *self._pending_tasks.values(),
-            *self._revert_tasks.values(),
-        ]
-        if not tasks:
-            return 0
-        self._log.info(
-            "[Sync] Waiting for %d pending sync task(s) (timeout=%.1fs)...",
-            len(tasks),
-            timeout,
+        self._active_watch_ctx = _ActiveWatchContext(
+            token=token,
+            stop_event=stop_event,
+            on_session_lost=on_session_lost,
+            on_epoch_stale=on_epoch_stale,
         )
         try:
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True),
-                timeout=timeout,
-            )
-        except TimeoutError:
-            self._log.warning("[Sync] Timed out waiting for pending sync tasks.")
-            self.cancel_pending_uploads()
-        return len(tasks)
+            async for changes in awatch(
+                self._watch_dir,
+                watch_filter=self._build_watch_filter(),
+                debounce=self._watch_debounce_ms,
+                stop_event=stop_event,
+            ):
+                if stop_event.is_set() or self._epoch_halted:
+                    break
+                self._handle_watch_changes(
+                    changes,
+                    token,
+                    stop_event,
+                    on_session_lost,
+                    on_epoch_stale=on_epoch_stale,
+                )
+        finally:
+            if (
+                self._active_watch_ctx is not None
+                and self._active_watch_ctx.stop_event is stop_event
+            ):
+                self._active_watch_ctx = None
+
+    async def wait_for_pending_uploads(self, timeout: float = 30.0) -> int:
+        """Await all currently scheduled debounced uploads, deletes, and reverts up to timeout.
+
+        Loops until re-scheduled ``_dirty_while_in_flight`` follow-up tasks finish as well.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        total_awaited = 0
+        logged = False
+        while True:
+            tasks = [
+                *self._pending_tasks.values(),
+                *self._delete_tasks.values(),
+                *self._revert_tasks.values(),
+            ]
+            if not tasks:
+                return total_awaited
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._log.warning("[Sync] Timed out waiting for pending sync tasks.")
+                self.cancel_pending_uploads()
+                return total_awaited
+            if not logged:
+                self._log.info(
+                    "[Sync] Waiting for %d pending sync task(s) (timeout=%.1fs)...",
+                    len(tasks),
+                    timeout,
+                )
+                logged = True
+            total_awaited += len(tasks)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                self._log.warning("[Sync] Timed out waiting for pending sync tasks.")
+                self.cancel_pending_uploads()
+                return total_awaited
 
     def cancel_pending_uploads(self) -> int:
-        """Cancel all queued debounced upload and revert tasks immediately."""
+        """Cancel all queued debounced upload, delete, and revert tasks immediately."""
         tasks = [
             *self._pending_tasks.values(),
+            *self._delete_tasks.values(),
             *self._revert_tasks.values(),
         ]
         self._pending_tasks.clear()
+        self._delete_tasks.clear()
         self._revert_tasks.clear()
         for task in tasks:
             if not task.done():
@@ -1285,6 +3703,8 @@ class SyncEngine:
 
 
 __all__ = [
+    "DEFAULT_DOWNLOAD_MAX_RETRIES",
+    "DEFAULT_WATCH_DEBOUNCE_MS",
     "NullProgressSink",
     "ProgressSink",
     "SyncEngine",

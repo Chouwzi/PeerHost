@@ -16,11 +16,23 @@ _Avoid_: Owner, leader, primary node, active client
 
 **Participant**:
 A connected peer running the client while another player is **Host**, keeping its local copy of the **World** synchronized in read-only mode so it can assume hosting later.
-_Avoid_: Follower, guest, standby client, viewer
+_Avoid_: Follower, guest, passive client, viewer
+
+**Standby**:
+A **Participant** ranked by the **Coordinator Server**'s failover election (primary `#2` or fallback `#3`) that continuously pulls **Snapshot** deltas and optionally prewarms a local JVM (`warm` or `hot_paper` mode) for near-instant promotion.
+_Avoid_: Hot spare, replica, backup host, shadow node
 
 **Tunnel**:
-A private outbound network conduit that exposes either the **Coordinator Server** or the active **Host**'s game server at a stable hostname without opening inbound firewall ports.
-_Avoid_: Proxy, VPN, port forward, ingress
+A private outbound network conduit (`cloudflared`, `rathole`, or `frp`) that exposes either the **Coordinator Server** or the active **Host**'s game server at a stable address without opening inbound firewall ports.
+_Avoid_: VPN, port forward, ingress
+
+**Game Proxy**:
+The always-on Minecraft Java protocol proxy (Minekube Gate paired with a PicoLimbo fallback lobby) running on the VPS that terminates player connections at a single address and transparently switches backends between the active **Host** and limbo during failover or **Handoff**.
+_Avoid_: Load balancer, TCP tunnel, edge router, Bungee
+
+**Admin Console**:
+The optional, fail-closed web operator interface served by the **Coordinator Server** under `/admin` (static Preact SPA + `/admin/api/*`), gated behind `PEERHOST_ADMIN_KEY`, `HttpOnly` cookie sessions, `jti`-bound CSRF tokens, and an append-only audit log; returns HTTP `404` when unconfigured.
+_Avoid_: Panel, CMS, dashboard API, backoffice
 
 ### World State & Synchronization
 
@@ -29,20 +41,36 @@ The authoritative collection of game server save files, configuration, and runti
 _Avoid_: Save, realm, map, project folder
 
 **Session**:
-A single bounded period during which a specific **Host** owns and runs the **World**, lasting from claim until explicit release or **Lease Lock** expiry.
+A single bounded period during which a specific **Host** owns and runs the **World**, lasting from claim until explicit release, **Handoff**, or **Lease Lock** expiry.
 _Avoid_: Active run, hosting window, shift
 
 **Lease Lock**:
 The exclusive, time-limited hosting claim granted by the **Coordinator Server** to one **Host** for the duration of a **Session**, preventing concurrent conflicting uploads to the **World**.
 _Avoid_: Mutex, session lock, host token, write claim
 
+**Host Epoch**:
+A strictly monotonic integer counter (`host_epoch`, persisted across restarts via SQLite) incremented on every new **Host** claim and attached to mutations via `X-PeerHost-Epoch` or `expected_epoch` so stale or partitioned **Host** instances are fenced off with HTTP `409 EPOCH_STALE`.
+_Avoid_: Term, generation id, lock version, sequence number
+
+**Handoff**:
+A coordinated transfer of the **Host** role (initiated via `/handoff` or the **Admin Console**) that drains players to limbo via the **Game Proxy**, quiesces and flushes a final **Snapshot**, promotes the target **Standby** at a new **Host Epoch**, and reconnects players without dropping their game session.
+_Avoid_: Migration, takeover, swap, reboot
+
 **Heartbeat**:
-A periodic liveness proof sent by the active **Host** to renew its **Lease Lock** before expiry.
+A periodic liveness proof (sent over HTTP or the persistent WebSocket control channel) used by the active **Host** to renew its **Lease Lock** before expiry.
 _Avoid_: Ping, keepalive, health check, poll
 
 **Manifest**:
 An inventory of files in the **World** or in a **Client Distribution**, pairing each relative path with its content digest and size so peers can detect drift.
-_Avoid_: File index, snapshot, catalog, diff list
+_Avoid_: File index, catalog, diff list
+
+**Snapshot**:
+An atomic, immutable, monotonically numbered **World** revision (`rev`) stored in SQLite WAL (`snapshots.db`), mapping every managed path to its content-addressed **Blob** references (whole file, fixed 4 KiB blocks, or Anvil `.mca` 1,024-slot chunk table) so peers always synchronize a crash-consistent state.
+_Avoid_: Backup, checkpoint, commit, tar dump
+
+**Blob**:
+An immutable content-addressed byte chunk stored under `blobs/<hex[:2]>/<hex>` and keyed by its lowercase 64-character BLAKE3 digest, representing an Anvil `.mca` chunk slot, a fixed 4 KiB block, or a whole managed file (transmitted in `PHB1` batches with selective `zstd` compression).
+_Avoid_: Object, slice, fragment, packet
 
 **Sync Policy**:
 The server-defined classification rules dividing **World** paths into mutable, read-only, restricted, and ignored sets, along with synchronization mode and runtime launch parameters.

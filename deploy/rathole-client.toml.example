@@ -1,0 +1,38 @@
+# rathole client configuration template for PeerHost v3 (Host PC side).
+#
+# Normally the PeerHost client generates an ephemeral `0o600` rathole config automatically
+# inside its local `cache_dir` (strictly OUTSIDE `world_dir`) and unlinks it on stop.
+# Use this template only for standalone testing or manual debugging.
+#
+# Render outside `world_dir` with `chmod 600`:
+#   envsubst < rathole-client.toml.example > ~/.config/peerhost/rathole-client.toml
+#   chmod 600 ~/.config/peerhost/rathole-client.toml
+# Never commit real tokens or place this file inside the synced Minecraft world directory.
+#
+# NOTE: Upstream rathole enforces `#[serde(deny_unknown_fields)]`.
+# Pair `heartbeat_timeout = 5` here with `heartbeat_interval = 2` on `[server]`.
+
+[client]
+# Public VPS host and rathole control port, e.g. "tunnel.example.com:2333".
+remote_addr = "${PEERHOST_RATHOLE_REMOTE_ADDR}"
+default_token = "${PEERHOST_RATHOLE_TOKEN}"
+# Tuned down from upstream 40s default (pairs with server heartbeat_interval = 2).
+heartbeat_timeout = 5
+retry_interval = 1
+
+[client.transport]
+type = "noise"
+
+[client.transport.tcp]
+nodelay = true
+keepalive_secs = 2
+keepalive_interval = 2
+
+[client.transport.noise]
+pattern = "Noise_NK_25519_ChaChaPoly_BLAKE2s"
+# Matching X25519 public key emitted by `rathole --genkey` on the VPS.
+remote_public_key = "${PEERHOST_RATHOLE_PUBLIC_KEY}"
+
+# Service name must match the allocated slot on the VPS server (e.g. slot-0 .. slot-31).
+[client.services.slot-0]
+local_addr = "127.0.0.1:25565"

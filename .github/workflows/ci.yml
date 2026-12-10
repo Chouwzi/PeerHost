@@ -46,3 +46,120 @@ jobs:
 
       - name: Run test suite (pytest)
         run: pytest -v
+
+      - name: Launcher smoke & requirements validation
+        run: |
+          python client_launcher/launcher.py --help >/dev/null
+          peerhost-launcher --help >/dev/null
+          python - <<'EOF'
+          import importlib.util
+          import pathlib
+          import re
+          import sys
+          import tomllib
+          from peerhost.launcher.updater import validate_requirements_file
+
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          forbidden = {"blake3", "zstandard", "h2", "pyyaml"}
+          raw_deps = (
+              data["project"]["dependencies"]
+              + data["project"]["optional-dependencies"]["launcher"]
+          )
+          dep_names = {re.split(r"[<>=!~;\[\s]", d, maxsplit=1)[0].strip().lower() for d in raw_deps}
+          overlap = sorted(forbidden & dep_names)
+          assert not overlap, f"Forbidden v3 dependencies in base/launcher: {overlap}"
+
+          for req in ("requirements.txt", "client/requirements.txt"):
+              assert validate_requirements_file(pathlib.Path(req)) is False
+
+          spec = importlib.util.spec_from_file_location(
+              "standalone_launcher",
+              "client_launcher/launcher.py",
+          )
+          assert spec is not None and spec.loader is not None
+          mod = importlib.util.module_from_spec(spec)
+          sys.modules["standalone_launcher"] = mod
+          spec.loader.exec_module(mod)
+          assert mod.validate_requirements_file(pathlib.Path("client/requirements.txt")) is False
+          print("Launcher smoke & requirements validation passed.")
+          EOF
+
+  frontend:
+    name: Admin Dashboard Frontend (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Verify committed static SPA exists
+        run: test -f src/peerhost/server/static/index.html
+
+      - name: Verify design, CSP, contrast & committed bundle budget
+        working-directory: frontend
+        run: node scripts/verify-design.mjs
+
+      - name: Type check (tsc)
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Build production SPA & verify fresh bundle budget (<= 100 KiB gz)
+        working-directory: frontend
+        run: |
+          rm -rf /tmp/ph-admin-ci-dist
+          trap 'rm -rf /tmp/ph-admin-ci-dist' EXIT
+          npx vite build --outDir /tmp/ph-admin-ci-dist --emptyOutDir
+          test -f /tmp/ph-admin-ci-dist/index.html
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import zlib from "node:zlib";
+            const dir = "/tmp/ph-admin-ci-dist/assets";
+            let gz = 0;
+            for (const name of fs.readdirSync(dir)) {
+              if (name.endsWith(".js") || name.endsWith(".css")) {
+                const buf = fs.readFileSync(path.join(dir, name));
+                gz += zlib.gzipSync(buf, { level: 9 }).length;
+              }
+            }
+            console.log(`Fresh CI build JS+CSS gzipped: ${(gz / 1024).toFixed(2)} KiB (${gz} B)`);
+            if (gz === 0 || gz > 100 * 1024) {
+              console.error("Bundle budget check failed (expected 1..102400 B gzipped).");
+              process.exit(1);
+            }
+          '
+
+  standby-plugin:
+    name: Paper Standby Plugin Security Self-Test (Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Temurin Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Compile pure-JDK-21 core & run SecuritySelfTest (offline-safe)
+        working-directory: plugins/peerhost-standby
+        run: |
+          OUT="$(mktemp -d)"
+          trap 'rm -rf "$OUT"' EXIT
+          javac --release 21 -Xlint:all -Werror -d "$OUT" \
+            src/main/java/io/peerhost/standby/ControlAction.java \
+            src/main/java/io/peerhost/standby/PathGuards.java \
+            src/main/java/io/peerhost/standby/LocalControlServer.java \
+            src/test/java/io/peerhost/standby/SecuritySelfTest.java
+          java -cp "$OUT" io.peerhost.standby.SecuritySelfTest

@@ -2,29 +2,55 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import ipaddress
-from collections.abc import AsyncIterator, Callable
+import os
+import re
+from collections.abc import AsyncIterator, Callable, Mapping
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, NoReturn, cast
+from typing import Annotated, Any, BinaryIO, NoReturn, cast
 
 import anyio
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from starlette.requests import HTTPConnection
 
+from peerhost.server.admin_auth import AdminAuthService
+from peerhost.server.admin_files import AdminFileStore
+from peerhost.server.audit_log import AuditLogStore
 from peerhost.server.auth import TokenService, VerifiedToken
 from peerhost.server.config import ProxyNetwork, ServerSettings
 from peerhost.server.distribution import ClientDistributionStore
+from peerhost.server.election import StandbyElection
+from peerhost.server.event_bus import EventBus
+from peerhost.server.proxy import ProxyPort
 from peerhost.server.rate_limit import RateLimiter
-from peerhost.server.session_store import SessionStore, SessionUnauthorizedError
+from peerhost.server.session_store import (
+    EpochStaleError,
+    SessionStore,
+    SessionUnauthorizedError,
+)
+from peerhost.server.snapshot_store import SnapshotStore
+from peerhost.server.telemetry import TelemetryCollector
 from peerhost.server.world_store import WorldStore
+from peerhost.server.ws_hub import WsHub
 from peerhost.shared.files import HASH_CHUNK_SIZE
-from peerhost.shared.protocol import API_KEY_HEADER
+from peerhost.shared.protocol import API_KEY_HEADER, EPOCH_HEADER
 
 _MAX_CLIENT_IP_LEN: int = 128
 _MIN_DOWNLOAD_RATE_LIMIT: int = 600
 _DOWNLOAD_RATE_LIMIT_MULTIPLIER: int = 5
+_EPOCH_HEADER_RE: re.Pattern[str] = re.compile(r"^[0-9]{1,18}$", re.ASCII)
+_CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def utc_now_iso() -> str:
+    """Return the current UTC timestamp formatted as ISO-8601 ending in ``Z``."""
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class RateLimitExceededError(Exception):
@@ -44,8 +70,8 @@ def raise_rate_limited(retry_after: int) -> NoReturn:
     )
 
 
-def _state_attr(request: Request, name: str) -> object:
-    value = getattr(request.app.state, name, None)
+def _state_attr(connection: HTTPConnection, name: str) -> object:
+    value = getattr(connection.app.state, name, None)
     if value is None:
         raise RuntimeError(f"Application state is missing '{name}'; ensure lifespan startup ran.")
     return value
@@ -81,6 +107,56 @@ def get_auth_failure_limiter(request: Request) -> RateLimiter:
     return cast(RateLimiter, _state_attr(request, "auth_failure_limiter"))
 
 
+def get_snapshot_store(request: Request) -> SnapshotStore:
+    """Return the bound :class:`SnapshotStore` instance."""
+    return cast(SnapshotStore, _state_attr(request, "snapshot_store"))
+
+
+def get_event_bus(request: Request) -> EventBus:
+    """Return the bound :class:`EventBus` instance."""
+    return cast(EventBus, _state_attr(request, "event_bus"))
+
+
+def get_election(request: Request) -> StandbyElection:
+    """Return the bound :class:`StandbyElection` instance."""
+    return cast(StandbyElection, _state_attr(request, "election"))
+
+
+def get_proxy(request: Request) -> ProxyPort:
+    """Return the bound :class:`ProxyPort` instance."""
+    return cast(ProxyPort, _state_attr(request, "proxy"))
+
+
+def get_ws_hub(request: Request) -> WsHub:
+    """Return the bound :class:`WsHub` instance."""
+    return cast(WsHub, _state_attr(request, "ws_hub"))
+
+
+def get_admin_auth(request: Request) -> AdminAuthService:
+    """Return the bound :class:`AdminAuthService` instance."""
+    return cast(AdminAuthService, _state_attr(request, "admin_auth"))
+
+
+def get_admin_files(request: Request) -> AdminFileStore:
+    """Return the bound :class:`AdminFileStore` instance."""
+    return cast(AdminFileStore, _state_attr(request, "admin_files"))
+
+
+def get_audit_log(request: Request) -> AuditLogStore:
+    """Return the bound :class:`AuditLogStore` instance."""
+    return cast(AuditLogStore, _state_attr(request, "audit_log"))
+
+
+def get_telemetry(request: Request) -> TelemetryCollector:
+    """Return the bound :class:`TelemetryCollector` instance."""
+    return cast(TelemetryCollector, _state_attr(request, "telemetry"))
+
+
+def get_console_rate_limiter(request: Request) -> RateLimiter:
+    """Return the dedicated admin console command :class:`RateLimiter` (15 req / 60s)."""
+    return cast(RateLimiter, _state_attr(request, "console_rate_limiter"))
+
+
 def _parse_ip(raw: str) -> IPAddress | None:
     cleaned = raw.strip()
     if not cleaned or "%" in cleaned:
@@ -105,16 +181,26 @@ def _is_trusted_proxy(ip: IPAddress, networks: tuple[ProxyNetwork, ...]) -> bool
     return False
 
 
-def get_client_ip(
-    request: Request,
-    settings: Annotated[ServerSettings, Depends(get_settings)],
-) -> str:
-    """Extract client IP safely, honoring forwarding headers only from trusted proxies."""
-    peer_raw = (
-        request.client.host.strip()
-        if request.client is not None and request.client.host and request.client.host.strip()
-        else ""
-    )
+def _peer_host_raw(connection: HTTPConnection) -> str:
+    client = connection.client
+    if client is None or not client.host:
+        return ""
+    return client.host.strip()
+
+
+def _is_from_trusted_proxy(connection: HTTPConnection, settings: ServerSettings) -> bool:
+    if not settings.trusted_proxy_headers:
+        return False
+    peer_raw = _peer_host_raw(connection)
+    if not peer_raw:
+        return False
+    peer_ip = _parse_ip(peer_raw)
+    return peer_ip is not None and _is_trusted_proxy(peer_ip, settings.trusted_proxy_networks)
+
+
+def extract_client_ip(connection: HTTPConnection, settings: ServerSettings) -> str:
+    """Extract client IP safely for HTTP or WebSocket connections honoring trusted proxies."""
+    peer_raw = _peer_host_raw(connection)
     if not peer_raw:
         return "unknown"
 
@@ -125,13 +211,13 @@ def get_client_ip(
         and _is_trusted_proxy(peer_ip, settings.trusted_proxy_networks)
     ):
         if settings.trust_cf_connecting_ip:
-            cf_values = request.headers.getlist("cf-connecting-ip")
+            cf_values = connection.headers.getlist("cf-connecting-ip")
             if len(cf_values) == 1:
                 cf_ip = _parse_ip(cf_values[0])
                 if cf_ip is not None:
                     return str(cf_ip)
 
-        xff_headers = request.headers.getlist("x-forwarded-for")
+        xff_headers = connection.headers.getlist("x-forwarded-for")
         if xff_headers:
             hops: list[str] = []
             for header_value in xff_headers:
@@ -150,6 +236,92 @@ def get_client_ip(
     if peer_ip is not None:
         return str(peer_ip)
     return peer_raw[:_MAX_CLIENT_IP_LEN]
+
+
+def get_client_ip(
+    request: Request,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+) -> str:
+    """Extract client IP safely, honoring forwarding headers only from trusted proxies."""
+    return extract_client_ip(request, settings)
+
+
+def is_https_request(request: Request, settings: ServerSettings) -> bool:
+    """Return ``True`` when the request arrived over HTTPS directly or via a trusted proxy."""
+    if request.url.scheme.lower() == "https":
+        return True
+    if _is_from_trusted_proxy(request, settings):
+        proto_headers = request.headers.getlist("x-forwarded-proto")
+        hops: list[str] = []
+        for raw in proto_headers:
+            if _CONTROL_CHAR_RE.search(raw):
+                return False
+            hops.extend(part.strip().lower() for part in raw.split(",") if part.strip())
+        if hops:
+            return hops[-1] == "https"
+    return False
+
+
+def get_expected_origin(request: Request, settings: ServerSettings) -> tuple[str, str]:
+    """Return ``(expected_scheme, expected_host_port)`` honoring trusted reverse proxies."""
+    scheme = "https" if is_https_request(request, settings) else "http"
+    host_port = ""
+    if _is_from_trusted_proxy(request, settings):
+        xfh_headers = request.headers.getlist("x-forwarded-host")
+        hops: list[str] = []
+        valid_xfh = True
+        for raw in xfh_headers:
+            if _CONTROL_CHAR_RE.search(raw):
+                valid_xfh = False
+                break
+            hops.extend(part.strip() for part in raw.split(",") if part.strip())
+        if valid_xfh and hops:
+            host_port = hops[-1]
+    if not host_port:
+        host_port = (request.headers.get("host") or request.url.netloc or "").strip()
+    return scheme, host_port
+
+
+def parse_optional_epoch_header(
+    x_peerhost_epoch: Annotated[str | None, Header(alias=EPOCH_HEADER)] = None,
+) -> int | None:
+    """Parse an optional ``X-PeerHost-Epoch`` header into a strict non-negative integer."""
+    if x_peerhost_epoch is None:
+        return None
+    if _CONTROL_CHAR_RE.search(x_peerhost_epoch):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {EPOCH_HEADER} header; expected a non-negative integer.",
+        )
+    cleaned = x_peerhost_epoch.strip(" \t")
+    if not cleaned or _EPOCH_HEADER_RE.fullmatch(cleaned) is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid {EPOCH_HEADER} header; expected a non-negative integer.",
+        )
+    return int(cleaned)
+
+
+def etag_matches(if_none_match: str | None, current_etag: str) -> bool:
+    """Return ``True`` if ``If-None-Match`` matches ``current_etag`` (RFC 9110 weak match)."""
+    if not if_none_match or not current_etag:
+        return False
+    if _CONTROL_CHAR_RE.search(if_none_match):
+        return False
+    canonical_current = current_etag.strip()
+    if canonical_current.startswith("W/"):
+        canonical_current = canonical_current[2:].strip()
+    for part in if_none_match.split(","):
+        tag_item = part.strip()
+        if not tag_item:
+            continue
+        if tag_item == "*":
+            return True
+        if tag_item.startswith("W/"):
+            tag_item = tag_item[2:].strip()
+        if tag_item == canonical_current:
+            return True
+    return False
 
 
 def extract_bearer_token(authorization: str | None) -> str | None:
@@ -185,6 +357,22 @@ def record_auth_failure(
 def enforce_jti_rate_limit(rate_limiter: RateLimiter, scope: str, jti: str) -> None:
     """Apply a per-scope sliding-window limit keyed by verified JWT ``jti``."""
     allowed, retry_after = rate_limiter.allow(f"{scope}:jti:{jti}")
+    if not allowed:
+        raise_rate_limited(retry_after)
+
+
+def enforce_jti_batch_rate_limit(
+    rate_limiter: RateLimiter,
+    settings: ServerSettings,
+    scope: str,
+    jti: str,
+) -> None:
+    """Apply a 5x higher-quota per-scope sliding-window limit keyed by verified JWT ``jti``."""
+    batch_limit = max(
+        settings.rate_limit_requests * _DOWNLOAD_RATE_LIMIT_MULTIPLIER,
+        _MIN_DOWNLOAD_RATE_LIMIT,
+    )
+    allowed, retry_after = rate_limiter.allow(f"{scope}:jti:{jti}", max_requests=batch_limit)
     if not allowed:
         raise_rate_limited(retry_after)
 
@@ -254,13 +442,21 @@ async def require_host_session(
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> tuple[str, VerifiedToken]:
-    """Verify the Bearer JWT atomically against the active Lease Lock."""
+    """Verify the Bearer JWT once atomically against the active Lease Lock and optional epoch."""
     verified = decode_and_check_revoked_bearer(
         token, session_store, auth_failure_limiter, client_ip
     )
     try:
-        active_claims = await session_store.verify_active_host_claims(token)
+        active_claims = await session_store.verify_active_host_claims(
+            token,
+            expected_epoch=expected_epoch,
+            verified=verified,
+        )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
     except SessionUnauthorizedError as exc:
         record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
         raise HTTPException(
@@ -301,9 +497,9 @@ async def require_read_auth(
             jti_allowed, _ = auth_failure_limiter.check(f"revoked_jti:{verified.jti}")
             if jti_allowed:
                 try:
-                    await session_store.verify_active_host(token)
+                    await session_store.verify_active_host(token, verified=verified)
                     return
-                except SessionUnauthorizedError:
+                except (SessionUnauthorizedError, EpochStaleError):
                     revoked_jti = verified.jti
             else:
                 revoked_jti = verified.jti
@@ -387,27 +583,199 @@ def stream_file_response(
     )
 
 
+async def iter_binary_io_chunks(
+    handle: BinaryIO,
+    *,
+    chunk_size: int = HASH_CHUNK_SIZE,
+) -> AsyncIterator[bytes]:
+    """Stream an already-opened ``BinaryIO`` handle off the event loop and close it safely."""
+    try:
+        while True:
+            chunk = await anyio.to_thread.run_sync(handle.read, chunk_size)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        with anyio.CancelScope(shield=True), contextlib.suppress(OSError):
+            await anyio.to_thread.run_sync(handle.close)
+
+
+async def iter_fd_chunks(
+    fd: int,
+    *,
+    chunk_size: int = HASH_CHUNK_SIZE,
+) -> AsyncIterator[bytes]:
+    """Take ownership of an open OS file descriptor, stream in chunks off-loop, and close it."""
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    async for chunk in iter_binary_io_chunks(handle, chunk_size=chunk_size):
+        yield chunk
+
+
+def stream_fd_response(
+    fd: int,
+    size: int,
+    *,
+    media_type: str = "application/octet-stream",
+    headers: Mapping[str, str] | None = None,
+) -> StreamingResponse:
+    """Create a TOCTOU-safe chunked :class:`StreamingResponse` owning ``fd``."""
+    response_headers = {"Content-Length": str(size)}
+    if headers is not None:
+        response_headers.update(headers)
+    return StreamingResponse(
+        iter_fd_chunks(fd, chunk_size=HASH_CHUNK_SIZE),
+        media_type=media_type,
+        headers=response_headers,
+    )
+
+
+async def prepend_first_chunk(
+    first_chunk: bytes | None,
+    iterator: AsyncIterator[bytes],
+) -> AsyncIterator[bytes]:
+    """Yield a pre-fetched first chunk followed by ``iterator``, closing ``iterator`` on exit."""
+    try:
+        if first_chunk:
+            yield first_chunk
+        async for chunk in iterator:
+            if chunk:
+                yield chunk
+    finally:
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                await aclose()
+
+
+def summarize_event_for_admin(event: str, data: Mapping[str, Any]) -> str:
+    """Build a short human-readable summary string matching ``AdminEventRecord.summary``."""
+    if event == "snapshot_committed":
+        rev = data.get("rev", "?")
+        host_id = data.get("host_id") or ""
+        suffix = f" by {host_id}" if host_id else ""
+        return f"rev {rev}{suffix}".strip()
+    if event == "session_claimed":
+        return f"{data.get('host_id') or 'host'} claimed epoch {data.get('host_epoch', '?')}"
+    if event == "session_released":
+        return f"{data.get('host_id') or 'host'} released lease lock"
+    if event == "session_expired":
+        epoch = data.get("host_epoch", data.get("epoch", "?"))
+        return f"{data.get('host_id') or 'host'} lease expired at epoch {epoch}"
+    if event == "peer_suspect":
+        return f"{data.get('host_id') or 'host'} missed heartbeat"
+    if event == "handoff_state":
+        state = data.get("state") or data.get("phase") or "IDLE"
+        src = data.get("from_host_id") or data.get("source_host_id")
+        dst = data.get("to_host_id") or data.get("target_host_id")
+        if src and dst:
+            return f"{state} {src} to {dst}"
+        return str(state)
+    if event == "standby_ranked":
+        count = data.get("count")
+        if count is None and isinstance(data.get("peers"), list):
+            count = len(data["peers"])
+        return f"Standby ranking updated ({count or 0} peers)"
+    if event == "audit_event":
+        action = str(data.get("action") or "")
+        target = str(data.get("target") or "")
+        result = str(data.get("result") or "ok")
+        return f"{action} {target} ({result})".strip()
+    if event == "resync_required":
+        return "Event stream buffer overflow; view refreshed"
+    if event == "console_line":
+        return str(data.get("line") or "")[:120]
+    return event
+
+
+def record_recent_event(
+    app_state: Any,
+    *,
+    event_id: int,
+    event: str,
+    data: Mapping[str, Any],
+) -> None:
+    """Append a normalized ``AdminEventRecord`` into ``app.state.recent_events`` if present."""
+    ring = getattr(app_state, "recent_events", None)
+    if ring is None:
+        return
+    payload = dict(data)
+    ts_raw = payload.get("ts")
+    ts = ts_raw if isinstance(ts_raw, str) and ts_raw else utc_now_iso()
+    ring.appendleft(
+        {
+            "id": str(event_id),
+            "event": event,
+            "ts": ts,
+            "summary": summarize_event_for_admin(event, payload),
+            "data": payload,
+        }
+    )
+
+
+telemetry_request_snapshot: contextvars.ContextVar[Mapping[str, Any] | None] = (
+    contextvars.ContextVar("peerhost_telemetry_request_snapshot", default=None)
+)
+
+
+def get_telemetry_context_section(key: str, default: Any) -> Any:
+    """Return a section from the current request-scoped telemetry snapshot without shared state."""
+    snap = telemetry_request_snapshot.get()
+    if snap is None:
+        return default
+    return snap.get(key, default)
+
+
 __all__ = [
     "RateLimitExceededError",
     "check_download_rate_limit",
     "check_rate_limit",
     "decode_and_check_revoked_bearer",
+    "enforce_jti_batch_rate_limit",
     "enforce_jti_rate_limit",
+    "etag_matches",
     "extract_bearer_token",
+    "extract_client_ip",
+    "get_admin_auth",
+    "get_admin_files",
+    "get_audit_log",
     "get_auth_failure_limiter",
     "get_client_ip",
+    "get_console_rate_limiter",
     "get_distribution_store",
+    "get_election",
+    "get_event_bus",
+    "get_expected_origin",
+    "get_proxy",
     "get_rate_limiter",
     "get_session_store",
     "get_settings",
+    "get_snapshot_store",
+    "get_telemetry",
+    "get_telemetry_context_section",
     "get_world_store",
+    "get_ws_hub",
+    "is_https_request",
+    "iter_binary_io_chunks",
+    "iter_fd_chunks",
     "iter_file_chunks",
+    "parse_optional_epoch_header",
+    "prepend_first_chunk",
     "raise_rate_limited",
     "record_auth_failure",
+    "record_recent_event",
     "require_api_key",
     "require_bearer_token",
     "require_host_session",
     "require_host_token",
     "require_read_auth",
+    "stream_fd_response",
     "stream_file_response",
+    "summarize_event_for_admin",
+    "telemetry_request_snapshot",
+    "utc_now_iso",
 ]

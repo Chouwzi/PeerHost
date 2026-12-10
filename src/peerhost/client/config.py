@@ -10,8 +10,8 @@ import os
 import re
 import socket
 from collections.abc import Mapping
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePath
+from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -26,9 +26,14 @@ from peerhost.shared.paths import (
 DEFAULT_MAX_DOWNLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_MANIFEST_ENTRIES: int = 100_000
 DEFAULT_MAX_MANIFEST_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_UPLOAD_BATCH_TARGET_BYTES: int = 32 * 1024 * 1024  # 32 MiB
+
+TunnelProvider = Literal["cloudflared", "rathole", "frp", "none"]
+StandbyMode = Literal["off", "warm", "hot_paper"]
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _DISALLOWED_HOST_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_WORLD_NAME_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
 
 
 def default_client_base_dir() -> Path:
@@ -207,6 +212,150 @@ class ClientSettings(BaseSettings):
         description="Optional local cloudflared origin cert path stored outside watch_dir.",
     )
 
+    # --- v3 Phase 1: Anvil Delta Sync, Atomic Snapshots & RCON ---
+    delta_sync_enabled: bool = Field(
+        default=True,
+        description="Enable v3 content-addressed Anvil delta sync when supported by Coordinator.",
+    )
+    snapshot_interval_seconds: int = Field(
+        default=60,
+        ge=1,
+        description="Interval in seconds between periodic quiesced Host snapshots.",
+    )
+    snapshot_disk_margin_mb: int = Field(
+        default=256,
+        ge=0,
+        description="Minimum free disk space in MiB required before issuing save-off/snapshot.",
+    )
+    upload_batch_target_bytes: int = Field(
+        default=DEFAULT_UPLOAD_BATCH_TARGET_BYTES,
+        ge=1024,
+        le=64 * 1024 * 1024,
+        description="Target raw/wire byte budget per PHB1 blob upload batch (default 32 MiB).",
+    )
+    download_max_retries: int = Field(
+        default=3,
+        ge=1,
+        le=20,
+        description=(
+            "Maximum attempts for downloading a World file or blob batch on transient error."
+        ),
+    )
+    use_http2: bool = Field(
+        default=True,
+        description="Enable HTTP/2 multiplexing when the optional 'h2' package is installed.",
+    )
+    keepalive_expiry_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Idle HTTP connection keepalive expiry in seconds.",
+    )
+    rcon_enabled: bool = Field(
+        default=False,
+        description="Enable local loopback Source RCON for save-off / save-all flush / save-on.",
+    )
+    rcon_host: str = Field(
+        default="127.0.0.1",
+        description="Loopback host used by local Source RCON quiescing.",
+    )
+    rcon_port: int = Field(
+        default=25575,
+        ge=1,
+        le=65535,
+        description="TCP port used by local Source RCON quiescing.",
+    )
+    rcon_password: str = Field(
+        default="",
+        repr=False,
+        description="Local Source RCON password (loaded via PEERHOST_RCON_PASSWORD, never synced).",
+    )
+
+    # --- v3 Phase 2: Real-Time WS Control, Failover & Tunnel Providers ---
+    ws_enabled: bool = Field(
+        default=True,
+        description="Enable persistent WebSocket control channel to Coordinator.",
+    )
+    ws_heartbeat_interval: float = Field(
+        default=1.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Expected WebSocket control heartbeat interval in seconds.",
+    )
+    ws_local_lease_timeout: float = Field(
+        default=4.0,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Asymmetric local Host lease watchdog timeout in seconds (strictly < T_coord=5.0s)."
+        ),
+    )
+    opt_in_host: bool = Field(
+        default=True,
+        description="Whether this peer participates in automated Host/Standby election.",
+    )
+    reported_upload_mbps: float = Field(
+        default=20.0,
+        ge=0.0,
+        allow_inf_nan=False,
+        description="Self-reported upstream bandwidth in Mbps for Standby ranking.",
+    )
+    allow_remote_console: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in allowing authenticated VPS Admin console commands when active Host "
+            "(fail-closed default)."
+        ),
+    )
+    tunnel_provider: TunnelProvider = Field(
+        default="frp",
+        description="Reverse tunnel provider used in Host mode (frp|rathole|none|cloudflared).",
+    )
+    tunnel_server_addr: str = Field(
+        default="",
+        description="Remote tunnel server host:port for rathole or frp providers.",
+    )
+    tunnel_auth_token: str = Field(
+        default="",
+        repr=False,
+        description="Shared auth token for rathole or frp (loaded via PEERHOST_TUNNEL_AUTH_TOKEN).",
+    )
+    rathole_remote_public_key: str = Field(
+        default="",
+        repr=False,
+        description="Noise NK X25519 remote public key for rathole host tunnels.",
+    )
+    tunnel_bin_sha256: str | None = Field(
+        default=None,
+        description=(
+            "Optional pinned 64-character hexadecimal SHA-256 digest required before spawning "
+            "the configured tunnel binary."
+        ),
+    )
+    frp_tls_trusted_ca_file: str = Field(
+        default="",
+        description=(
+            "Optional CA certificate file path used by frpc (transport.tls.trustedCaFile) "
+            "to verify the remote frps TLS certificate."
+        ),
+    )
+
+    # --- v3 Phase 3: Standby JVM / Hot-Paper Plugin ---
+    standby_mode: StandbyMode = Field(
+        default="off",
+        description="Standby prewarm mode (off|warm|hot_paper).",
+    )
+    standby_control_port: int = Field(
+        default=25590,
+        ge=1024,
+        le=65535,
+        description="Loopback TCP port of the PeerHostStandby Paper plugin LocalControlServer.",
+    )
+    standby_dummy_world: str = Field(
+        default="peerhost_void_standby",
+        description="Protected void dummy world name kept loaded during hot_paper standby.",
+    )
+
     @field_validator("host_id", mode="before")
     @classmethod
     def _normalize_host_id(cls, value: Any) -> str:
@@ -216,7 +365,14 @@ class ClientSettings(BaseSettings):
             raise ValueError("host_id must be a string.")
         return validate_safe_identifier(value.strip(), name="host_id")
 
-    @field_validator("api_key", "tunnel_token", mode="before")
+    @field_validator(
+        "api_key",
+        "tunnel_token",
+        "rcon_password",
+        "tunnel_auth_token",
+        "rathole_remote_public_key",
+        mode="before",
+    )
     @classmethod
     def _strip_secret(cls, value: Any) -> str:
         if value is None:
@@ -228,21 +384,77 @@ class ClientSettings(BaseSettings):
             raise ValueError("Secret setting must not contain control characters.")
         return stripped
 
-    @field_validator("cloudflared_sha256", mode="before")
+    @field_validator("cloudflared_sha256", "tunnel_bin_sha256", mode="before")
     @classmethod
     def _validate_cloudflared_sha256(cls, value: Any) -> str | None:
         if value is None:
             return None
         if not isinstance(value, str):
-            raise ValueError("cloudflared_sha256 must be a string.")
+            raise ValueError("SHA-256 pin must be a string.")
         cleaned = value.strip().lower()
         if not cleaned:
             return None
         if not is_valid_sha256(cleaned):
             raise ValueError(
-                "cloudflared_sha256 must be a 64-character hexadecimal SHA-256 digest."
+                "SHA-256 pin must be a 64-character hexadecimal SHA-256 digest."
             )
         return cleaned
+
+    @field_validator("frp_tls_trusted_ca_file", mode="before")
+    @classmethod
+    def _validate_frp_tls_trusted_ca_file(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, PurePath):
+            value = value.as_posix()
+        if not isinstance(value, str):
+            raise ValueError("frp_tls_trusted_ca_file must be a string path.")
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
+        if _CONTROL_CHAR_RE.search(cleaned) or "\u2028" in cleaned or "\u2029" in cleaned:
+            raise ValueError(
+                "frp_tls_trusted_ca_file must not contain newlines or control characters."
+            )
+        if any(ch in ('"', "[", "]", "\\", "{", "}") for ch in cleaned):
+            raise ValueError(
+                "frp_tls_trusted_ca_file must not contain quotes, brackets, braces, or '\\'."
+            )
+        if cleaned.startswith("-") or ".." in Path(cleaned).parts:
+            raise ValueError(
+                "frp_tls_trusted_ca_file must not contain '..' segments or start with '-'."
+            )
+        return cleaned
+
+    @field_validator("tunnel_provider", "standby_mode", mode="before")
+    @classmethod
+    def _normalize_enum_str(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("rcon_host", "tunnel_server_addr", mode="before")
+    @classmethod
+    def _validate_network_endpoint_str(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("Endpoint setting must be a string.")
+        cleaned = value.strip()
+        if _CONTROL_CHAR_RE.search(cleaned) or any(ch.isspace() for ch in cleaned):
+            raise ValueError("Endpoint setting must not contain whitespace or control characters.")
+        return cleaned
+
+    @field_validator("standby_dummy_world", mode="before")
+    @classmethod
+    def _validate_standby_dummy_world(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("standby_dummy_world must be a string.")
+        return validate_safe_identifier(
+            value.strip(),
+            pattern=_WORLD_NAME_PATTERN,
+            name="standby_dummy_world",
+        )
 
     @model_validator(mode="after")
     def _validate_url_and_resolve_paths(self) -> ClientSettings:
@@ -293,6 +505,20 @@ class ClientSettings(BaseSettings):
                 "tunnel_origincert_file",
                 _anchor_unresolved(self.tunnel_origincert_file),
             )
+        if self.frp_tls_trusted_ca_file:
+            anchored_ca = _anchor_unresolved(Path(self.frp_tls_trusted_ca_file))
+            resolved_ca = anchored_ca.resolve()
+            if (
+                anchored_ca == resolved_watch
+                or anchored_ca.is_relative_to(resolved_watch)
+                or resolved_ca == resolved_watch
+                or resolved_ca.is_relative_to(resolved_watch)
+            ):
+                raise ValueError(
+                    "frp_tls_trusted_ca_file must be stored strictly outside watch_dir "
+                    f"(got {anchored_ca})."
+                )
+            object.__setattr__(self, "frp_tls_trusted_ca_file", anchored_ca.as_posix())
         return self
 
     @property
@@ -352,7 +578,8 @@ class ClientSettings(BaseSettings):
             if field_name in overrides and overrides[field_name] is not None:
                 merged[field_name] = overrides[field_name]
             elif env_key in os.environ and (
-                field_name != "cloudflared_sha256" or os.environ[env_key].strip()
+                field_name not in ("cloudflared_sha256", "tunnel_bin_sha256")
+                or os.environ[env_key].strip()
             ):
                 # Defer to BaseSettings environment parsing (handles bool/int/float/Path).
                 continue
@@ -369,7 +596,10 @@ __all__ = [
     "DEFAULT_MAX_DOWNLOAD_BYTES",
     "DEFAULT_MAX_MANIFEST_BYTES",
     "DEFAULT_MAX_MANIFEST_ENTRIES",
+    "DEFAULT_UPLOAD_BATCH_TARGET_BYTES",
     "ClientSettings",
+    "StandbyMode",
+    "TunnelProvider",
     "default_client_base_dir",
     "default_host_id",
     "validate_server_url",

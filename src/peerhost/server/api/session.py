@@ -1,40 +1,67 @@
-"""HTTP endpoints for the exclusive World Session Lease Lock."""
+"""HTTP endpoints for the exclusive World Session Lease Lock, handoff, and peer ranking."""
 
 from __future__ import annotations
 
+import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 
 from peerhost.server.api.deps import (
     RateLimitExceededError,
     check_rate_limit,
     decode_and_check_revoked_bearer,
+    enforce_jti_rate_limit,
     get_auth_failure_limiter,
     get_client_ip,
+    get_event_bus,
     get_rate_limiter,
     get_session_store,
+    get_settings,
+    get_snapshot_store,
+    get_ws_hub,
+    parse_optional_epoch_header,
     raise_rate_limited,
     record_auth_failure,
+    record_recent_event,
     require_api_key,
     require_bearer_token,
     require_read_auth,
+    utc_now_iso,
 )
 from peerhost.server.auth import VerifiedToken
+from peerhost.server.config import ServerSettings
+from peerhost.server.event_bus import EventBus
+from peerhost.server.proxy import ProxyError
 from peerhost.server.rate_limit import RateLimiter
 from peerhost.server.session_store import (
+    EpochStaleError,
     SessionConflictError,
     SessionStore,
     SessionUnauthorizedError,
 )
+from peerhost.server.snapshot_store import SnapshotStore
+from peerhost.server.ws_hub import (
+    HandoffConflictError,
+    HandoffInProgressError,
+    HandoffUnauthorizedError,
+    WsHub,
+)
 from peerhost.shared.protocol import (
+    EPOCH_HEADER,
     ROUTE_WORLD_SESSION,
     ROUTE_WORLD_SESSION_HEARTBEAT,
+    HandoffRequest,
+    HandoffStateResponse,
+    PeerRankEntry,
     SessionClaimResponse,
     SessionCreate,
     SessionHeartbeatResponse,
     SessionStatusResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["session"])
 
@@ -50,14 +77,49 @@ router = APIRouter(tags=["session"])
 )
 async def claim_session(
     payload: SessionCreate,
+    request: Request,
+    response: Response,
     client_ip: Annotated[str, Depends(get_client_ip)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
 ) -> SessionClaimResponse:
     """Atomically claim the exclusive Host Lease Lock for the World."""
     try:
-        return await session_store.claim(payload.host_id, client_ip)
+        result = await session_store.claim(payload.host_id, client_ip)
     except SessionConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    response.headers[EPOCH_HEADER] = str(result.host_epoch)
+
+    if settings.proxy_enabled:
+        try:
+            allocated_slot = await ws_hub.register_host_slot(payload.host_id, result.host_epoch)
+            result = result.model_copy(
+                update={
+                    "slot_port": allocated_slot.port,
+                    "slot_name": allocated_slot.slot_name,
+                }
+            )
+        except (ProxyError, ValueError) as exc:
+            logger.warning(
+                "Proxy slot registration failed for host=%r epoch=%d: %s",
+                payload.host_id,
+                result.host_epoch,
+                exc,
+            )
+
+    event_payload = {
+        "host_id": payload.host_id,
+        "host_epoch": result.host_epoch,
+        "ts": utc_now_iso(),
+    }
+    event_id = event_bus.publish("session_claimed", event_payload, channel="world")
+    record_recent_event(
+        request.app.state, event_id=event_id, event="session_claimed", data=event_payload
+    )
+    return result
 
 
 @router.post(
@@ -66,11 +128,13 @@ async def claim_session(
     response_model=SessionHeartbeatResponse,
 )
 async def heartbeat_session(
+    response: Response,
     token: Annotated[str, Depends(require_bearer_token)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> SessionHeartbeatResponse:
     """Atomically verify the Host Bearer JWT and extend the active Lease Lock."""
     verified = decode_and_check_revoked_bearer(
@@ -83,9 +147,17 @@ async def heartbeat_session(
             raise RateLimitExceededError(retry_after)
 
     try:
-        return await session_store.heartbeat(token, on_verified=_check_jti_limit)
+        result = await session_store.heartbeat(
+            token,
+            on_verified=_check_jti_limit,
+            expected_epoch=expected_epoch,
+            verified=verified,
+        )
     except RateLimitExceededError as exc:
         raise_rate_limited(exc.retry_after)
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
     except SessionUnauthorizedError as exc:
         record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
         raise HTTPException(
@@ -93,6 +165,97 @@ async def heartbeat_session(
             detail=str(exc),
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+    response.headers[EPOCH_HEADER] = str(result.host_epoch)
+    return result
+
+
+@router.post(
+    f"{ROUTE_WORLD_SESSION}/handoff",
+    status_code=status.HTTP_200_OK,
+    response_model=HandoffStateResponse,
+)
+async def initiate_session_handoff(
+    token: Annotated[str, Depends(require_bearer_token)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
+    auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    payload: Annotated[HandoffRequest | None, Body()] = None,
+    header_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
+) -> HandoffStateResponse | JSONResponse:
+    """Initiate a coordinated zero-data-loss Lease Lock handoff as the active Host."""
+    req = payload if payload is not None else HandoffRequest()
+    verified = decode_and_check_revoked_bearer(
+        token, session_store, auth_failure_limiter, client_ip
+    )
+    enforce_jti_rate_limit(rate_limiter, "session_handoff", verified.jti)
+
+    if (
+        header_epoch is not None
+        and req.expected_epoch is not None
+        and header_epoch != req.expected_epoch
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{EPOCH_HEADER} header conflicts with expected_epoch in request body.",
+        )
+    effective_epoch = req.expected_epoch if req.expected_epoch is not None else header_epoch
+
+    try:
+        return await ws_hub.initiate_handoff(
+            target_host_id=req.target_host_id,
+            reason=req.reason,
+            expected_epoch=effective_epoch,
+            caller_is_admin=False,
+            caller_token=token,
+            caller_verified=verified,
+        )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
+    except HandoffUnauthorizedError as exc:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except HandoffInProgressError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc), "code": "HANDOFF_IN_PROGRESS"},
+        )
+    except HandoffConflictError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={"detail": str(exc), "code": "HANDOFF_CONFLICT"},
+        )
+
+
+@router.get(
+    f"{ROUTE_WORLD_SESSION}/peers",
+    status_code=status.HTTP_200_OK,
+    response_model=list[PeerRankEntry],
+    dependencies=[
+        Depends(check_rate_limit("session_peers")),
+        Depends(require_read_auth),
+    ],
+)
+async def list_session_peers(
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+) -> list[PeerRankEntry]:
+    """Return deterministic Standby election rankings for currently connected peers."""
+    detail = await session_store.get_active_session_detail()
+    active_host_id = detail["host_id"] if detail["is_locked"] else None
+    head_rev = await snapshot_store.head_rev()
+    return ws_hub.rank_peers(
+        active_host_id=active_host_id if isinstance(active_host_id, str) else None,
+        head_rev=head_rev,
+    )
 
 
 @router.get(
@@ -105,10 +268,15 @@ async def heartbeat_session(
     ],
 )
 async def get_session_status(
+    response: Response,
     session_store: Annotated[SessionStore, Depends(get_session_store)],
 ) -> SessionStatusResponse:
-    """Return current Lease Lock status (automatically resets expired locks)."""
-    return await session_store.status()
+    """Return exact 2-key Lease Lock status with monotonic epoch in ``X-PeerHost-Epoch``."""
+    detail = await session_store.get_active_session_detail()
+    response.headers[EPOCH_HEADER] = str(int(detail["host_epoch"]))
+    raw_host = detail["host_id"]
+    host_id = raw_host if detail["is_locked"] and isinstance(raw_host, str) else None
+    return SessionStatusResponse(is_locked=bool(detail["is_locked"]), host_id=host_id)
 
 
 @router.delete(
@@ -117,11 +285,15 @@ async def get_session_status(
     response_class=Response,
 )
 async def release_session(
+    request: Request,
     token: Annotated[str, Depends(require_bearer_token)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> Response:
     """Atomically verify the Host Bearer JWT and release the active Lease Lock."""
     verified = decode_and_check_revoked_bearer(
@@ -134,9 +306,17 @@ async def release_session(
             raise RateLimitExceededError(retry_after)
 
     try:
-        await session_store.release(token, on_verified=_check_release_limit)
+        await session_store.release(
+            token,
+            on_verified=_check_release_limit,
+            expected_epoch=expected_epoch,
+            verified=verified,
+        )
     except RateLimitExceededError as exc:
         raise_rate_limited(exc.retry_after)
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
     except SessionUnauthorizedError as exc:
         record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
         raise HTTPException(
@@ -144,6 +324,20 @@ async def release_session(
             detail=str(exc),
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+    epoch = await session_store.get_epoch()
+    released_epoch = verified.epoch if verified.epoch is not None else epoch
+    ws_hub.demote_host(verified.subject, expected_epoch=released_epoch)
+    await ws_hub.release_host_slot(verified.subject, released_epoch)
+    event_payload = {
+        "host_id": verified.subject,
+        "host_epoch": epoch,
+        "ts": utc_now_iso(),
+    }
+    event_id = event_bus.publish("session_released", event_payload, channel="world")
+    record_recent_event(
+        request.app.state, event_id=event_id, event="session_released", data=event_payload
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

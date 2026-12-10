@@ -1,0 +1,263 @@
+# PeerHost v3 VPS Proxy + Limbo + Reverse Tunnel Stack
+# Target footprint: 512 MB - 1 GB Linux VPS (~95 - 165 MB typical RSS without coordinator).
+#
+# Usage:
+#   1. Copy templates from deploy/*.example, render secrets with envsubst (chmod 600).
+#   2. Populate deploy/.env (never commit .env or rendered configs).
+#   3. Start with your chosen tunnel profile:
+#        docker compose --profile rathole up -d
+#      or:
+#        docker compose --profile frp up -d
+#      Optional containerized coordinator (or run via systemd + .venv — see deploy/README.md):
+#        docker compose --profile rathole --profile coordinator up -d
+#
+# Networking rationale (network_mode: host):
+#   Gate, PicoLimbo, rathole/frps, and the Coordinator share the Linux host loopback (127.0.0.1).
+#   - Gate exposes Minecraft publicly on 0.0.0.0:25565 ONLY; ConnectRPC API binds 127.0.0.1:8080.
+#   - PicoLimbo binds 127.0.0.1:25570 (zero public exposure).
+#   - rathole / frps expose ONLY their encrypted tunnel control port (2333 or 7000) publicly and
+#     bind forwarded Minecraft backend slots strictly to 127.0.0.1:25600-25631, matching the
+#     Coordinator GateConnectRpcAdapter loopback-only RegisterServer validator.
+#   - Avoids Docker bridge-mode iptables rules that bypass ufw/nftables host firewalls.
+#   - NEVER bind Gate ConnectRPC API (8080) or PicoLimbo (25570) to 0.0.0.0.
+#
+# Image pinning note:
+#   `:latest` tags are shown for initial setup. For production, pin each image to an immutable
+#   release tag or `@sha256:<digest>` after verifying upstream releases.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "5m"
+    max-file: "3"
+
+services:
+  gate:
+    # Production tip: pin to a specific release tag or @sha256 digest.
+    image: ghcr.io/minekube/gate:latest
+    container_name: peerhost-gate
+    restart: unless-stopped
+    network_mode: host
+    # Public port: 25565/tcp (configured via config.bind in gate.yml).
+    # Internal-only port: 127.0.0.1:8080/tcp (ConnectRPC API — unauthenticated, loopback ONLY).
+    # Non-root tip: bind 25565 is unprivileged; uncomment `user:` once ./gate.yml is readable and
+    # the `gate_cache` volume is writable by that UID/GID (distroless nonroot is 65532:65532).
+    # user: "${PEERHOST_UID:-65532}:${PEERHOST_GID:-65532}"
+    command: ["-c", "/etc/gate/gate.yml"]
+    environment:
+      # Always also render ./gate.yml with envsubst (see deploy/README.md) so no literal
+      # `${PEERHOST_VELOCITY_SECRET}` placeholder remains if your pinned Gate image ignores this env.
+      GATE_VELOCITY_SECRET: "${PEERHOST_VELOCITY_SECRET:?PEERHOST_VELOCITY_SECRET is required}"
+    volumes:
+      - ./gate.yml:/etc/gate/gate.yml:ro
+      - gate_cache:/var/cache/gate
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 96m
+    memswap_limit: 128m
+    pids_limit: 128
+    # Upstream Gate uses gcr.io/distroless/base-debian12 (no sh/curl/nc inside container).
+    # This probe checks container/binary executability; use the host-side ConnectRPC curl
+    # probe in deploy/README.md for socket-level readiness monitoring.
+    healthcheck:
+      test: ["CMD", "/gate", "-V"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+
+  picolimbo:
+    # Production tip: pin to a specific release tag or @sha256 digest.
+    image: ghcr.io/quozul/picolimbo:latest
+    container_name: peerhost-picolimbo
+    restart: unless-stopped
+    network_mode: host
+    # Internal-only port: 127.0.0.1:25570/tcp (configured in picolimbo.toml). ZERO public ports.
+    # Non-root tip: uncomment `user:` after ensuring ./picolimbo.toml is readable by that UID/GID.
+    # user: "${PEERHOST_UID:-65532}:${PEERHOST_GID:-65532}"
+    command: ["-c", "/etc/picolimbo/server.toml", "--skip-banner"]
+    environment:
+      PEERHOST_VELOCITY_SECRET: "${PEERHOST_VELOCITY_SECRET:?PEERHOST_VELOCITY_SECRET is required}"
+    volumes:
+      - ./picolimbo.toml:/etc/picolimbo/server.toml:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 24m
+    memswap_limit: 32m
+    pids_limit: 64
+    # Upstream PicoLimbo uses gcr.io/distroless/static (no sh/curl/nc inside container).
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/pico_limbo", "--version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging: *default-logging
+
+  rathole:
+    profiles: ["rathole"]
+    # Production tip: pin to a specific release tag (e.g. v0.5.0) or @sha256 digest.
+    image: rapiz1/rathole:latest
+    container_name: peerhost-rathole
+    restart: unless-stopped
+    network_mode: host
+    # Public port: 2333/tcp by default (Noise-encrypted tunnel control, configured in rathole-server.toml).
+    # Internal-only forwarded backend slots: 127.0.0.1:25600-25631/tcp (configured in rathole-server.toml).
+    # Note: rathole does not expand ${VAR} inside TOML at runtime; render ./rathole-server.toml
+    # from rathole-server.toml.example using envsubst (chmod 600) before starting. Unused
+    # PEERHOST_RATHOLE_* secrets are intentionally omitted from the container environment.
+    # Non-root tip: uncomment `user:` after chowning ./rathole-server.toml (chmod 600) to match.
+    # user: "${PEERHOST_UID:-65532}:${PEERHOST_GID:-65532}"
+    command: ["--server", "/etc/rathole/server.toml"]
+    volumes:
+      - ./rathole-server.toml:/etc/rathole/server.toml:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 24m
+    memswap_limit: 32m
+    pids_limit: 64
+    # Upstream rathole uses gcr.io/distroless/cc-debian12 (no sh/curl/nc inside container).
+    healthcheck:
+      test: ["CMD", "./rathole", "--version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging: *default-logging
+
+  frps:
+    profiles: ["frp"]
+    # Production tip: pin to a specific release tag (e.g. v0.61.1) or @sha256 digest.
+    image: ghcr.io/fatedier/frps:latest
+    container_name: peerhost-frps
+    restart: unless-stopped
+    network_mode: host
+    # Public port: ${PEERHOST_FRPS_PORT:-7000}/tcp (TLS-enforced tunnel control).
+    # Internal-only forwarded backend slots: proxyBindAddr = "127.0.0.1", allowPorts = 25600-25631.
+    # Dashboard (webServer) is intentionally disabled — NO public dashboard.
+    # Non-root tip: bindPort 7000 is unprivileged; uncomment `user:` with matching ownership on
+    # ./frps.toml and ./certs (chmod 600 on private keys).
+    # user: "${PEERHOST_UID:-1000}:${PEERHOST_GID:-1000}"
+    command: ["-c", "/etc/frp/frps.toml"]
+    environment:
+      PEERHOST_FRPS_PORT: "${PEERHOST_FRPS_PORT:-7000}"
+      PEERHOST_FRPS_TOKEN: "${PEERHOST_FRPS_TOKEN:?PEERHOST_FRPS_TOKEN is required}"
+    volumes:
+      - ./frps.toml:/etc/frp/frps.toml:ro
+      # Recommended for production (CA-verified TLS / mTLS — see deploy/frps.toml.example & README.md):
+      # - ./certs:/etc/frp/certs:ro
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 64m
+    memswap_limit: 96m
+    pids_limit: 128
+    # Upstream frps is Alpine-based and includes busybox nc for real TCP readiness probing.
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 $${PEERHOST_FRPS_PORT:-7000}"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging: *default-logging
+
+  coordinator:
+    profiles: ["coordinator"]
+    # Optional containerized Coordinator. On a 512 MB VPS, running PeerHost directly via
+    # systemd + .venv (see deploy/README.md) saves ~25-40 MB container overhead.
+    # Pre-install dependencies once into a local image or host .venv mounted below.
+    # Production tip: pin to an immutable @sha256 digest (see deploy/README.md).
+    image: python:3.12-slim
+    container_name: peerhost-coordinator
+    restart: unless-stopped
+    network_mode: host
+    # Run as non-root; ensure ../app/storage is owned by PEERHOST_UID:PEERHOST_GID.
+    user: "${PEERHOST_UID:-1000}:${PEERHOST_GID:-1000}"
+    working_dir: /opt/peerhost
+    # Explicitly disable Uvicorn's built-in proxy-header rewriting (default is true) so
+    # peerhost.server.api.deps evaluates forwarded headers once against raw peer IP +
+    # PEERHOST_TRUSTED_PROXY_IPS. Bound WS frames and concurrency to match peerhost-server.
+    command:
+      - /opt/peerhost/.venv/bin/uvicorn
+      - app.main:app
+      - --host
+      - 127.0.0.1
+      - --port
+      - "8000"
+      - --no-proxy-headers
+      - --ws-max-size
+      - "65536"
+      - --limit-concurrency
+      - "256"
+    environment:
+      PYTHONPATH: "/opt/peerhost/src"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PEERHOST_SECRET_KEY: "${PEERHOST_SECRET_KEY:?PEERHOST_SECRET_KEY is required}"
+      PEERHOST_API_KEY: "${PEERHOST_API_KEY:?PEERHOST_API_KEY is required}"
+      PEERHOST_REQUIRE_API_KEY: "true"
+      PEERHOST_ALLOW_ANONYMOUS_READ: "false"
+      PEERHOST_HOST: "127.0.0.1"
+      PEERHOST_PORT: "8000"
+      # Behind local Caddy/Nginx on loopback ONLY (code default stays false).
+      # Required so HTTPS CSRF/cookie checks and per-client IP rate limits see real remote IPs.
+      PEERHOST_TRUSTED_PROXY_HEADERS: "true"
+      PEERHOST_TRUSTED_PROXY_IPS: "127.0.0.1/32,::1/128"
+      PEERHOST_PROXY_ENABLED: "true"
+      PEERHOST_GATE_API_URL: "http://127.0.0.1:8080"
+      PEERHOST_TUNNEL_PROVIDER: "${PEERHOST_TUNNEL_PROVIDER:-frp}"
+      PEERHOST_GAME_HOSTNAME: "${PEERHOST_GAME_HOSTNAME:-mc.example.com}"
+      # Optional: set PEERHOST_ADMIN_KEY (>= 24 chars, distinct from SECRET_KEY & API_KEY)
+      # to enable the /admin web dashboard; leave empty to keep /admin fail-closed (404).
+      PEERHOST_ADMIN_KEY: "${PEERHOST_ADMIN_KEY:-}"
+    # Least-privilege mounts: never mount the entire repo root (:rw), .git/, or deploy/ secrets.
+    volumes:
+      - ../src:/opt/peerhost/src:ro
+      - ../app/main.py:/opt/peerhost/app/main.py:ro
+      - ../client/client.py:/opt/peerhost/client/client.py:ro
+      - ../client/requirements.txt:/opt/peerhost/client/requirements.txt:ro
+      - ../client_launcher/launcher.py:/opt/peerhost/client_launcher/launcher.py:ro
+      - ../.venv:/opt/peerhost/.venv:ro
+      - ../app/storage:/opt/peerhost/app/storage:rw
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 192m
+    memswap_limit: 256m
+    pids_limit: 128
+    depends_on:
+      gate:
+        condition: service_started
+      picolimbo:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/opt/peerhost/.venv/bin/python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).read()",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+
+volumes:
+  gate_cache:

@@ -15,16 +15,32 @@ htmlcov/
 .env.*
 !.env.example
 
-# Runtime Config (commit *.example.json templates only)
+# Runtime Config (commit *.example templates only)
 app/settings.json
 client/settings.json
+deploy/gate.yml
+deploy/picolimbo.toml
+deploy/rathole-server.toml
+deploy/rathole-client.toml
+deploy/frps.toml
+deploy/Caddyfile
+deploy/docker-compose.generated.yml
+deploy/certs/
+deploy/secrets/
+deploy/runtime/
+deploy/generated/
+deploy/peerhost-coordinator.service
+deploy/run-coordinator.sh
 
 # Databases
 *.db
+*.db-wal
+*.db-shm
 *.sqlite*
 
 # Server Storage (keep directory structure via .gitkeep, ignore runtime content)
 app/storage/world_data/
+app/storage/blobs/
 app/storage/server_tunnel/
 app/storage/meta/session.json
 app/storage/meta/*
@@ -36,10 +52,12 @@ client/cache/
 client/world/
 runtime/
 
-# Build Artifacts
+# Build Artifacts (src/peerhost/server/static/ prebuilt SPA is tracked)
 *.exe
 dist/
 build/
+frontend/node_modules/
+plugins/peerhost-standby/target/
 
 # IDE & Local Agent State (.agents/ is tracked)
 .vscode/

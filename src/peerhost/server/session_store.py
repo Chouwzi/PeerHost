@@ -18,6 +18,7 @@ import hmac
 import json
 import logging
 import os
+import threading
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,7 +28,7 @@ import anyio
 
 from peerhost.server.auth import TokenService, TokenValidationError, VerifiedToken
 from peerhost.shared.files import atomic_write_json, read_json
-from peerhost.shared.paths import validate_safe_identifier
+from peerhost.shared.paths import sanitize_terminal_text, validate_safe_identifier
 from peerhost.shared.protocol import (
     SessionClaimResponse,
     SessionHeartbeatResponse,
@@ -54,6 +55,26 @@ class SessionConflictError(SessionError):
     """Raised when attempting to claim a Session that is already actively locked."""
 
 
+class EpochStaleError(SessionConflictError):
+    """Raised when a caller's ``host_epoch`` does not match the persisted monotonic epoch."""
+
+    def __init__(self, expected_epoch: int, current_epoch: int) -> None:
+        self.expected_epoch = expected_epoch
+        self.current_epoch = current_epoch
+        self.code = "EPOCH_STALE"
+        super().__init__(
+            f"EPOCH_STALE: expected epoch {expected_epoch}, current epoch is {current_epoch}."
+        )
+
+    def to_response_body(self) -> dict[str, Any]:
+        """Return the structured HTTP 409 JSON payload for stale-epoch rejections."""
+        return {
+            "detail": str(self),
+            "code": self.code,
+            "current_epoch": self.current_epoch,
+        }
+
+
 class SessionUnauthorizedError(SessionError):
     """Raised when a session token is invalid, expired, or does not own the active lock."""
 
@@ -62,9 +83,28 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _unlocked_record() -> dict[str, Any]:
+def _validate_non_negative_epoch(value: int, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer.")
+    return value
+
+
+def _extract_record_epoch(record: dict[str, Any] | None) -> int:
+    """Return the persisted monotonic ``host_epoch`` with legacy file upgrade semantics."""
+    if record is None:
+        return 0
+    raw = record.get("host_epoch")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    # Legacy v2 session.json without host_epoch: 1 when actively locked, 0 when unlocked.
+    return 1 if record.get("is_locked") else 0
+
+
+def _unlocked_record(*, host_epoch: int = 0) -> dict[str, Any]:
+    """Build an unlocked ``session.json`` payload preserving monotonic ``host_epoch`` (T2)."""
     return {
         "is_locked": False,
+        "host_epoch": _validate_non_negative_epoch(host_epoch, name="host_epoch"),
         "host": dict.fromkeys(("host_id", "ip_address", "jti", "token_hash")),
         "timestamps": dict.fromkeys(("started_at", "last_heartbeat", "expires_at")),
     }
@@ -95,11 +135,23 @@ def _is_record_expired(record: dict[str, Any], now: datetime) -> bool:
 
 
 @contextlib.contextmanager
-def _exclusive_file_lock(lock_path: Path) -> Iterator[None]:
+def _exclusive_file_lock(lock_path: Path, *, ensure_mode: bool = True) -> Iterator[None]:
     """Acquire an exclusive cross-process POSIX file lock around session mutations."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as handle:
-        if os.name == "posix":
+    created = False
+    if os.name == "posix":
+        flags = os.O_RDWR | os.O_CREAT
+        try:
+            fd = os.open(lock_path, flags | os.O_EXCL, _SESSION_FILE_MODE)
+            created = True
+        except FileExistsError:
+            fd = os.open(lock_path, flags, _SESSION_FILE_MODE)
+        handle = os.fdopen(fd, "r+b")
+    else:  # pragma: no cover - Windows fallback
+        handle = lock_path.open("a+b")
+
+    with handle:
+        if os.name == "posix" and (created or ensure_mode):
             with contextlib.suppress(OSError):
                 os.chmod(lock_path, _SESSION_FILE_MODE)
         if _fcntl is not None:
@@ -136,6 +188,8 @@ class SessionStore:
         self._lock_timeout = lock_timeout
         self._clock = clock if clock is not None else _utc_now
         self._async_lock = asyncio.Lock()
+        self._timer_lock = threading.Lock()
+        self._lock_file_chmod_done = False
 
     @property
     def meta_dir(self) -> Path:
@@ -147,12 +201,57 @@ class SessionStore:
         """Path to the persisted ``session.json`` file."""
         return self._session_file
 
+    @property
+    def heartbeat_interval(self) -> int:
+        """Configured lease heartbeat interval in seconds."""
+        with self._timer_lock:
+            return self._heartbeat_interval
+
+    @property
+    def lock_timeout(self) -> int:
+        """Configured lease expiry timeout in seconds."""
+        with self._timer_lock:
+            return self._lock_timeout
+
+    def _get_timers(self) -> tuple[int, int]:
+        with self._timer_lock:
+            return self._heartbeat_interval, self._lock_timeout
+
+    def update_timers(
+        self,
+        *,
+        heartbeat_interval: int | None = None,
+        lock_timeout: int | None = None,
+    ) -> None:
+        """Atomically validate and update lease heartbeat/timeout settings at runtime."""
+        if heartbeat_interval is not None and (
+            isinstance(heartbeat_interval, bool) or not isinstance(heartbeat_interval, int)
+        ):
+            raise ValueError("heartbeat_interval must be an integer.")
+        if lock_timeout is not None and (
+            isinstance(lock_timeout, bool) or not isinstance(lock_timeout, int)
+        ):
+            raise ValueError("lock_timeout must be an integer.")
+        with self._timer_lock:
+            next_hb = (
+                self._heartbeat_interval if heartbeat_interval is None else heartbeat_interval
+            )
+            next_lt = self._lock_timeout if lock_timeout is None else lock_timeout
+            if next_hb < 1:
+                raise ValueError("heartbeat_interval must be at least 1.")
+            if next_lt <= next_hb:
+                raise ValueError("lock_timeout must be greater than heartbeat_interval.")
+            self._heartbeat_interval = next_hb
+            self._lock_timeout = next_lt
+
     async def _run_locked(self, fn: Callable[[], _T]) -> _T:
         async with self._async_lock:
             return await anyio.to_thread.run_sync(self._with_file_lock, fn)
 
     def _with_file_lock(self, fn: Callable[[], _T]) -> _T:
-        with _exclusive_file_lock(self._lock_file):
+        ensure_mode = not self._lock_file_chmod_done
+        with _exclusive_file_lock(self._lock_file, ensure_mode=ensure_mode):
+            self._lock_file_chmod_done = True
             return fn()
 
     def _read_record_locked(self) -> dict[str, Any] | None:
@@ -179,7 +278,8 @@ class SessionStore:
         if record is None:
             return None, False
         if _is_record_expired(record, now):
-            unlocked = _unlocked_record()
+            preserved_epoch = _extract_record_epoch(record)
+            unlocked = _unlocked_record(host_epoch=preserved_epoch)
             self._write_record_locked(unlocked)
             return unlocked, True
         return record, False
@@ -189,6 +289,23 @@ class SessionStore:
             return self._token_service.decode_token(token)
         except TokenValidationError as exc:
             raise SessionUnauthorizedError("Invalid or expired session token.") from exc
+
+    def _resolve_claims(
+        self,
+        token: str,
+        verified: VerifiedToken | None,
+    ) -> VerifiedToken:
+        """Reuse pre-decoded token claims when provided, otherwise decode once."""
+        if verified is not None:
+            if not isinstance(token, str) or not token.strip():
+                raise SessionUnauthorizedError("Invalid or expired session token.")
+            return verified
+        return self._decode_or_raise(token)
+
+    @staticmethod
+    def _assert_token_not_wall_expired(claims: VerifiedToken) -> None:
+        if datetime.now(UTC).timestamp() >= claims.expires_at:
+            raise SessionUnauthorizedError("Invalid or expired session token.")
 
     def decode_token(self, token: str) -> VerifiedToken:
         """Cryptographically decode and validate ``token`` without acquiring locks."""
@@ -237,29 +354,70 @@ class SessionStore:
             and self._token_service.verify_token_hash(token, stored_hash)
         )
 
+    def _verify_active_and_epoch_locked(
+        self,
+        record: dict[str, Any] | None,
+        token: str,
+        claims: VerifiedToken,
+        *,
+        expired: bool,
+        expected_epoch: int | None,
+        unauthorized_message: str = "Unauthorized.",
+    ) -> int:
+        """Verify active lease ownership and enforce monotonic ``host_epoch`` fencing."""
+        self._assert_token_not_wall_expired(claims)
+        if expired:
+            raise SessionUnauthorizedError("Session expired.")
+
+        record_epoch = _extract_record_epoch(record)
+        is_active = self._matches_active_host(record, token, claims)
+        if not is_active:
+            # Surface EPOCH_STALE (409) when a validly signed previous-epoch Host token
+            # explicitly supplies a stale expected_epoch (e.g. zombie snapshot commit after
+            # failover or force_release_and_bump_epoch), while keeping v2 callers (no
+            # expected_epoch) and unowned legacy tokens returning 401 SessionUnauthorizedError.
+            if (
+                expected_epoch is not None
+                and expected_epoch != record_epoch
+                and claims.epoch is not None
+                and claims.epoch != record_epoch
+            ):
+                raise EpochStaleError(expected_epoch, record_epoch)
+            raise SessionUnauthorizedError(unauthorized_message)
+
+        if claims.epoch is not None and claims.epoch != record_epoch:
+            raise EpochStaleError(claims.epoch, record_epoch)
+        if expected_epoch is not None and expected_epoch != record_epoch:
+            raise EpochStaleError(expected_epoch, record_epoch)
+        return record_epoch
+
     async def claim(self, host_id: str, client_ip: str) -> SessionClaimResponse:
         """Atomically claim the exclusive Lease Lock for ``host_id``.
 
-        Clears an expired lock automatically before claiming. Raises
-        :class:`SessionConflictError` if another active lease holds the lock.
+        Clears an expired lock automatically before claiming while preserving and
+        incrementing the monotonic ``host_epoch``. Raises :class:`SessionConflictError`
+        if another active lease holds the lock.
         """
         safe_host_id = validate_safe_identifier(host_id, name="host_id")
         recorded_ip = client_ip.strip() if client_ip and client_ip.strip() else "unknown"
 
         def _op() -> SessionClaimResponse:
             now = self._clock().astimezone(UTC)
+            hb_interval, lock_timeout = self._get_timers()
             record = self._read_record_locked()
             record, _ = self._reset_if_expired_locked(record, now)
 
             if record is not None and record.get("is_locked"):
                 raise SessionConflictError("Session is already locked.")
 
-            minted = self._token_service.mint_token(safe_host_id, now=now)
+            next_epoch = _extract_record_epoch(record) + 1
+            minted = self._token_service.mint_token(safe_host_id, now=now, epoch=next_epoch)
             now_iso = now.isoformat()
-            expires_iso = (now + timedelta(seconds=self._lock_timeout)).isoformat()
+            expires_iso = (now + timedelta(seconds=lock_timeout)).isoformat()
 
             new_record: dict[str, Any] = {
                 "is_locked": True,
+                "host_epoch": next_epoch,
                 "host": {
                     "host_id": safe_host_id,
                     "ip_address": recorded_ip,
@@ -275,8 +433,9 @@ class SessionStore:
             self._write_record_locked(new_record)
             return SessionClaimResponse(
                 token=minted.token,
-                heartbeat_interval=self._heartbeat_interval,
-                lock_timeout=self._lock_timeout,
+                heartbeat_interval=hb_interval,
+                lock_timeout=lock_timeout,
+                host_epoch=next_epoch,
             )
 
         return await self._run_locked(_op)
@@ -286,43 +445,57 @@ class SessionStore:
         token: str,
         *,
         on_verified: Callable[[VerifiedToken], None] | None = None,
+        expected_epoch: int | None = None,
+        verified: VerifiedToken | None = None,
     ) -> SessionHeartbeatResponse:
         """Atomically verify ownership of ``token`` and extend the Lease Lock."""
-        self._decode_or_raise(token)
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        claims = self._resolve_claims(token, verified)
 
         def _op() -> SessionHeartbeatResponse:
-            verified = self._decode_or_raise(token)
             now = self._clock().astimezone(UTC)
+            hb_interval, lock_timeout = self._get_timers()
             record = self._read_record_locked()
             record, expired = self._reset_if_expired_locked(record, now)
-            if expired:
-                raise SessionUnauthorizedError("Session expired.")
-            if record is None or not self._matches_active_host(record, token, verified):
+            record_epoch = self._verify_active_and_epoch_locked(
+                record,
+                token,
+                claims,
+                expired=expired,
+                expected_epoch=expected_epoch,
+                unauthorized_message="Unauthorized or session lost.",
+            )
+            if record is None:
                 raise SessionUnauthorizedError("Unauthorized or session lost.")
             if on_verified is not None:
-                on_verified(verified)
+                on_verified(claims)
 
             raw_timestamps = record.get("timestamps")
             started_at = (
                 raw_timestamps.get("started_at") if isinstance(raw_timestamps, dict) else None
             )
             now_iso = now.isoformat()
-            expires_iso = (now + timedelta(seconds=self._lock_timeout)).isoformat()
+            expires_iso = (now + timedelta(seconds=lock_timeout)).isoformat()
             updated_timestamps = {
                 "started_at": started_at if isinstance(started_at, str) else now_iso,
                 "last_heartbeat": now_iso,
                 "expires_at": expires_iso,
             }
+            record["host_epoch"] = record_epoch
             record["timestamps"] = updated_timestamps
             self._write_record_locked(record)
 
             return SessionHeartbeatResponse(
-                host_id=verified.subject,
+                host_id=claims.subject,
                 timestamps=SessionTimestamps(
                     started_at=updated_timestamps["started_at"],
                     last_heartbeat=updated_timestamps["last_heartbeat"],
                     expires_at=updated_timestamps["expires_at"],
                 ),
+                host_epoch=record_epoch,
+                heartbeat_interval=hb_interval,
+                lock_timeout=lock_timeout,
             )
 
         return await self._run_locked(_op)
@@ -332,73 +505,340 @@ class SessionStore:
         token: str,
         *,
         on_verified: Callable[[VerifiedToken], None] | None = None,
+        expected_epoch: int | None = None,
+        verified: VerifiedToken | None = None,
     ) -> None:
-        """Atomically verify ownership of ``token`` and release the Lease Lock."""
-        self._decode_or_raise(token)
+        """Atomically verify ownership of ``token`` (and optional epoch) and release the lock."""
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        claims = self._resolve_claims(token, verified)
 
         def _op() -> None:
-            verified = self._decode_or_raise(token)
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
             record, expired = self._reset_if_expired_locked(record, now)
-            if expired:
-                raise SessionUnauthorizedError("Session expired.")
-            if not self._matches_active_host(record, token, verified):
-                raise SessionUnauthorizedError("Unauthorized.")
+            preserved_epoch = self._verify_active_and_epoch_locked(
+                record,
+                token,
+                claims,
+                expired=expired,
+                expected_epoch=expected_epoch,
+            )
             if on_verified is not None:
-                on_verified(verified)
-            self._write_record_locked(_unlocked_record())
+                on_verified(claims)
+            self._write_record_locked(_unlocked_record(host_epoch=preserved_epoch))
 
         await self._run_locked(_op)
 
-    async def verify_active_host_claims(self, token: str) -> VerifiedToken:
-        """Verify ``token`` cryptographically and against the active persisted session."""
-        self._decode_or_raise(token)
+    async def matches_active_jti(
+        self,
+        host_id: str,
+        jti: str,
+        *,
+        expected_epoch: int | None = None,
+    ) -> bool:
+        """Return ``True`` iff ``(host_id, jti)`` matches the active lease without exposing JTIs."""
+        if not isinstance(host_id, str) or not host_id or not isinstance(jti, str) or not jti:
+            return False
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        if not self._meta_dir.exists():
+            return False
 
-        def _op() -> VerifiedToken:
-            verified = self._decode_or_raise(token)
+        def _op() -> bool:
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
-            record, expired = self._reset_if_expired_locked(record, now)
-            if expired:
-                raise SessionUnauthorizedError("Session expired.")
-            if not self._matches_active_host(record, token, verified):
-                raise SessionUnauthorizedError("Unauthorized.")
-            return verified
+            record, _ = self._reset_if_expired_locked(record, now)
+            if record is None or not record.get("is_locked"):
+                return False
+            record_epoch = _extract_record_epoch(record)
+            if expected_epoch is not None and record_epoch != expected_epoch:
+                return False
+            host = record.get("host")
+            if not isinstance(host, dict):
+                return False
+            stored_host = host.get("host_id")
+            stored_jti = host.get("jti")
+            if (
+                not isinstance(stored_host, str)
+                or not stored_host
+                or not isinstance(stored_jti, str)
+                or not stored_jti
+            ):
+                return False
+            try:
+                return hmac.compare_digest(
+                    stored_host.encode("utf-8"), host_id.encode("utf-8")
+                ) and hmac.compare_digest(stored_jti.encode("utf-8"), jti.encode("utf-8"))
+            except UnicodeEncodeError:
+                return False
 
         return await self._run_locked(_op)
 
-    async def verify_active_host(self, token: str) -> str:
+    async def verify_active_host_claims(
+        self,
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+        verified: VerifiedToken | None = None,
+    ) -> VerifiedToken:
+        """Verify ``token`` cryptographically and against the active persisted session."""
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        claims = self._resolve_claims(token, verified)
+
+        def _op() -> VerifiedToken:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, expired = self._reset_if_expired_locked(record, now)
+            self._verify_active_and_epoch_locked(
+                record,
+                token,
+                claims,
+                expired=expired,
+                expected_epoch=expected_epoch,
+            )
+            return claims
+
+        return await self._run_locked(_op)
+
+    async def verify_active_host(
+        self,
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+        verified: VerifiedToken | None = None,
+    ) -> str:
         """Verify ``token`` cryptographically and against the active persisted session.
 
         Returns the owning ``host_id`` without relying on client IP address.
         """
-        verified = await self.verify_active_host_claims(token)
-        return verified.subject
+        active_claims = await self.verify_active_host_claims(
+            token,
+            expected_epoch=expected_epoch,
+            verified=verified,
+        )
+        return active_claims.subject
 
-    async def run_if_active_host(self, token: str, fn: Callable[[], _T]) -> _T:
-        """Re-verify ``token`` and active session ownership under lock, then invoke ``fn()``.
+    async def run_if_active_host(
+        self,
+        token: str,
+        fn: Callable[[], _T],
+        *,
+        expected_epoch: int | None = None,
+        verified: VerifiedToken | None = None,
+    ) -> _T:
+        """Re-verify ``token``, active session ownership, and epoch under lock, then call ``fn()``.
 
         Holds both ``_async_lock`` and the cross-process lockfile across verification
-        and ``fn()`` so streaming commits cannot race past lease expiry or release.
+        and ``fn()`` so streaming uploads and snapshot commits cannot race past lease
+        expiry, release, or epoch rollover (global lock order: ``SessionStore`` first).
         """
-        self._decode_or_raise(token)
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        claims = self._resolve_claims(token, verified)
 
         def _op() -> _T:
-            verified = self._decode_or_raise(token)
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
             record, expired = self._reset_if_expired_locked(record, now)
-            if expired:
-                raise SessionUnauthorizedError("Session expired.")
-            if not self._matches_active_host(record, token, verified):
-                raise SessionUnauthorizedError("Unauthorized.")
+            self._verify_active_and_epoch_locked(
+                record,
+                token,
+                claims,
+                expired=expired,
+                expected_epoch=expected_epoch,
+            )
             return fn()
 
         return await self._run_locked(_op)
 
+    async def get_epoch(self) -> int:
+        """Return the current persisted monotonic ``host_epoch`` (``0`` if none exists)."""
+        if not self._session_file.exists():
+            return 0
+
+        def _op() -> int:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, _ = self._reset_if_expired_locked(record, now)
+            return _extract_record_epoch(record)
+
+        return await self._run_locked(_op)
+
+    async def seed_min_epoch(self, min_epoch: int) -> int:
+        """Ensure persisted ``host_epoch`` is at least ``min_epoch`` (startup T2 guard).
+
+        Returns the resulting monotonic ``host_epoch``. Does not create ``session.json``
+        when ``min_epoch`` is ``0`` and no session file exists yet.
+        """
+        floor = _validate_non_negative_epoch(min_epoch, name="min_epoch")
+        if floor == 0 and not self._session_file.exists():
+            return 0
+
+        def _op() -> int:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, _ = self._reset_if_expired_locked(record, now)
+            current = _extract_record_epoch(record)
+            if floor <= current:
+                return current
+            if record is None:
+                self._write_record_locked(_unlocked_record(host_epoch=floor))
+            else:
+                record["host_epoch"] = floor
+                self._write_record_locked(record)
+            return floor
+
+        return await self._run_locked(_op)
+
+    async def force_release(
+        self,
+        reason: str = "admin",
+        *,
+        expected_epoch: int | None = None,
+        expected_host_id: str | None = None,
+    ) -> int:
+        """Forcefully unlock any active Lease Lock while preserving ``host_epoch``.
+
+        When ``expected_epoch`` and/or ``expected_host_id`` are supplied, the release
+        is a no-op returning the current epoch if the active session does not match.
+        """
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        safe_reason = sanitize_terminal_text(str(reason), allow_newlines=False)[:128] or "admin"
+
+        def _op() -> int:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, _ = self._reset_if_expired_locked(record, now)
+            current_epoch = _extract_record_epoch(record)
+            if expected_epoch is not None and current_epoch != expected_epoch:
+                return current_epoch
+            if record is not None and record.get("is_locked"):
+                host = record.get("host")
+                prev_host = host.get("host_id") if isinstance(host, dict) else None
+                if expected_host_id is not None and prev_host != expected_host_id:
+                    return current_epoch
+                logger.info(
+                    "Force-releasing session lock (host=%r, epoch=%d, reason=%r).",
+                    prev_host,
+                    current_epoch,
+                    safe_reason,
+                )
+                self._write_record_locked(_unlocked_record(host_epoch=current_epoch))
+            return current_epoch
+
+        return await self._run_locked(_op)
+
+    async def force_release_and_bump_epoch(
+        self,
+        reason: str = "handoff_abort",
+        *,
+        expected_epoch: int | None = None,
+        expected_host_id: str | None = None,
+    ) -> int:
+        """Atomically unlock any active lease AND increment ``host_epoch`` in one lock hold.
+
+        Used on ``/handoff`` abort (amendment #7) and admin force-release (CR-14) so a
+        late-starting or frozen Host is both unlocked and permanently epoch-fenced
+        without a race window between unlock and bump.
+
+        When ``expected_epoch`` and/or ``expected_host_id`` are supplied, acts as a
+        no-op returning the current epoch if the persisted session does not match.
+        """
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        safe_reason = (
+            sanitize_terminal_text(str(reason), allow_newlines=False)[:128] or "handoff_abort"
+        )
+
+        def _op() -> int:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, _ = self._reset_if_expired_locked(record, now)
+            prev_epoch = _extract_record_epoch(record)
+            is_locked = bool(record is not None and record.get("is_locked"))
+            host = record.get("host") if isinstance(record, dict) else None
+            prev_host = host.get("host_id") if isinstance(host, dict) else None
+            if expected_epoch is not None and prev_epoch != expected_epoch:
+                return prev_epoch
+            if expected_host_id is not None and (not is_locked or prev_host != expected_host_id):
+                return prev_epoch
+            next_epoch = prev_epoch + 1
+            logger.info(
+                "Force-releasing session and bumping epoch %d -> %d (host=%r, reason=%r).",
+                prev_epoch,
+                next_epoch,
+                prev_host,
+                safe_reason,
+            )
+            self._write_record_locked(_unlocked_record(host_epoch=next_epoch))
+            return next_epoch
+
+        return await self._run_locked(_op)
+
+    async def get_active_session_detail(self) -> dict[str, Any]:
+        """Return sanitized session metadata (never exposing raw tokens, hashes, or JTIs)."""
+        if not self._meta_dir.exists():
+            hb_interval, lock_timeout = self._get_timers()
+            return {
+                "is_locked": False,
+                "host_id": None,
+                "host_epoch": 0,
+                "ip_address": None,
+                "started_at": None,
+                "last_heartbeat": None,
+                "expires_at": None,
+                "heartbeat_interval": hb_interval,
+                "lock_timeout": lock_timeout,
+            }
+
+        def _op() -> dict[str, Any]:
+            now = self._clock().astimezone(UTC)
+            hb_interval, lock_timeout = self._get_timers()
+            record = self._read_record_locked()
+            record, _ = self._reset_if_expired_locked(record, now)
+            epoch = _extract_record_epoch(record)
+            if record is None or not record.get("is_locked"):
+                return {
+                    "is_locked": False,
+                    "host_id": None,
+                    "host_epoch": epoch,
+                    "ip_address": None,
+                    "started_at": None,
+                    "last_heartbeat": None,
+                    "expires_at": None,
+                    "heartbeat_interval": hb_interval,
+                    "lock_timeout": lock_timeout,
+                }
+            raw_host = record.get("host")
+            host: dict[str, Any] = raw_host if isinstance(raw_host, dict) else {}
+            raw_timestamps = record.get("timestamps")
+            timestamps: dict[str, Any] = (
+                raw_timestamps if isinstance(raw_timestamps, dict) else {}
+            )
+            host_id = host.get("host_id")
+            ip_address = host.get("ip_address")
+            started_at = timestamps.get("started_at")
+            last_heartbeat = timestamps.get("last_heartbeat")
+            expires_at = timestamps.get("expires_at")
+            return {
+                "is_locked": True,
+                "host_id": host_id if isinstance(host_id, str) else None,
+                "host_epoch": epoch,
+                "ip_address": ip_address if isinstance(ip_address, str) else None,
+                "started_at": started_at if isinstance(started_at, str) else None,
+                "last_heartbeat": last_heartbeat if isinstance(last_heartbeat, str) else None,
+                "expires_at": expires_at if isinstance(expires_at, str) else None,
+                "heartbeat_interval": hb_interval,
+                "lock_timeout": lock_timeout,
+            }
+
+        return await self._run_locked(_op)
+
     async def status(self) -> SessionStatusResponse:
-        """Return the current Lease Lock status, resetting an expired lock under lock."""
+        """Return the exact 2-field Lease Lock status, resetting an expired lock under lock."""
         if not self._meta_dir.exists():
             return SessionStatusResponse(is_locked=False, host_id=None)
 
@@ -417,21 +857,33 @@ class SessionStore:
 
         return await self._run_locked(_op)
 
-    async def sweep_expired(self) -> bool:
-        """Reset the persisted Lease Lock if expired; returns ``True`` when cleared."""
+    async def sweep_expired_detail(self) -> tuple[bool, str | None, int]:
+        """Atomically reset an expired lock and return ``(expired, prev_host_id, epoch)``."""
         if not self._session_file.exists():
-            return False
+            return False, None, 0
 
-        def _op() -> bool:
+        def _op() -> tuple[bool, str | None, int]:
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
-            _, expired = self._reset_if_expired_locked(record, now)
-            return expired
+            prev_host: str | None = None
+            if isinstance(record, dict) and record.get("is_locked"):
+                raw_host = record.get("host")
+                if isinstance(raw_host, dict) and isinstance(raw_host.get("host_id"), str):
+                    prev_host = raw_host["host_id"]
+            updated, expired = self._reset_if_expired_locked(record, now)
+            epoch = _extract_record_epoch(updated)
+            return expired, (prev_host if expired else None), epoch
 
         return await self._run_locked(_op)
 
+    async def sweep_expired(self) -> bool:
+        """Reset the persisted Lease Lock if expired; returns ``True`` when cleared."""
+        expired, _, _ = await self.sweep_expired_detail()
+        return expired
+
 
 __all__ = [
+    "EpochStaleError",
     "SessionConflictError",
     "SessionError",
     "SessionStore",

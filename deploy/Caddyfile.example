@@ -1,0 +1,22 @@
+# Caddy v2 reverse proxy template for PeerHost v3 Coordinator & /admin Web Dashboard.
+#
+# Copy to `deploy/Caddyfile` (or generate automatically with `./setup.sh`).
+# Caddy terminates HTTPS automatically via Let's Encrypt (HTTP/2 + HTTP/3 QUIC)
+# directly on your VPS with zero third-party proxy bottleneck.
+#
+# Replace `mc.example.com` with your own domain or `<a-b-c-d>.sslip.io` for IP-only VPSes.
+
+{
+    admin off
+}
+
+mc.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8000 {
+        flush_interval -1
+        transport http {
+            read_timeout 0
+            write_timeout 0
+        }
+    }
+}

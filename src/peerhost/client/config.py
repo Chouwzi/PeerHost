@@ -505,6 +505,20 @@ class ClientSettings(BaseSettings):
                 "tunnel_origincert_file",
                 _anchor_unresolved(self.tunnel_origincert_file),
             )
+        if self.frp_tls_trusted_ca_file:
+            anchored_ca = _anchor_unresolved(Path(self.frp_tls_trusted_ca_file))
+            resolved_ca = anchored_ca.resolve()
+            if (
+                anchored_ca == resolved_watch
+                or anchored_ca.is_relative_to(resolved_watch)
+                or resolved_ca == resolved_watch
+                or resolved_ca.is_relative_to(resolved_watch)
+            ):
+                raise ValueError(
+                    "frp_tls_trusted_ca_file must be stored strictly outside watch_dir "
+                    f"(got {anchored_ca})."
+                )
+            object.__setattr__(self, "frp_tls_trusted_ca_file", anchored_ca.as_posix())
         return self
 
     @property

@@ -91,6 +91,7 @@ dev = [
 peerhost-server = "peerhost.server.app:main"
 peerhost-client = "peerhost.client.app:main"
 peerhost-launcher = "peerhost.launcher.main:main"
+peerhost-setup = "peerhost.setup.cli:main"
 
 [project.urls]
 Repository = "https://github.com/Chouwzi/PeerHost"

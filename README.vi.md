@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-blue?style=flat-square" alt="Version 2.0.0" /></a>
+  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-3.0.0-blue?style=flat-square" alt="Version 3.0.0" /></a>
   <img src="https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/framework-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/admin%20ui-Preact%20SPA-673AB8?style=flat-square" alt="Preact SPA" />
@@ -24,9 +24,6 @@
 ## Giới thiệu
 
 **PeerHost** giúp một nhóm bạn thay phiên nhau làm **Host** cho cùng một thế giới Minecraft (**World**) mà không cần thuê VPS mạnh chạy 24/7. Một **Coordinator Server** viết bằng FastAPI (chỉ cần VPS 512 MB – 1 GB RAM) sẽ lo việc cấp khóa Host, lưu bản sao **World** theo từng **Snapshot**, xếp hạng máy dự phòng (**Standby**), và cung cấp trang quản trị web tùy chọn tại `/admin`. Khi có người chơi làm Host, máy tính của họ sẽ chạy server Minecraft tại chỗ và mở đường kết nối ra ngoài qua **Tunnel** mà không cần mở port modem hay lộ IP cá nhân.
-
-> [!NOTE]
-> **Trạng thái phiên bản:** Mã phiên bản trong package hiện vẫn giữ ở `2.0.0` trong khi bộ tính năng v3 (đồng bộ theo chunk, chuyển Host nhanh, plugin Paper hot-standby và trang quản trị `/admin`) đang được kiểm tra tích hợp. Phiên bản `v3.0.0` (SemVer) dự kiến sẽ được phát hành sau khi kiểm thử ổn định trên nhánh `develop`.
 
 Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép quyết định kỹ thuật tại [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md)) và lịch sử thay đổi tại [CHANGELOG.md](CHANGELOG.md).
 
@@ -362,7 +359,7 @@ Mọi biến môi trường đều bắt đầu bằng `PEERHOST_` và ưu tiên
 ```text
 PeerHost/
 ├── src/peerhost/
-│   ├── __init__.py                   # Thông tin package (__version__ = "2.0.0")
+│   ├── __init__.py                   # Thông tin package (__version__ = "3.0.0")
 │   ├── shared/                       # Các module dùng chung
 │   │   ├── anvil.py                  # Tách & ghép chunk file .mca và khối 4 KiB
 │   │   ├── files.py                  # Băm SHA-256 / BLAKE3, StatCache, ghi file nguyên tử
@@ -403,9 +400,11 @@ PeerHost/
 │   │   ├── tunnel.py                 # Quản lý tunnel đa nhà cung cấp (cloudflared/rathole/frp)
 │   │   ├── ui.py                     # Hiển thị log & thanh tiến trình Rich
 │   │   └── ws_control.py             # Kết nối WebSocket & bộ đếm tự hạ quyền T_local
+│   ├── setup/                        # Trình cài đặt tương tác trên VPS Linux (peerhost-setup)
 │   └── launcher/                     # Package Launcher gọn nhẹ (config, runtime, updater, main)
+├── setup.sh                          # Script khởi chạy cài đặt nhanh trên VPS Linux
 ├── frontend/                         # Mã nguồn Admin SPA (Preact 10 + TS + Vite)
-├── deploy/                           # Docker Compose cho VPS (Gate, PicoLimbo, rathole, frps)
+├── deploy/                           # Docker Compose cho VPS (Gate, PicoLimbo, rathole, frps, Caddy)
 ├── plugins/peerhost-standby/         # Plugin Java Paper 1.21+ Hot-Standby & SecuritySelfTest
 ├── app/                              # Shim server cũ, file mẫu & thư mục lưu trữ
 ├── client/                           # Shim client cũ, requirements.txt & file mẫu

@@ -5,6 +5,69 @@ All notable changes to **PeerHost** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-10
+
+Major feature release introducing real-time Anvil `.mca` chunk delta synchronization, zero-kick Host failover & handoff (Minekube Gate + PicoLimbo + Paper hot-standby), a minimalist Preact VPS Admin Web Console (`/admin`), and an interactive Linux VPS Setup Wizard (`./setup.sh` / `peerhost-setup`), backed by two Trail of Bits differential security reviews ([PR #7](https://github.com/Chouwzi/PeerHost/pull/7), [PR #8](https://github.com/Chouwzi/PeerHost/pull/8), [PR #9](https://github.com/Chouwzi/PeerHost/pull/9), [PR #10](https://github.com/Chouwzi/PeerHost/pull/10)).
+
+### Breaking Changes
+
+- **Default `tunnel_provider` changed to `frp`:** `ClientSettings.tunnel_provider` now defaults to `frp` (replacing legacy `cloudflared`) for lower latency, dynamic per-epoch failover ports, and CA-verified TLS/mTLS. Existing v2 deployments using Cloudflare Tunnel remain fully supported by setting `PEERHOST_TUNNEL_PROVIDER=cloudflared`.
+- **New runtime dependencies for `[server]` and `[client]` extras:** Server and client environments now require `blake3>=1.0,<2`, `zstandard>=0.23,<1` (plus `cryptography>=42.0` and `pyyaml>=6.0,<7` on server; `h2>=4.1,<5` and `websockets>=13.0` on client). The standalone Windows launcher (`[launcher]` / `client_launcher/`) remains zero-bloat (`requests` only).
+- **Onboarding credential files blocked by `SyncPolicy` & `DistributionPolicy`:** `host-settings.json`, `velocity-forwarding.secret`, `CONNECT_GUIDE.txt`, and `client-onboarding/*` are now excluded from world sync and client distribution manifests to prevent accidental secret leakage.
+
+### Added
+
+- **Real-Time Anvil `.mca` Delta Sync & Atomic Snapshots (`src/peerhost/shared/anvil.py`, `src/peerhost/server/snapshot_store.py`, `src/peerhost/client/sync.py`, `src/peerhost/client/snapshot.py`):**
+  - Lossless Minecraft Anvil `.mca` chunk-slot chunker (`BLAKE3` 64-hex digests on 4 KiB sector boundaries without NBT decompression) and fixed 4 KiB chunking for large non-`.mca` files.
+  - `PHB1` batched blob protocol with selective `zstd` compression (skips already-compressed GZIP/ZLIB chunks and `.dat` files).
+  - Immutable monotonic Snapshot revisions (`rev`) committed atomically in SQLite WAL (`snapshots.db`) with sharded CAS blob storage (`app/storage/blobs/`), single-frame `zstd` tar cold-clone archives (`GET /world/snapshots/{rev}/archive`), garbage collection, and optional loopback Source RCON quiescing (`save-off` / `save-all flush` / `save-on`).
+  - Streaming Server-Sent Events (`GET /world/events` with `Last-Event-ID` resume) and HTTP/2 client multiplexing (`h2`), with clean automatic fallback against v2 servers.
+- **Zero-Kick Failover, Epoch Fencing, Pluggable Tunnels & Hot-Standby (`src/peerhost/server/{ws_hub,election,proxy}.py`, `src/peerhost/client/{ws_control,tunnel,standby}.py`, `plugins/peerhost-standby/`):**
+  - Persistent WebSocket control channel (`WS /world/ws/control`, first-frame auth, browser `Origin` rejected) with asymmetric lease watchdog (`T_local = 4.0s < T_coord = 5.0s`), monotonic `host_epoch` fencing, and weighted anti-spoof Standby election.
+  - Pluggable reverse tunnel manager supporting `frp` (forced TLS + CA verification, default), `rathole` (Noise X25519 pinned public key, ~3–5 MB VPS RAM), `cloudflared` (legacy compatibility), and `none`, with optional SHA-256 binary pinning (`PEERHOST_TUNNEL_BIN_SHA256`).
+  - Minekube Gate ConnectRPC proxy adapter + PicoLimbo holding-room Docker Compose stack (`deploy/`) so players wait seamlessly in limbo instead of being kicked during Host crash or manual Handoff.
+  - Paper 1.21+ Hot-Standby plugin (`plugins/peerhost-standby/`, `target/peerhost-standby-3.0.0.jar`) with loopback-only control server and pure-JDK-21 `SecuritySelfTest` in CI.
+- **Minimalist VPS Admin Web Console (`/admin`, `frontend/`, `src/peerhost/server/{admin_auth,admin_files,audit_log,telemetry,api/admin}.py`):**
+  - Preact 10 + TypeScript + Vite SPA committed prebuilt to `src/peerhost/server/static/` (under 100 KiB gzipped budget), strict CSP, WCAG 2.1 AA contrast, zero emojis, bilingual VI/EN, light/dark themes, and command palette.
+  - Fail-closed `PEERHOST_ADMIN_KEY` authentication (`HttpOnly` + `SameSite=Strict` cookie + CSRF token), append-only SQLite WAL audit log, live telemetry, snapshot trigger/GC/rollback/diff, sandboxed file browser/editor/chunked uploader, mod/plugin JAR inspector, player CRUD, allowlisted runtime settings, and live console relay.
+- **Interactive Linux VPS Setup Wizard (`setup.sh`, `src/peerhost/setup/`, `deploy/Caddyfile.example`):**
+  - Single-command `./setup.sh` / `peerhost-setup` (interactive + `--non-interactive`, `--dry-run`, `--check`, bilingual VI/EN).
+  - Auto-generates all 5 strong secrets plus Ed25519 FRP CA/server PKI (or X25519 Rathole Noise keypair), enables zero-kick failover (`Gate + PicoLimbo + frp/rathole`) by default, configures direct-to-VPS Caddy HTTPS (`domain`, `<ip>.sslip.io`, or `lan`), applies SSH-safe UFW rules, installs `systemd` service or fallback runner, and exports ready-to-use `deploy/generated/client-onboarding/` bundles.
+- **Architecture & Tooling:**
+  - Added [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md) documenting v3 realtime sync, failover, standby, and admin console design decisions.
+  - Expanded `.github/workflows/ci.yml` with three independent jobs: Python quality/security/tests, Node 22 Admin frontend design/typecheck/bundle-budget gate, and Java 21 Paper Standby `SecuritySelfTest`.
+  - Vendored `frontend-design` (Apache-2.0) and `differential-review` (CC-BY-SA-4.0) skills under `.agents/skills/` (22 skills total with verified SHAs and licenses in `.agents/skills/SOURCES.md`).
+
+### Security
+
+- **First Differential Security Review ([PR #7](https://github.com/Chouwzi/PeerHost/pull/7), `145db44`):** Hardened snapshot archive extraction, `frp` forced TLS + CA verification, `rathole` Noise key validation, WS first-frame auth & `Origin` rejection, Admin CSRF/CSP/cookie security, sandboxed file manager & JAR zip-bomb guards, ANSI ESC stripping in console output, and loopback-only binding for Gate, PicoLimbo, RCON, and standby control ports.
+- **Second Differential Security Review ([PR #10](https://github.com/Chouwzi/PeerHost/pull/10), `DR2-01`–`DR2-07`):**
+  - Added `src/peerhost/setup/_fs.py` with `O_NOFOLLOW` directory/file guards and pre-`os.replace` `fchmod`/`fchown` on temp file descriptors, plus in-memory `ca.crt` handoff (`DR2-01`).
+  - Dropped privileges in `setup.sh` before executing non-root `.venv/bin/peerhost-setup` and rejected `--repo-root` overrides under `root` (`DR2-02`).
+  - Blocked onboarding credential artifacts in `SyncPolicy` and `DistributionPolicy` (`DR2-03`).
+  - Eliminated wide-window TOCTOU in `setup/apply.py` by piping Compose YAML over `docker compose --project-directory ... -f -` stdin and atomically staging `/etc/systemd/system/peerhost-coordinator.service` via root-owned temp file (`DR2-04`).
+  - Restricted plaintext `PEERHOST_ADMIN_KEY` stdout output strictly to interactive fresh/rotated TTY setup runs (`DR2-05`).
+  - Fixed `systemd.exec(5)` path/environment quoting, enforced `0o700` on `deploy/runtime` & `gate_cache`, and hardened `_plan_from_existing_env` (`DR2-06`).
+  - Split `PEERHOST_VELOCITY_SECRET` out of `CONNECT_GUIDE.txt` into `0o600` `velocity-forwarding.secret` and added explicit `server-ip=127.0.0.1` guidance alongside `online-mode=false` (`DR2-07`).
+
+### Fixed
+
+- Preserved 64-bit nanosecond file `mtime_ns` precision as an ASCII-digit string (`mtime_ns_str` / `expected_mtime_ns`) between backend and browser editor to eliminate IEEE-754 double rounding HTTP 409 false conflicts ([PR #8](https://github.com/Chouwzi/PeerHost/pull/8)).
+- Used `None` sentinel instead of `0.0` for world config cache invalidation on low-uptime hosts (`891a70d`).
+- Normalized Windows `frp_tls_trusted_ca_file` paths via `PurePath.as_posix()` and guarded relative CA paths against `watch_dir` containment (`320d5f3`).
+
+### Migration Guide (`v2.0.0` -> `v3.0.0`)
+
+1. **Back up existing state:** Copy `deploy/.env` (or `.env`), `app/storage/`, `app/settings.json`, and `client/settings.json` before upgrading.
+2. **Reinstall dependencies:**
+   ```bash
+   pip install -e ".[server]"  # on Coordinator VPS (or .[all] / .[client] on peers)
+   ```
+3. **Choose your tunnel provider:**
+   - **Recommended (new v3 default):** Run `./setup.sh` on your Linux VPS to auto-generate secrets, FRP Ed25519 PKI (or Rathole X25519 keypair), Gate + PicoLimbo failover stack, Caddy HTTPS, and `deploy/generated/client-onboarding/`.
+   - **Keep existing Cloudflare Tunnel:** Explicitly set `PEERHOST_TUNNEL_PROVIDER=cloudflared` in peer configuration; all v2 HTTP sync routes remain compatible.
+4. **Enable optional VPS Admin Console:** Set `PEERHOST_ADMIN_ENABLED=true` and a strong `PEERHOST_ADMIN_KEY` (auto-generated by `./setup.sh`), then access `/admin` over HTTPS.
+
 ## [2.0.0] - 2026-12-07
 
 > [!CAUTION]
@@ -155,5 +218,6 @@ Post-`v2.0.0` architectural consolidation candidates (from internal review):
 
 Initial baseline release of PeerHost featuring a FastAPI Coordinator Server, Minecraft peer hosting client with delta world synchronization, Cloudflare Tunnel integration, standalone Windows launcher/bootstrapper, and bilingual English/Vietnamese documentation.
 
+[3.0.0]: https://github.com/Chouwzi/PeerHost/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/Chouwzi/PeerHost/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/Chouwzi/PeerHost/releases/tag/v1.0.0

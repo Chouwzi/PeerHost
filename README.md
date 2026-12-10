@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-2.0.0-blue?style=flat-square" alt="Version 2.0.0" /></a>
+  <a href="https://github.com/Chouwzi/PeerHost/releases/latest"><img src="https://img.shields.io/badge/version-3.0.0-blue?style=flat-square" alt="Version 3.0.0" /></a>
   <img src="https://img.shields.io/badge/python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/framework-FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
   <img src="https://img.shields.io/badge/admin%20ui-Preact%20SPA-673AB8?style=flat-square" alt="Preact SPA" />
@@ -24,9 +24,6 @@
 ## Overview
 
 **PeerHost** lets a group of players share hosting duty for a single Minecraft **World** without paying for an always-on, high-RAM game server VPS. A lightweight FastAPI **Coordinator Server** handles authentication, lease locking, atomic **Snapshot** storage, **Standby** election, and an optional web **Admin Console** (`/admin`), while the active **Host** runs Minecraft locally and publishes gameplay through a pluggable outbound **Tunnel** — with optional Minekube Gate + PicoLimbo **Game Proxy** integration so players stay connected during failover or **Handoff**.
-
-> [!NOTE]
-> **Release status:** The package version currently remains `2.0.0` while the v3 realtime delta sync, instant failover, Paper hot-standby plugin, and VPS Admin Console capabilities undergo integration testing. SemVer `v3.0.0` release tagging is planned after `develop` validation completes.
 
 Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decisions are documented in [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md)), and release history is tracked in [CHANGELOG.md](CHANGELOG.md).
 
@@ -362,7 +359,7 @@ All settings use the `PEERHOST_` prefix and override JSON templates. See [`.env.
 ```text
 PeerHost/
 ├── src/peerhost/
-│   ├── __init__.py                   # Package metadata (__version__ = "2.0.0")
+│   ├── __init__.py                   # Package metadata (__version__ = "3.0.0")
 │   ├── shared/                       # Reusable cross-cutting deep modules
 │   │   ├── anvil.py                  # Lossless Anvil .mca chunk-slot & fixed 4 KiB chunker
 │   │   ├── files.py                  # Streaming SHA-256 / BLAKE3, StatCache, atomic writes
@@ -403,9 +400,11 @@ PeerHost/
 │   │   ├── tunnel.py                 # Pluggable ClientTunnelManager (cloudflared/rathole/frp)
 │   │   ├── ui.py                     # Rich logger (markup-escaped) & progress sink
 │   │   └── ws_control.py             # Async WS control client & asymmetric T_local watchdog
+│   ├── setup/                        # Interactive Linux VPS Setup Wizard (peerhost-setup)
 │   └── launcher/                     # Minimal launcher package (config, runtime, updater, main)
+├── setup.sh                          # Linux VPS bootstrap wrapper (installs deps & launches wizard)
 ├── frontend/                         # Preact 10 + TS + Vite Admin SPA source & verify-design.mjs
-├── deploy/                           # Docker Compose stack (Gate, PicoLimbo, rathole, frps)
+├── deploy/                           # Docker Compose stack (Gate, PicoLimbo, rathole, frps, Caddy)
 ├── plugins/peerhost-standby/         # Paper 1.21+ Hot-Standby Java plugin & SecuritySelfTest
 ├── app/                              # Backward-compatible server shim, templates & storage root
 ├── client/                           # Backward-compatible client shim, requirements.txt & template

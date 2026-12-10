@@ -716,35 +716,46 @@ def _verify_cold_entry_against_spec(
             return
         # Server cold archives stream canonically compacted .mca files, whereas snapshots of
         # fragmented Host regions may record the larger uncompacted byte size and digest.
-        if spec.chunks and written <= spec.size_bytes:
+        if written <= spec.size_bytes:
             try:
                 raw_mca = staged_path.read_bytes()
-                parsed = split_mca_chunks(raw_mca, max_bytes=max_file_bytes)
-            except (AnvilFormatError, OSError) as exc:
+            except OSError as exc:
                 raise IntegrityError(
-                    f"Cold archive anvil_mca entry '{normalized_rel}' is malformed: {exc}"
+                    f"Cold archive anvil_mca entry '{normalized_rel}' is unreadable: {exc}"
                 ) from exc
-            sorted_expected = sorted(spec.chunks, key=lambda c: c.slot_idx)
-            if (
-                not parsed.is_empty
-                and len(parsed.occupied_slots) == len(sorted_expected)
-                and all(
-                    ls.slot_idx == es.slot_idx
-                    and ls.compression_type == es.compression_type
-                    and ls.timestamp == es.timestamp_sec
-                    and ls.payload_size == es.payload_size
-                    and verify_blake3(ls.blob_hash, es.blob_hash)
-                    for ls, es in zip(parsed.occupied_slots, sorted_expected, strict=True)
-                )
-            ):
-                canonical = assemble_mca(
-                    slots_from_sparse(parsed.occupied_slots),
-                    lambda h: b"" if h == EMPTY_BLAKE3 else parsed.blobs[h],
-                    is_empty=False,
-                    max_bytes=max_file_bytes,
-                )
-                if raw_mca == canonical:
+            if not spec.chunks:
+                # F-17: Fragmented empty .mca (size_bytes >= 8192, chunks=[]) compacts to an
+                # exact 8192-byte zeroed Anvil header on cold-clone export.
+                if written == 8192 and raw_mca == (b"\x00" * 8192):
                     return
+            else:
+                try:
+                    parsed = split_mca_chunks(raw_mca, max_bytes=max_file_bytes)
+                except AnvilFormatError as exc:
+                    raise IntegrityError(
+                        f"Cold archive anvil_mca entry '{normalized_rel}' is malformed: {exc}"
+                    ) from exc
+                sorted_expected = sorted(spec.chunks, key=lambda c: c.slot_idx)
+                if (
+                    not parsed.is_empty
+                    and len(parsed.occupied_slots) == len(sorted_expected)
+                    and all(
+                        ls.slot_idx == es.slot_idx
+                        and ls.compression_type == es.compression_type
+                        and ls.timestamp == es.timestamp_sec
+                        and ls.payload_size == es.payload_size
+                        and verify_blake3(ls.blob_hash, es.blob_hash)
+                        for ls, es in zip(parsed.occupied_slots, sorted_expected, strict=True)
+                    )
+                ):
+                    canonical = assemble_mca(
+                        slots_from_sparse(parsed.occupied_slots),
+                        lambda h: b"" if h == EMPTY_BLAKE3 else parsed.blobs[h],
+                        is_empty=False,
+                        max_bytes=max_file_bytes,
+                    )
+                    if raw_mca == canonical:
+                        return
         raise IntegrityError(
             f"Cold archive anvil_mca entry '{normalized_rel}' size/BLAKE3 mismatch "
             f"(expected {spec.size_bytes} bytes, got {written})."

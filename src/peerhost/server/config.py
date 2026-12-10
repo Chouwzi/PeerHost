@@ -220,6 +220,8 @@ class ServerSettings(BaseSettings):
     # --- v3 Delta Sync, Snapshots, WS Failover & Game Proxy ---
     retain_snapshots: int = Field(default=DEFAULT_RETAIN_SNAPSHOTS, ge=1)
     max_orphan_blob_bytes: int = Field(default=DEFAULT_MAX_ORPHAN_BLOB_BYTES, ge=0)
+    orphan_gc_interval_seconds: float = Field(default=300.0, ge=0.0, allow_inf_nan=False)
+    orphan_gc_grace_seconds: float = Field(default=600.0, ge=0.0, allow_inf_nan=False)
     max_batch_wire_bytes: int = Field(default=DEFAULT_MAX_BATCH_WIRE_BYTES, ge=8)
     max_batch_raw_bytes: int = Field(default=DEFAULT_MAX_BATCH_RAW_BYTES, ge=1)
     snapshot_interval_seconds: int = Field(default=DEFAULT_SNAPSHOT_INTERVAL_SECONDS, ge=1)

@@ -625,7 +625,31 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.recent_events = deque(maxlen=_RECENT_EVENTS_MAXLEN)
     app.state.admin_static_dir = _DEFAULT_ADMIN_STATIC_DIR
     app.state.monitor_task = None
+    app.state.gc_task = None
     app.state.initialized = True
+
+
+async def _gc_orphan_blobs_loop(
+    snapshot_store: SnapshotStore,
+    *,
+    interval_seconds: float,
+    grace_seconds: float,
+) -> None:
+    """Background task periodically reclaiming expired orphan CAS blobs (F-09)."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            res = await snapshot_store.gc_unreferenced_blobs(grace_seconds=grace_seconds)
+            if res.deleted_blobs > 0:
+                logger.info(
+                    "Auto-GC reclaimed %d orphan blob(s) (%d bytes).",
+                    res.deleted_blobs,
+                    res.reclaimed_bytes,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error while running background orphan blob GC.")
 
 
 async def _monitor_sessions(
@@ -779,6 +803,17 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             name="peerhost-session-monitor",
         )
         application.state.monitor_task = monitor_task
+        gc_task: asyncio.Task[None] | None = None
+        if active_settings.orphan_gc_interval_seconds > 0:
+            gc_task = asyncio.create_task(
+                _gc_orphan_blobs_loop(
+                    snapshot_store,
+                    interval_seconds=active_settings.orphan_gc_interval_seconds,
+                    grace_seconds=active_settings.orphan_gc_grace_seconds,
+                ),
+                name="peerhost-orphan-blob-gc",
+            )
+        application.state.gc_task = gc_task
         await ws_hub.start()
 
         if active_settings.enable_tunnel:
@@ -789,10 +824,16 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         finally:
             logger.info("PeerHost Coordinator Server shutting down.")
             application.state.monitor_task = None
+            application.state.gc_task = None
             if not monitor_task.done():
                 monitor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor_task
+            if gc_task is not None:
+                if not gc_task.done():
+                    gc_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gc_task
             await ws_hub.stop()
             event_bus.close_all()
             await proxy.close()

@@ -138,6 +138,7 @@ _SCHEMA_VERSION: str = "1"
 _MAX_LIST_LIMIT: int = 200
 _READER_COMPACT_THRESHOLD: int = 65_536
 _STREAM_IO_CHUNK_SIZE: int = 65_536
+_SQLITE_IN_CHUNK: int = 500
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _MCA_HEADER_UINT32_STRUCT = struct.Struct("!1024I")
 _MCA_CHUNK_PREFIX_STRUCT = struct.Struct("!IB")
@@ -1041,9 +1042,29 @@ class SnapshotStore:
             return []
 
         def _probe() -> list[str]:
+            now_ts = time.time()
             with self._write_lock:
                 conn = self._ensure_open_locked()
                 existing = self._query_existing_blobs_locked(conn, ordered)
+                # F-09: Touch orphan timestamps on matched probes so slow in-flight uploads
+                # are not prematurely reaped by the background Auto-GC loop.
+                orphan_hits = [h for h, (_sz, rc) in existing.items() if rc == 0]
+                if orphan_hits:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        for i in range(0, len(orphan_hits), _SQLITE_IN_CHUNK):
+                            chunk = orphan_hits[i : i + _SQLITE_IN_CHUNK]
+                            placeholders = ",".join("?" for _ in chunk)
+                            conn.execute(
+                                f"UPDATE blobs SET created_at = ? "  # noqa: S608  # nosec B608
+                                f"WHERE ref_count = 0 AND hash IN ({placeholders})",
+                                [now_ts, *chunk],
+                            )
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                        raise
                 return [item for item in ordered if item not in existing]
 
         return await anyio.to_thread.run_sync(_probe)
@@ -2061,6 +2082,93 @@ class SnapshotStore:
         )
         return SnapshotDetailResponse(summary=summary, files=sorted_files)
 
+    @staticmethod
+    def _fixed_4k_fingerprint(
+        spec: SnapshotFileSpec,
+    ) -> tuple[str, int, str, tuple[tuple[int, int, str], ...]]:
+        """Return an immutable verification key for a normalized ``fixed_4k`` file spec."""
+        return (
+            spec.path,
+            spec.size_bytes,
+            spec.blake3_hex,
+            tuple((c.slot_idx, c.payload_size, c.blob_hash) for c in spec.chunks),
+        )
+
+    def _verify_fixed_4k_spec_sync(self, spec: SnapshotFileSpec) -> None:
+        """Stream-verify that concatenated ``fixed_4k`` chunk blobs match ``spec.blake3_hex``."""
+        try:
+            import blake3
+        except ImportError as exc:  # pragma: no cover - required server dependency
+            raise RuntimeError("The 'blake3' package is required for BLAKE3 hashing.") from exc
+
+        hasher = blake3.blake3()
+        missing: list[str] = []
+        total_bytes = 0
+        for chunk in spec.chunks:
+            try:
+                chunk_bytes = self._read_blob_bytes_sync(chunk.blob_hash)
+            except BlobNotFoundError:
+                missing.append(chunk.blob_hash)
+                continue
+            if len(chunk_bytes) != chunk.payload_size:
+                raise SnapshotValidationError(
+                    f"fixed_4k file {spec.path!r} block {chunk.slot_idx} blob "
+                    f"{chunk.blob_hash} size mismatch: declared {chunk.payload_size}, "
+                    f"stored {len(chunk_bytes)}."
+                )
+            total_bytes += len(chunk_bytes)
+            if not missing:
+                hasher.update(chunk_bytes)
+
+        if missing:
+            raise MissingBlobsError(sorted(set(missing)))
+        if total_bytes != spec.size_bytes:
+            raise SnapshotValidationError(
+                f"fixed_4k file {spec.path!r} assembled byte count ({total_bytes}) "
+                f"!= size_bytes ({spec.size_bytes})."
+            )
+        actual_hex = hasher.hexdigest()
+        if not verify_blake3(actual_hex, spec.blake3_hex):
+            raise SnapshotValidationError(
+                f"fixed_4k file {spec.path!r} blake3_hex mismatch: "
+                f"declared {spec.blake3_hex}, computed {actual_hex}."
+            )
+
+    async def verify_fixed_4k_specs(
+        self,
+        files: Sequence[SnapshotFileSpec],
+        *,
+        bypass_host_policy: bool = False,
+    ) -> frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]:
+        """Pre-verify ``fixed_4k`` whole-file BLAKE3 digests outside ``_write_lock`` (F-07).
+
+        Must be called BEFORE acquiring ``.session.lock`` / ``_write_lock`` so streaming
+        disk reads never stall concurrent Host heartbeats or leases.
+        """
+        fixed_raw = [spec for spec in files if spec.mode == "fixed_4k"]
+        if not fixed_raw:
+            return frozenset()
+        await self.open()
+
+        def _verify_all() -> frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]:
+            verified: set[tuple[str, int, str, tuple[tuple[int, int, str], ...]]] = set()
+            all_missing: set[str] = set()
+            for raw_spec in fixed_raw:
+                norm_spec = self._validate_and_normalize_file_spec(
+                    raw_spec, bypass_host_policy=bypass_host_policy
+                )
+                try:
+                    self._verify_fixed_4k_spec_sync(norm_spec)
+                except MissingBlobsError as exc:
+                    all_missing.update(exc.missing)
+                    continue
+                verified.add(self._fixed_4k_fingerprint(norm_spec))
+            if all_missing:
+                raise MissingBlobsError(sorted(all_missing))
+            return frozenset(verified)
+
+        return await anyio.to_thread.run_sync(_verify_all)
+
     def commit_snapshot_sync(
         self,
         *,
@@ -2075,6 +2183,8 @@ class SnapshotStore:
         raw_bytes_equivalent: int = 0,
         uploaded_bytes: int = 0,
         bypass_host_policy: bool = False,
+        verified_fixed_4k: frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]
+        | None = None,
     ) -> SnapshotDetailResponse:
         """Atomically commit a new snapshot revision synchronously under ``_write_lock``.
 
@@ -2176,6 +2286,14 @@ class SnapshotStore:
                                 f"stored blob is {actual_size} bytes."
                             )
 
+                # F-07 defense-in-depth: ensure every fixed_4k whole-file BLAKE3 digest was
+                # verified (either pre-lock via verify_fixed_4k_specs or here for direct callers).
+                for spec in normalized_files:
+                    if spec.mode == "fixed_4k":
+                        fp = self._fixed_4k_fingerprint(spec)
+                        if verified_fixed_4k is None or fp not in verified_fixed_4k:
+                            self._verify_fixed_4k_spec_sync(spec)
+
                 next_tree = self._load_tree_locked(conn, head)
                 folded_existing: dict[str, str] = {p.casefold(): p for p in next_tree}
 
@@ -2268,6 +2386,8 @@ class SnapshotStore:
         uploaded_bytes: int = 0,
         bypass_host_policy: bool = False,
         commit_guard: CommitGuard | None = None,
+        verified_fixed_4k: frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]
+        | None = None,
     ) -> SnapshotDetailResponse:
         """Async wrapper around :meth:`commit_snapshot_sync`, optionally inside ``commit_guard``."""
         fn = functools.partial(
@@ -2283,6 +2403,7 @@ class SnapshotStore:
             raw_bytes_equivalent=raw_bytes_equivalent,
             uploaded_bytes=uploaded_bytes,
             bypass_host_policy=bypass_host_policy,
+            verified_fixed_4k=verified_fixed_4k,
         )
         if commit_guard is not None:
             result = await commit_guard(fn)

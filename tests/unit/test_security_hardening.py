@@ -687,3 +687,250 @@ class TestTask2DosOomAndHsts:
         )
         rendered_caddy = render_caddyfile(plan)
         assert "Strict-Transport-Security" in rendered_caddy
+
+
+class TestTask3IntegrityAutoGcAndColdClone:
+    """Task 3 (Wave 1): F-07 fixed_4k BLAKE3 verification, F-09 Auto-GC, F-17 empty .mca."""
+
+    async def test_f07_fixed_4k_forged_blake3_hex_rejected_prelock_and_direct(
+        self, tmp_path: Path
+    ) -> None:
+        import pytest
+
+        from peerhost.server.snapshot_store import SnapshotStore, SnapshotValidationError
+        from peerhost.shared.protocol import SnapshotChunkSpec
+
+        block_a = b"A" * 4096
+        block_b = b"B" * 1024
+        ha = blake3_bytes(block_a)
+        hb = blake3_bytes(block_b)
+        good_b3 = blake3_bytes(block_a + block_b)
+        bogus_b3 = "f" * 64
+
+        # 1. Direct SnapshotStore.commit_snapshot rejects forged fixed_4k blake3_hex.
+        store = SnapshotStore(tmp_path / "s.db", tmp_path / "blobs")
+        await store.open()
+        try:
+            wire = encode_blob_batch([(ha, block_a, False), (hb, block_b, False)])
+
+            async def _it() -> AsyncIterator[bytes]:
+                yield wire
+
+            await store.put_blob_batch(_it())
+            bad_spec = SnapshotFileSpec(
+                path="world/data/big.dat",
+                mode="fixed_4k",
+                size_bytes=len(block_a) + len(block_b),
+                blake3_hex=bogus_b3,
+                sha256_hex="",
+                blob_hash=None,
+                mtime_ns=1,
+                chunks=[
+                    SnapshotChunkSpec(
+                        slot_idx=0,
+                        compression_type=0,
+                        timestamp_sec=0,
+                        payload_size=len(block_a),
+                        blob_hash=ha,
+                    ),
+                    SnapshotChunkSpec(
+                        slot_idx=1,
+                        compression_type=0,
+                        timestamp_sec=0,
+                        payload_size=len(block_b),
+                        blob_hash=hb,
+                    ),
+                ],
+            )
+            with pytest.raises(SnapshotValidationError, match="fixed_4k"):
+                await store.commit_snapshot(
+                    base_rev=0, host_epoch=1, host_id="evil", files=[bad_spec], deleted=[]
+                )
+
+            # Valid whole-file BLAKE3 succeeds cleanly.
+            good_spec = bad_spec.model_copy(update={"blake3_hex": good_b3})
+            committed = await store.commit_snapshot(
+                base_rev=0, host_epoch=1, host_id="honest", files=[good_spec], deleted=[]
+            )
+            assert committed.summary.rev == 1
+        finally:
+            await store.close()
+
+        # 2. HTTP POST /world/snapshots rejects forged fixed_4k with HTTP 400.
+        settings = _server_settings(tmp_path / "srv")
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            claim = client.post(
+                "/world/session", json={"host_id": "evil"}, headers={"X-API-Key": "k" * 32}
+            )
+            tok = claim.json()["token"]
+            epoch = claim.json()["host_epoch"]
+            wire = encode_blob_batch([(ha, block_a, False), (hb, block_b, False)])
+            put = client.post(
+                "/world/blobs/batch",
+                content=wire,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "X-PeerHost-Epoch": str(epoch),
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            assert put.status_code in (200, 201)
+            bad_commit = client.post(
+                "/world/snapshots",
+                json={
+                    "base_rev": 0,
+                    "expected_epoch": epoch,
+                    "files": [
+                        {
+                            "path": "world/data/big.dat",
+                            "mode": "fixed_4k",
+                            "size_bytes": len(block_a) + len(block_b),
+                            "blake3_hex": bogus_b3,
+                            "sha256_hex": "",
+                            "blob_hash": None,
+                            "mtime_ns": 1,
+                            "chunks": [
+                                {
+                                    "slot_idx": 0,
+                                    "compression_type": 0,
+                                    "timestamp_sec": 0,
+                                    "payload_size": len(block_a),
+                                    "blob_hash": ha,
+                                },
+                                {
+                                    "slot_idx": 1,
+                                    "compression_type": 0,
+                                    "timestamp_sec": 0,
+                                    "payload_size": len(block_b),
+                                    "blob_hash": hb,
+                                },
+                            ],
+                        }
+                    ],
+                    "deleted": [],
+                },
+                headers={"Authorization": f"Bearer {tok}", "X-PeerHost-Epoch": str(epoch)},
+            )
+            assert bad_commit.status_code == 400, bad_commit.text
+
+    async def test_f09_auto_gc_background_loop_and_find_missing_touches_orphan(
+        self, tmp_path: Path
+    ) -> None:
+        import time
+
+        from peerhost.server.snapshot_store import SnapshotStore
+
+        # 1. find_missing_blobs refreshes created_at on matched orphan blobs
+        #    so slow uploads survive Auto-GC.
+        store = SnapshotStore(tmp_path / "s.db", tmp_path / "blobs")
+        await store.open()
+        try:
+            payload = b"staged-slow-upload-blob"
+            digest = blake3_bytes(payload)
+            wire = encode_blob_batch([(digest, payload, False)])
+
+            async def _it() -> AsyncIterator[bytes]:
+                yield wire
+
+            await store.put_blob_batch(_it())
+            # Backdate created_at to 1000s ago
+            old_ts = time.time() - 1000.0
+            with store._write_lock:  # noqa: SLF001
+                conn = store._ensure_open_locked()  # noqa: SLF001
+                conn.execute("UPDATE blobs SET created_at = ? WHERE hash = ?", (old_ts, digest))
+                conn.commit()
+
+            # Client probes find_missing_blobs -> must touch created_at so GC(grace=600) keeps it!
+            missing = await store.find_missing_blobs([digest])
+            assert missing == []
+            gc_res = await store.gc_unreferenced_blobs(grace_seconds=600.0)
+            assert gc_res.deleted_blobs == 0
+        finally:
+            await store.close()
+
+        # 2. Server lifespan launches background gc_task that reaps expired orphans automatically.
+        settings = _server_settings(
+            tmp_path / "srv",
+            orphan_gc_interval_seconds=0.05,
+            orphan_gc_grace_seconds=0.0,
+        )
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            assert getattr(app.state, "gc_task", None) is not None
+            claim = client.post(
+                "/world/session", json={"host_id": "h1"}, headers={"X-API-Key": "k" * 32}
+            )
+            tok = claim.json()["token"]
+            epoch = claim.json()["host_epoch"]
+            orphan = b"orphan-data-to-reap"
+            oh = blake3_bytes(orphan)
+            wire = encode_blob_batch([(oh, orphan, False)])
+            put = client.post(
+                "/world/blobs/batch",
+                content=wire,
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "X-PeerHost-Epoch": str(epoch),
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            assert put.status_code in (200, 201)
+            # Wait briefly for background GC loop to reap the orphan blob
+            deadline = time.monotonic() + 2.0
+            reaped = False
+            while time.monotonic() < deadline:
+                stats = client.get("/world/snapshots", headers={"X-API-Key": "k" * 32})
+                assert stats.status_code == 200
+                r_blob = client.get(f"/world/blobs/{oh}", headers={"X-API-Key": "k" * 32})
+                if r_blob.status_code == 404:
+                    reaped = True
+                    break
+                time.sleep(0.05)
+            assert reaped is True
+
+    def test_f17_empty_slot_fragmented_mca_cold_clone_verifies_cleanly(
+        self, tmp_path: Path
+    ) -> None:
+        import pytest
+
+        from peerhost.client.api_client import IntegrityError
+        from peerhost.client.sync import _verify_cold_entry_against_spec
+
+        mca_path = tmp_path / "r.0.0.mca"
+        compacted_empty = b"\x00" * 8192
+        mca_path.write_bytes(compacted_empty)
+
+        spec = SnapshotFileSpec(
+            path="world/region/r.0.0.mca",
+            mode="anvil_mca",
+            size_bytes=16384,  # fragmented empty .mca recorded at 16 KiB
+            blake3_hex=blake3_bytes(b"\x00" * 16384),
+            sha256_hex="",
+            blob_hash=None,
+            mtime_ns=1,
+            chunks=[],
+        )
+        # Must verify cleanly without raising IntegrityError!
+        _verify_cold_entry_against_spec(
+            "world/region/r.0.0.mca",
+            mca_path,
+            len(compacted_empty),
+            blake3_bytes(compacted_empty),
+            spec,
+            max_file_bytes=64 * 1024 * 1024,
+        )
+
+        # Non-zero corrupted payload for empty-slot spec must STILL be rejected!
+        corrupt_path = tmp_path / "corrupt.mca"
+        corrupt_bytes = b"\x01" + (b"\x00" * 8191)
+        corrupt_path.write_bytes(corrupt_bytes)
+        with pytest.raises(IntegrityError):
+            _verify_cold_entry_against_spec(
+                "world/region/r.0.0.mca",
+                corrupt_path,
+                len(corrupt_bytes),
+                blake3_bytes(corrupt_bytes),
+                spec,
+                max_file_bytes=64 * 1024 * 1024,
+            )

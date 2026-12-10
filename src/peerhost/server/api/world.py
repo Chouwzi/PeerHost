@@ -881,6 +881,24 @@ async def commit_world_snapshot(
             detail=f"{EPOCH_HEADER} header conflicts with expected_epoch in request body.",
         )
 
+    # F-07: Stream-verify fixed_4k whole-file BLAKE3 digests strictly BEFORE acquiring
+    # commit_guard (.session.lock -> _write_lock) so slow disk hashing never stalls Host leases.
+    try:
+        verified_fixed_4k = await snapshot_store.verify_fixed_4k_specs(payload.files)
+    except SnapshotPolicyError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except MissingBlobsError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={
+                "detail": str(exc),
+                "code": "MISSING_BLOBS",
+                "missing": exc.missing,
+            },
+        )
+    except (SnapshotValidationError, BlobHashMismatchError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
     # Amendment #2 global lock order:
     # SessionStore._async_lock -> .session.lock -> SnapshotStore._write_lock
     commit_guard = functools.partial(
@@ -902,6 +920,7 @@ async def commit_world_snapshot(
             raw_bytes_equivalent=payload.raw_bytes_equivalent,
             uploaded_bytes=payload.uploaded_bytes,
             commit_guard=commit_guard,
+            verified_fixed_4k=verified_fixed_4k,
         )
     except EpochStaleError:
         record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)

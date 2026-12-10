@@ -147,6 +147,10 @@ DEFAULT_HOST_CREDENTIAL_PATTERNS: tuple[str, ...] = (
     "plugins/peerhost-standby/*.yml",
     "plugins/PeerHostStandby/*.yml",
     "standby.secret",
+    "host-settings.json",
+    "velocity-forwarding.secret",
+    "CONNECT_GUIDE.txt",
+    "client-onboarding/*",
 )
 
 # Native executables, OS scripts, and non-JAR Java bytecode disallowed even for
@@ -192,6 +196,9 @@ DEFAULT_DIST_EXCLUDED_DIRS: tuple[str, ...] = (
 
 DEFAULT_DIST_EXCLUDED_FILES: tuple[str, ...] = (
     "settings.json",
+    "host-settings.json",
+    "velocity-forwarding.secret",
+    "CONNECT_GUIDE.txt",
     "launcher.py",
     ".env",
     ".env.*",

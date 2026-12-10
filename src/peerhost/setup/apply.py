@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import socket
 import subprocess  # nosec B404
@@ -15,8 +16,18 @@ import httpx
 from peerhost.setup.models import DEFAULT_GATE_API_PORT, SetupPlan, SystemProbe
 from peerhost.setup.render import RenderedSetup
 
-CommandRunner = Callable[[Sequence[str], Path | None], subprocess.CompletedProcess[str]]
+CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 SYSTEMD_UNIT_TARGET = Path("/etc/systemd/system/peerhost-coordinator.service")
+SYSTEMD_UNIT_TMP = Path("/etc/systemd/system/.peerhost-coordinator.service.tmp")
+_DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class PlannedCommand:
+    """One argv invocation with optional in-memory stdin payload (eliminates file TOCTOU)."""
+
+    argv: tuple[str, ...]
+    stdin_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -44,14 +55,36 @@ class ApplyReport:
 def _default_runner(
     argv: Sequence[str],
     cwd: Path | None,
+    stdin_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603  # nosec B603
         list(argv),
         cwd=str(cwd) if cwd is not None else None,
+        input=stdin_text,
         capture_output=True,
         text=True,
+        timeout=_DEFAULT_COMMAND_TIMEOUT_SECONDS,
         check=False,
     )
+
+
+def _invoke_runner(
+    runner: CommandRunner,
+    argv: Sequence[str],
+    cwd: Path | None,
+    stdin_text: str | None,
+) -> subprocess.CompletedProcess[str]:
+    """Call ``runner`` passing ``stdin_text`` if the callable accepts a 3rd argument."""
+    try:
+        params = list(inspect.signature(runner).parameters.values())
+        accepts_three = len(params) >= 3 or any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+        )
+    except (TypeError, ValueError):
+        accepts_three = True
+    if accepts_three:
+        return runner(argv, cwd, stdin_text)
+    return runner(argv, cwd)
 
 
 def _with_sudo(cmd: list[str], *, use_sudo: bool) -> list[str]:
@@ -89,18 +122,22 @@ def build_docker_compose_command(
     *,
     use_sudo: bool = False,
 ) -> list[str] | None:
-    """Build ``docker compose up -d --remove-orphans --force-recreate`` for generated stack.
+    """Build ``docker compose`` argv reading validated YAML from stdin (``-f -``).
 
-    ``--force-recreate`` ensures containers reload atomically replaced single-file bind mounts
-    (``Caddyfile``, ``frps.toml``, ``rathole-server.toml``, ``gate.yml``, ``server.crt``).
+    Piping ``rendered.compose_text`` over stdin avoids TOCTOU tampering of the
+    user-owned reference file ``deploy/docker-compose.generated.yml`` before
+    privileged execution, while ``--force-recreate`` refreshes single-file bind mounts.
     """
     if rendered.compose_path is None:
         return None
+    deploy_dir = rendered.compose_path.parent
     base = [
         "docker",
         "compose",
+        "--project-directory",
+        str(deploy_dir),
         "-f",
-        str(rendered.compose_path),
+        "-",
         "--env-file",
         str(rendered.env_path),
         "up",
@@ -116,12 +153,14 @@ def build_systemd_commands(
     *,
     use_sudo: bool = False,
 ) -> list[list[str]]:
-    """Build commands to install and restart ``peerhost-coordinator.service``."""
+    """Build atomic root-staged systemd install & restart commands (zero workspace TOCTOU)."""
     if rendered.service_path is None:
         return []
     return [
+        _with_sudo(["tee", str(SYSTEMD_UNIT_TMP)], use_sudo=use_sudo),
+        _with_sudo(["chmod", "0644", str(SYSTEMD_UNIT_TMP)], use_sudo=use_sudo),
         _with_sudo(
-            ["install", "-m", "0644", str(rendered.service_path), str(SYSTEMD_UNIT_TARGET)],
+            ["mv", "-f", str(SYSTEMD_UNIT_TMP), str(SYSTEMD_UNIT_TARGET)],
             use_sudo=use_sudo,
         ),
         _with_sudo(["systemctl", "daemon-reload"], use_sudo=use_sudo),
@@ -219,12 +258,12 @@ def apply_setup(
     health_probe: Callable[[SetupPlan], HealthCheckResult] | None = None,
 ) -> ApplyReport:
     """Plan and (unless ``dry_run``) execute Docker, systemd, UFW, and health checks."""
-    exec_fn = runner or _default_runner
+    exec_fn: CommandRunner = runner or _default_runner
     is_root_euid = hasattr(os, "geteuid") and os.geteuid() == 0
     need_sudo_sys = not is_root_euid
     warnings: list[str] = []
     errors: list[str] = []
-    planned: list[list[str]] = []
+    planned: list[PlannedCommand] = []
 
     conflicts: list[int] = (
         detect_port_conflicts(plan.required_public_tcp_ports()) if check_ports else []
@@ -237,27 +276,34 @@ def apply_setup(
                 use_sudo=probe.docker_needs_sudo and not is_root_euid,
             )
             if compose_cmd is not None:
-                planned.append(compose_cmd)
+                planned.append(PlannedCommand(tuple(compose_cmd), stdin_text=rendered.compose_text))
         else:
             warnings.append("docker_compose_missing")
 
     if plan.coordinator_runtime == "systemd":
         if probe.has_systemd:
-            planned.extend(build_systemd_commands(rendered, use_sudo=need_sudo_sys))
+            sys_cmds = build_systemd_commands(rendered, use_sudo=need_sudo_sys)
+            for idx, sys_cmd in enumerate(sys_cmds):
+                planned.append(
+                    PlannedCommand(
+                        tuple(sys_cmd),
+                        stdin_text=rendered.systemd_unit_text if idx == 0 else None,
+                    )
+                )
         else:
             warnings.append("systemd_missing")
 
     if plan.configure_ufw:
         if probe.has_ufw:
-            planned.extend(
-                build_ufw_commands(plan, ssh_port=probe.ssh_port, use_sudo=need_sudo_sys)
-            )
+            ufw_cmds = build_ufw_commands(plan, ssh_port=probe.ssh_port, use_sudo=need_sudo_sys)
+            for ufw_cmd in ufw_cmds:
+                planned.append(PlannedCommand(tuple(ufw_cmd)))
         else:
             warnings.append("ufw_missing")
 
     if dry_run:
         return ApplyReport(
-            commands_planned=tuple(tuple(c) for c in planned),
+            commands_planned=tuple(item.argv for item in planned),
             commands_executed=(),
             port_conflicts=tuple(conflicts),
             health=None,
@@ -268,27 +314,33 @@ def apply_setup(
     executed: list[tuple[str, ...]] = []
     deploy_cwd = repo_root.resolve() / "deploy"
     ufw_aborted = False
-    for cmd in planned:
+    systemd_aborted = False
+    for item in planned:
+        cmd = item.argv
         if ufw_aborted and _is_ufw_command(cmd):
             continue
-        proc = exec_fn(cmd, deploy_cwd)
-        executed.append(tuple(cmd))
+        if systemd_aborted and any(
+            tok in cmd for tok in ("systemctl", str(SYSTEMD_UNIT_TMP), str(SYSTEMD_UNIT_TARGET))
+        ):
+            continue
+        proc = _invoke_runner(exec_fn, cmd, deploy_cwd, item.stdin_text)
+        executed.append(cmd)
         if proc.returncode != 0:
             err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
             summary = err_tail[-1] if err_tail else f"exit code {proc.returncode}"
             errors.append(f"{' '.join(cmd[:3])}: {summary}")
-            # Never proceed to `ufw default deny incoming` / `ufw --force enable`
-            # if an `ufw allow` rule (especially SSH) failed!
             if _is_ufw_allow_command(cmd):
                 ufw_aborted = True
                 errors.append(
                     "UFW enable aborted because an allow rule failed (SSH lockout protection)."
                 )
+            elif str(SYSTEMD_UNIT_TMP) in cmd:
+                systemd_aborted = True
 
     health_fn = health_probe or probe_health
     health = health_fn(plan)
     return ApplyReport(
-        commands_planned=tuple(tuple(c) for c in planned),
+        commands_planned=tuple(item.argv for item in planned),
         commands_executed=tuple(executed),
         port_conflicts=tuple(conflicts),
         health=health,

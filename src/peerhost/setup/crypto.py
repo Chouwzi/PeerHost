@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import datetime
 import ipaddress
-import os
 import re
 import secrets
 from collections.abc import Mapping, Sequence
@@ -33,8 +32,13 @@ from peerhost.server.config import (
     MIN_SECRET_KEY_LENGTH,
     _is_placeholder_secret,
 )
+from peerhost.setup._fs import (
+    ensure_safe_dir,
+    harden_existing_file,
+    safe_atomic_write_bytes,
+    safe_read_bytes,
+)
 from peerhost.setup.models import GeneratedSecrets, SetupPlan
-from peerhost.shared.files import atomic_write_bytes
 
 _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
 # Reject shell, Compose, systemd, and TOML metacharacters on reused secrets so
@@ -48,7 +52,7 @@ _RENEW_THRESHOLD_DAYS = 30
 
 @dataclass(frozen=True)
 class FrpPkiResult:
-    """Paths and regeneration flags for the private FRP CA and server certificate."""
+    """Paths, in-memory public CA PEM, and regeneration flags for FRP PKI."""
 
     ca_key_path: Path
     ca_cert_path: Path
@@ -56,18 +60,7 @@ class FrpPkiResult:
     server_key_path: Path
     regenerated_ca: bool
     regenerated_server_cert: bool
-
-
-def _chown_if_root(path: Path, uid: int | None, gid: int | None) -> None:
-    if (
-        os.name == "posix"
-        and uid is not None
-        and gid is not None
-        and hasattr(os, "geteuid")
-        and os.geteuid() == 0
-        and (uid != 0 or gid != 0)
-    ):
-        os.chown(path, uid, gid)
+    ca_cert_pem: bytes = b""
 
 
 def _is_usable_secret(
@@ -251,7 +244,7 @@ def generate_secrets(
 
 def read_cert_sans(cert_path: Path) -> tuple[frozenset[str], frozenset[str]]:
     """Return ``(dns_names, ip_addresses)`` extracted from a PEM X.509 certificate."""
-    cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    cert = x509.load_pem_x509_certificate(safe_read_bytes(cert_path))
     try:
         san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     except x509.ExtensionNotFound:
@@ -297,19 +290,20 @@ def _load_valid_ca(
     ca_cert_path: Path,
     *,
     now: datetime.datetime,
-) -> tuple[Ed25519PrivateKey, x509.Certificate] | None:
+) -> tuple[Ed25519PrivateKey, x509.Certificate, bytes] | None:
     if not (ca_key_path.is_file() and ca_cert_path.is_file()):
         return None
     try:
-        loaded_key = load_pem_private_key(ca_key_path.read_bytes(), password=None)
+        loaded_key = load_pem_private_key(safe_read_bytes(ca_key_path), password=None)
         if not isinstance(loaded_key, Ed25519PrivateKey):
             return None
-        ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+        ca_cert_pem = safe_read_bytes(ca_cert_path)
+        ca_cert = x509.load_pem_x509_certificate(ca_cert_pem)
         if ca_cert.not_valid_after_utc <= now + datetime.timedelta(days=_RENEW_THRESHOLD_DAYS):
             return None
         if not _ed25519_pub_matches(loaded_key, ca_cert):
             return None
-        return loaded_key, ca_cert
+        return loaded_key, ca_cert, ca_cert_pem
     except (OSError, ValueError):
         return None
 
@@ -326,10 +320,10 @@ def _server_cert_matches(
     if not (server_cert_path.is_file() and server_key_path.is_file()):
         return False
     try:
-        srv_key = load_pem_private_key(server_key_path.read_bytes(), password=None)
+        srv_key = load_pem_private_key(safe_read_bytes(server_key_path), password=None)
         if not isinstance(srv_key, Ed25519PrivateKey):
             return False
-        srv_cert = x509.load_pem_x509_certificate(server_cert_path.read_bytes())
+        srv_cert = x509.load_pem_x509_certificate(safe_read_bytes(server_cert_path))
         if srv_cert.not_valid_after_utc <= now + datetime.timedelta(days=_RENEW_THRESHOLD_DAYS):
             return False
         if not _ed25519_pub_matches(srv_key, srv_cert):
@@ -356,21 +350,33 @@ def ensure_frp_pki(
 ) -> FrpPkiResult:
     """Create or reuse an Ed25519 private CA and SAN-matched TLS server cert for ``frps``.
 
-    Security boundary: ``ca.key`` is written exclusively inside ``secrets_dir`` (``0o700``)
-    and never placed in ``certs_dir`` (which is mounted read-only into the ``frps`` container).
+    Security boundaries:
+    - ``ca.key`` lives exclusively inside ``secrets_dir`` (``0o700``), never in ``certs_dir``.
+    - All directory/file creation, ``fchmod``, and ``fchown`` operations reject symlinks via
+      ``O_NOFOLLOW`` and pin ownership on the temp file FD before ``os.replace``.
     """
-    secrets_dir.mkdir(parents=True, exist_ok=True)
-    certs_dir.mkdir(parents=True, exist_ok=True)
-    if os.name == "posix":
-        os.chmod(secrets_dir, 0o700)
-        os.chmod(certs_dir, 0o700)
-    _chown_if_root(secrets_dir, target_uid, target_gid)
-    _chown_if_root(certs_dir, target_uid, target_gid)
+    if secrets_dir.is_symlink() or certs_dir.is_symlink():
+        raise ValueError("Refusing symlink for FRP PKI secrets_dir or certs_dir.")
 
-    ca_key_path = secrets_dir / "ca.key"
-    ca_cert_path = certs_dir / "ca.crt"
-    server_cert_path = certs_dir / "server.crt"
-    server_key_path = certs_dir / "server.key"
+    safe_secrets_dir = ensure_safe_dir(
+        secrets_dir.parent,
+        secrets_dir.name,
+        mode=0o700,
+        uid=target_uid,
+        gid=target_gid,
+    )
+    safe_certs_dir = ensure_safe_dir(
+        certs_dir.parent,
+        certs_dir.name,
+        mode=0o700,
+        uid=target_uid,
+        gid=target_gid,
+    )
+
+    ca_key_path = safe_secrets_dir / "ca.key"
+    ca_cert_path = safe_certs_dir / "ca.crt"
+    server_cert_path = safe_certs_dir / "server.crt"
+    server_key_path = safe_certs_dir / "server.key"
 
     now = datetime.datetime.now(datetime.UTC)
     norm_dns, norm_ips = _normalize_san_inputs(dns_names, ip_addrs)
@@ -412,14 +418,27 @@ def ensure_frp_pki(
             )
             .sign(private_key=ca_key, algorithm=None)
         )
-        atomic_write_bytes(
-            ca_key_path,
+        ca_cert_pem = ca_cert.public_bytes(Encoding.PEM)
+        safe_atomic_write_bytes(
+            safe_secrets_dir,
+            "ca.key",
             ca_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()),
             mode=0o600,
+            uid=target_uid,
+            gid=target_gid,
         )
-        atomic_write_bytes(ca_cert_path, ca_cert.public_bytes(Encoding.PEM), mode=0o644)
+        safe_atomic_write_bytes(
+            safe_certs_dir,
+            "ca.crt",
+            ca_cert_pem,
+            mode=0o644,
+            uid=target_uid,
+            gid=target_gid,
+        )
     else:
-        ca_key, ca_cert = loaded_ca
+        ca_key, ca_cert, ca_cert_pem = loaded_ca
+        harden_existing_file(ca_key_path, mode=0o600, uid=target_uid, gid=target_gid)
+        harden_existing_file(ca_cert_path, mode=0o644, uid=target_uid, gid=target_gid)
 
     need_server_cert = force or regenerated_ca or not _server_cert_matches(
         server_cert_path,
@@ -469,15 +488,25 @@ def ensure_frp_pki(
             )
             .sign(private_key=ca_key, algorithm=None)
         )
-        atomic_write_bytes(
-            server_key_path,
+        safe_atomic_write_bytes(
+            safe_certs_dir,
+            "server.key",
             server_key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()),
             mode=0o600,
+            uid=target_uid,
+            gid=target_gid,
         )
-        atomic_write_bytes(server_cert_path, server_cert.public_bytes(Encoding.PEM), mode=0o644)
-
-    for pki_file in (ca_key_path, ca_cert_path, server_cert_path, server_key_path):
-        _chown_if_root(pki_file, target_uid, target_gid)
+        safe_atomic_write_bytes(
+            safe_certs_dir,
+            "server.crt",
+            server_cert.public_bytes(Encoding.PEM),
+            mode=0o644,
+            uid=target_uid,
+            gid=target_gid,
+        )
+    else:
+        harden_existing_file(server_key_path, mode=0o600, uid=target_uid, gid=target_gid)
+        harden_existing_file(server_cert_path, mode=0o644, uid=target_uid, gid=target_gid)
 
     return FrpPkiResult(
         ca_key_path=ca_key_path,
@@ -486,4 +515,5 @@ def ensure_frp_pki(
         server_key_path=server_key_path,
         regenerated_ca=regenerated_ca,
         regenerated_server_cert=need_server_cert,
+        ca_cert_pem=ca_cert_pem,
     )

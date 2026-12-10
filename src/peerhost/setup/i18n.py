@@ -95,7 +95,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "done_header": "Hoan tat cai dat PeerHost!",
         "done_mc": "  Vao Minecraft (ban be chi can nhap): {addr}",
         "done_admin": "  Trang quan tri /admin              : {url}",
-        "done_admin_key": "  Mat khau /admin (luu tai deploy/.env): {key}",
+        "done_admin_key": "  Mat khau /admin (hien 1 lan, luu tai deploy/.env): {key}",
+        "done_admin_saved": (
+            "  Mat khau /admin                    : Xem PEERHOST_ADMIN_KEY trong {path} (chmod 600)"
+        ),
         "done_admin_disabled": "  Trang quan tri /admin              : Da tat",
         "done_bundle": "  Goi ket noi cho may Host/Du phong  : {path}",
         "done_guide": "  Huong dan chi tiet                 : {path}",
@@ -138,19 +141,19 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "   Windows (PowerShell):\n"
             "     peerhost-client --settings .\\host-settings.json --host-id <ten-may>"
         ),
-        "guide_velocity_hdr": "4. Cau hinh Velocity forwarding (cho Paper / Fabric / NeoForge):",
+        "guide_velocity_hdr": "4. Cau hinh Velocity forwarding (chi danh cho may Host):",
         "guide_velocity_body": (
-            "   Dat online-mode=false trong server.properties.\n"
-            "   Dung dung chuoi VELOCITY_SECRET sau "
-            "(giu bi mat, TUYET DOI khong bo vao world_dir):\n"
-            "     {secret}\n"
+            "   Trong server.properties: dat online-mode=false VA server-ip=127.0.0.1\n"
+            "   (tranh de cong backend mo ra mang LAN).\n"
+            "   Doc khoa bi mat trong tep velocity-forwarding.secret (chmod 600, "
+            "TUYET DOI khong bo vao world_dir hay gui cho nguoi choi thuong).\n"
             "   - Paper/Purpur: config/paper-global.yml -> proxies.velocity.enabled: true,\n"
-            "     online-mode: true, secret: <chuoi-tren>\n"
-            "   - Fabric: cai mod FabricProxy-Lite va dien secret tuong ung."
+            "     online-mode: true, secret: <noi-dung-velocity-forwarding.secret>\n"
+            "   - Fabric: cai mod FabricProxy-Lite va dien cung secret do."
         ),
         "guide_vanilla_note": (
-            "4. Ban da chon Pure Vanilla: dat online-mode=false trong server.properties "
-            "(khong can Velocity secret)."
+            "4. Ban da chon Pure Vanilla: dat online-mode=false va server-ip=127.0.0.1 "
+            "trong server.properties (khong can Velocity secret)."
         ),
     },
     "en": {
@@ -244,7 +247,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "done_header": "PeerHost setup complete!",
         "done_mc": "  Minecraft join address             : {addr}",
         "done_admin": "  Admin dashboard (/admin)           : {url}",
-        "done_admin_key": "  Admin password (saved in deploy/.env): {key}",
+        "done_admin_key": "  Admin password (shown once, saved in deploy/.env): {key}",
+        "done_admin_saved": (
+            "  Admin password                     : See PEERHOST_ADMIN_KEY in {path} (chmod 600)"
+        ),
         "done_admin_disabled": "  Admin dashboard (/admin)           : Disabled",
         "done_bundle": "  Host/Standby onboarding bundle     : {path}",
         "done_guide": "  Quick connect guide                : {path}",
@@ -287,19 +293,19 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "   Windows (PowerShell):\n"
             "     peerhost-client --settings .\\host-settings.json --host-id <your-name>"
         ),
-        "guide_velocity_hdr": "4. Velocity forwarding setup (Paper / Fabric / NeoForge):",
+        "guide_velocity_hdr": "4. Velocity forwarding setup (Host PCs ONLY):",
         "guide_velocity_body": (
-            "   Set online-mode=false in server.properties.\n"
-            "   Configure this exact VELOCITY_SECRET "
-            "(keep private, NEVER store in world_dir):\n"
-            "     {secret}\n"
+            "   In server.properties: set online-mode=false AND server-ip=127.0.0.1\n"
+            "   (prevents exposing the unauthenticated backend on your Host LAN).\n"
+            "   Read the secret from velocity-forwarding.secret (chmod 600; NEVER store "
+            "in world_dir or share with regular players).\n"
             "   - Paper/Purpur: config/paper-global.yml -> proxies.velocity.enabled: true,\n"
-            "     online-mode: true, secret: <above>\n"
+            "     online-mode: true, secret: <contents of velocity-forwarding.secret>\n"
             "   - Fabric: install FabricProxy-Lite and configure the same secret."
         ),
         "guide_vanilla_note": (
-            "4. Pure Vanilla mode selected: set online-mode=false in server.properties "
-            "(no Velocity secret needed)."
+            "4. Pure Vanilla mode selected: set online-mode=false and server-ip=127.0.0.1 "
+            "in server.properties (no Velocity secret needed)."
         ),
     },
 }

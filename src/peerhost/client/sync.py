@@ -3777,7 +3777,8 @@ class SyncEngine:
             if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(
                 normalized_rel
             ):
-                return change != Change.deleted
+                # F-21: Pass deletions through too so _handle_watch_changes reverts them.
+                return True
             return True
 
         return _filter
@@ -3820,12 +3821,13 @@ class SyncEngine:
             if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(
                 normalized_rel
             ):
-                if change != Change.deleted:
-                    self._log.warning(
-                        "[Sync] Protected file modified locally; scheduling revert: %s",
-                        normalized_rel,
-                    )
-                    self._schedule_revert(normalized_rel, stop_event, on_session_lost)
+                verb = "deleted" if change == Change.deleted else "modified"
+                self._log.warning(
+                    "[Sync] Protected file %s locally; scheduling revert: %s",
+                    verb,
+                    normalized_rel,
+                )
+                self._schedule_revert(normalized_rel, stop_event, on_session_lost)
                 continue
 
             if change == Change.deleted:

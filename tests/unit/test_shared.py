@@ -1037,7 +1037,7 @@ class TestPolicy:
             "world/level.dat",
             "world/region/r.0.0.mca",
             "world..dat",
-            "world/datapacks/pack.zip",
+            "world/playerdata/550e8400-e29b-41d4-a716-446655440000.dat",
             "plugins/myplugin/data.json",
         ],
     )
@@ -1193,10 +1193,11 @@ class TestPolicy:
         assert reason
 
     def test_default_policy_allows_plugin_data_and_keeps_jars_in_manifest(self) -> None:
-        for uploadable in ("plugins/myplugin/data.json", "mods/mymod/config.json"):
+        for uploadable in ("plugins/myplugin/data.json", "plugins/Essentials/userdata/u.yml"):
             allowed, reason = DEFAULT_SYNC_POLICY.can_upload(uploadable)
             assert allowed is True
             assert reason is None
+        assert DEFAULT_SYNC_POLICY.can_upload("mods/mymod/config.json")[0] is False
 
         for jar_path in (
             "server.jar",

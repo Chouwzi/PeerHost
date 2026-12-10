@@ -10,13 +10,37 @@ from __future__ import annotations
 import fnmatch
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from peerhost.shared.paths import PathTraversalError, normalize_rel_path
+
+PolicyProfile = Literal["balanced", "strict_world_allowlist"]
+_VALID_POLICY_PROFILES: frozenset[str] = frozenset({"balanced", "strict_world_allowlist"})
+
+DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS: tuple[str, ...] = (
+    "world/*",
+    "world_nether/*",
+    "world_the_end/*",
+    "*/level.dat",
+    "*/region/*",
+    "*/entities/*",
+    "*/poi/*",
+    "*/playerdata/*",
+    "*/advancements/*",
+    "*/stats/*",
+    "*/data/*",
+    "*/DIM-1/*",
+    "*/DIM1/*",
+    "*/dimensions/*",
+    "usercache.json",
+    "usernamecache.json",
+)
 
 DEFAULT_RESTRICTED_PATTERNS: tuple[str, ...] = (
     "server.properties",
     "permissions.json",
+    "permissions.yml",
+    "help.yml",
     "ops.json",
     "whitelist.json",
     "banned-players.json",
@@ -36,12 +60,76 @@ DEFAULT_RESTRICTED_PATTERNS: tuple[str, ...] = (
     "*.bat",
     "*.cmd",
     "*.ps1",
+    # F-03 / NV-01: Script, datapack function, and dropper extensions blocked from Host upload.
+    "*.mcfunction",
+    "*.js",
+    "*.mjs",
+    "*.cjs",
+    "*.py",
+    "*.pyc",
+    "*.pyo",
+    "*.sk",
+    "*.dsc",
+    "*.zs",
+    "*.vbs",
+    "*.vbe",
+    "*.wsf",
+    "*.wsh",
+    "*.hta",
+    "*.scr",
+    "*.lnk",
+    "*.com",
+    "*.msi",
+    "*.reg",
+    "*.inf",
+    # F-03: Datapacks (root or inside any world/dimension directory).
+    "datapacks/*",
+    # F-03: Engine, Paper/Purpur/Pufferfish/Leaf/Gale, Forge/Fabric/NeoForge configs & mods.
     "fabric-server-launcher.properties",
     "spigot.yml",
     "bukkit.yml",
     "commands.yml",
     "purpur.yml",
-    "config/paper-world-defaults.yml",
+    "pufferfish.yml",
+    "leaf.yml",
+    "leaf_config/*",
+    "gale-*.yml",
+    "canvas*.yml",
+    "tuinity.yml",
+    "airplane.yml",
+    "paper-world.yml",
+    "paper-global.yml",
+    "config/*",
+    "defaultconfigs/*",
+    "serverconfig/*",
+    "kubejs/*",
+    "scripts/*",
+    "mods/*",
+    # F-03 / NV-01: Privilege, auth, scripting, and runtime-loader plugins + plugin configs.
+    "plugins/LuckPerms/*",
+    "plugins/PermissionsEx/*",
+    "plugins/GroupManager/*",
+    "plugins/UltraPermissions/*",
+    "plugins/Skript/*",
+    "plugins/Denizen/*",
+    "plugins/AuthMe/*",
+    "plugins/nLogin/*",
+    "plugins/LoginSecurity/*",
+    "plugins/FastLogin/*",
+    "plugins/OpenLogin/*",
+    "plugins/PlugMan/*",
+    "plugins/PlugManX/*",
+    "plugins/Spark/*",
+    "plugins/CommandPanels/*",
+    "plugins/ConditionalEvents/*",
+    "plugins/MyCommand/*",
+    "plugins/*/config.*",
+    "plugins/*/settings.*",
+    "plugins/*/permissions.*",
+    "plugins/*/commands.*",
+    "plugins/*/scripts/*",
+    "plugins/*/skripts/*",
+    "plugins/*/rules.*",
     "user_jvm_args.txt",
     "cache/*",
     ".env",
@@ -167,6 +255,10 @@ DEFAULT_ADMIN_BLOCKED_EXECUTABLE_PATTERNS: tuple[str, ...] = (
     "*.bat",
     "*.cmd",
     "*.ps1",
+    "*.vbs",
+    "*.hta",
+    "*.scr",
+    "*.lnk",
     "*.war",
     "*.class",
 )
@@ -300,6 +392,9 @@ def _matches_folded(
 _ADMIN_BLOCKED_COMPILED: tuple[tuple[str, ...], tuple[str, ...]] = _compile_folded_patterns(
     _ADMIN_BLOCKED_EXECUTABLES_FOLDED
 )
+_STRICT_WORLD_ALLOWLIST_COMPILED: tuple[tuple[str, ...], tuple[str, ...]] = (
+    _compile_folded_patterns(DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS)
+)
 
 
 def _prepare(rel_path: str) -> tuple[str, list[str]]:
@@ -317,6 +412,7 @@ class SyncPolicy:
     ignored: tuple[str, ...] = DEFAULT_IGNORED_PATTERNS
     user_safe: tuple[str, ...] = DEFAULT_USER_SAFE_PATTERNS
     host_credentials: tuple[str, ...] = DEFAULT_HOST_CREDENTIAL_PATTERNS
+    policy_profile: PolicyProfile = "balanced"
     _restricted_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
         init=False, repr=False, compare=False
     )
@@ -334,6 +430,11 @@ class SyncPolicy:
     )
 
     def __post_init__(self) -> None:
+        if self.policy_profile not in _VALID_POLICY_PROFILES:
+            raise ValueError(
+                f"Invalid policy_profile {self.policy_profile!r}; expected one of "
+                f"{sorted(_VALID_POLICY_PROFILES)}."
+            )
         restricted = _dedupe_patterns(self.restricted, field_name="restricted")
         readonly = _dedupe_patterns(self.readonly, field_name="readonly")
         ignored = _dedupe_patterns(self.ignored, field_name="ignored")
@@ -371,6 +472,20 @@ class SyncPolicy:
             ignored=self.ignored,
             user_safe=self.user_safe,
             host_credentials=self.host_credentials,
+            policy_profile=self.policy_profile,
+        )
+
+    def with_profile(self, profile: PolicyProfile) -> SyncPolicy:
+        """Return a new :class:`SyncPolicy` with ``policy_profile`` updated."""
+        if profile == self.policy_profile:
+            return self
+        return SyncPolicy(
+            restricted=self.restricted,
+            readonly=self.readonly,
+            ignored=self.ignored,
+            user_safe=self.user_safe,
+            host_credentials=self.host_credentials,
+            policy_profile=profile,
         )
 
     def is_meta(self, rel_path: str) -> bool:
@@ -427,6 +542,13 @@ class SyncPolicy:
             return False, f"File '{normalized}' is read-only and cannot be uploaded by client."
         if _matches_folded(folded, basename, self._ignored_folded):
             return False, f"File '{normalized}' is ignored by server policy."
+        if self.policy_profile == "strict_world_allowlist" and not _matches_folded(
+            folded, basename, _STRICT_WORLD_ALLOWLIST_COMPILED
+        ):
+            return (
+                False,
+                f"File '{normalized}' is outside strict_world_allowlist upload policy.",
+            )
         return True, None
 
     def can_admin_access(self, rel_path: str) -> tuple[bool, str | None]:
@@ -563,12 +685,27 @@ class SyncPolicy:
                     jar_pattern = stripped_jar.replace("\\", "/")
                 restricted = (*restricted, jar_pattern)
 
+        raw_profile = (
+            config.get("policy_profile")
+            if isinstance(config, Mapping)
+            else getattr(config, "policy_profile", None)
+        )
+        profile: PolicyProfile = "balanced"
+        if raw_profile is not None:
+            if not isinstance(raw_profile, str) or raw_profile not in _VALID_POLICY_PROFILES:
+                raise ValueError(
+                    f"Invalid policy_profile {raw_profile!r}; expected one of "
+                    f"{sorted(_VALID_POLICY_PROFILES)}."
+                )
+            profile = raw_profile  # type: ignore[assignment]
+
         return cls(
             restricted=restricted,
             readonly=_extract("readonly", DEFAULT_READONLY_PATTERNS),
             ignored=_extract("ignored", DEFAULT_IGNORED_PATTERNS),
             user_safe=_extract("user_safe", DEFAULT_USER_SAFE_PATTERNS),
             host_credentials=DEFAULT_HOST_CREDENTIAL_PATTERNS,
+            policy_profile=profile,
         )
 
 
@@ -628,8 +765,10 @@ __all__ = [
     "DEFAULT_IGNORED_PATTERNS",
     "DEFAULT_READONLY_PATTERNS",
     "DEFAULT_RESTRICTED_PATTERNS",
+    "DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS",
     "DEFAULT_SYNC_POLICY",
     "DEFAULT_USER_SAFE_PATTERNS",
     "DistributionPolicy",
+    "PolicyProfile",
     "SyncPolicy",
 ]

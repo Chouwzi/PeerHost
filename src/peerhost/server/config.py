@@ -150,13 +150,14 @@ def _extract_start_command_jars(start_command: str | None) -> list[str]:
 
 def build_world_sync_policy(settings: ServerSettings) -> SyncPolicy:
     """Derive the active ``WorldStore`` :class:`SyncPolicy` with dynamic JAR restrictions."""
+    policy = DEFAULT_SYNC_POLICY.with_profile(settings.policy_profile)
     extra_restricted: list[str] = []
     if settings.server_jar and settings.server_jar.strip():
         extra_restricted.append(settings.server_jar.strip())
     extra_restricted.extend(_extract_start_command_jars(settings.start_command))
     if not extra_restricted:
-        return DEFAULT_SYNC_POLICY
-    return DEFAULT_SYNC_POLICY.with_extra_restricted(extra_restricted)
+        return policy
+    return policy.with_extra_restricted(extra_restricted)
 
 
 def _paths_overlap(left: Path, right: Path) -> bool:
@@ -185,6 +186,7 @@ class ServerSettings(BaseSettings):
     token_ttl_seconds: int = Field(default=DEFAULT_TOKEN_TTL_SECONDS, ge=1)
     admin_session_ttl_seconds: int = Field(default=DEFAULT_ADMIN_SESSION_TTL_SECONDS, ge=1)
     admin_audit_max_rows: int = Field(default=DEFAULT_ADMIN_AUDIT_MAX_ROWS, ge=1)
+    policy_profile: Literal["balanced", "strict_world_allowlist"] = Field(default="balanced")
 
     # --- Session Lease & Limits ---
     heartbeat_interval: int = Field(default=10, ge=1)
@@ -577,6 +579,7 @@ class ServerSettings(BaseSettings):
             snapshot_interval_seconds=self.snapshot_interval_seconds,
             ws_heartbeat_interval=self.ws_heartbeat_interval,
             ws_lease_timeout=self.ws_lease_timeout,
+            policy_profile=policy.policy_profile,
         )
 
     def to_mutable_admin_dict(self) -> dict[str, Any]:

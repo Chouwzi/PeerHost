@@ -934,3 +934,152 @@ class TestTask3IntegrityAutoGcAndColdClone:
                 spec,
                 max_file_bytes=64 * 1024 * 1024,
             )
+
+
+class TestTask4PolicyAndProtectedDeleteRevert:
+    """Task 4 (Wave 2): Hardened SyncPolicy (F-03, NV-01) and Protected Delete Revert (F-21)."""
+
+    def test_f03_nv01_balanced_policy_blocks_all_escalation_and_rce_vectors(self) -> None:
+        from peerhost.shared.policy import DEFAULT_SYNC_POLICY
+
+        must_block = [
+            "world/datapacks/evil.zip",
+            "world/datapacks/backdoor/data/x/functions/tick.mcfunction",
+            "world_nether/datapacks/evil/pack.mcmeta",
+            "datapacks/root_pack.zip",
+            "permissions.yml",
+            "world/paper-world.yml",
+            "world_nether/paper-world.yml",
+            "pufferfish.yml",
+            "leaf.yml",
+            "gale-global.yml",
+            "gale-world-defaults.yml",
+            "config/paper-global.yml",
+            "config/custom-mod.toml",
+            "defaultconfigs/mod-server.toml",
+            "world/serverconfig/forge-server.toml",
+            "serverconfig/neoforge-server.toml",
+            "kubejs/server_scripts/op_me.js",
+            "scripts/crafttweaker.zs",
+            "mods/backdoor.jar",
+            "mods/mymod/config.json",
+            "plugins/LuckPerms/yaml-storage/users/attacker.yml",
+            "plugins/Skript/scripts/backdoor.sk",
+            "plugins/Denizen/scripts/backdoor.dsc",
+            "plugins/AuthMe/config.yml",
+            "plugins/PlugManX/config.yml",
+            "plugins/Essentials/config.yml",
+            "plugins/MyPlugin/settings.yml",
+            "world/data/backdoor.mcfunction",
+            "world/dropper.js",
+            "world/dropper.py",
+            "world/dropper.sk",
+            "world/dropper.dsc",
+            "world/dropper.zs",
+            "world/dropper.vbs",
+            "world/dropper.hta",
+            "world/dropper.scr",
+            "world/dropper.lnk",
+        ]
+        for path in must_block:
+            allowed, reason = DEFAULT_SYNC_POLICY.can_upload(path)
+            assert allowed is False, f"Expected balanced policy to block {path!r}"
+            assert reason
+
+        # Balanced profile must still permit legitimate world saves and stateful plugin userdata.
+        must_allow = [
+            "world/level.dat",
+            "world/region/r.0.0.mca",
+            "world/entities/r.0.0.mca",
+            "world/playerdata/550e8400-e29b-41d4-a716-446655440000.dat",
+            "world_nether/DIM-1/region/r.0.0.mca",
+            "plugins/Essentials/userdata/550e8400-e29b-41d4-a716-446655440000.yml",
+            "plugins/myplugin/data.json",
+        ]
+        for path in must_allow:
+            allowed, reason = DEFAULT_SYNC_POLICY.can_upload(path)
+            assert allowed is True, f"Expected balanced policy to allow {path!r}, got {reason}"
+
+        # Restricted files must still remain downloadable in manifests (Admin -> Host).
+        assert DEFAULT_SYNC_POLICY.should_include_in_manifest("world/datapacks/official.zip")
+        assert DEFAULT_SYNC_POLICY.should_include_in_manifest("plugins/Essentials/config.yml")
+        assert DEFAULT_SYNC_POLICY.should_include_in_manifest("permissions.yml")
+
+    def test_f03_strict_world_allowlist_profile_blocks_non_world_paths_and_propagates(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.config import build_world_sync_policy
+        from peerhost.shared.policy import SyncPolicy
+
+        strict = SyncPolicy(policy_profile="strict_world_allowlist")
+        assert strict.can_upload("world/level.dat")[0] is True
+        assert strict.can_upload("world/region/r.0.0.mca")[0] is True
+        assert strict.can_upload("world_nether/DIM-1/region/r.0.0.mca")[0] is True
+        assert strict.can_upload("world/datapacks/evil.zip")[0] is False
+        assert strict.can_upload("world/paper-world.yml")[0] is False
+        assert strict.can_upload("plugins/Essentials/userdata/u.yml")[0] is False
+        assert strict.can_upload("custom_root.txt")[0] is False
+
+        # Propagates through ServerSettings -> /world/config -> SyncPolicy.from_server_config.
+        settings = _server_settings(tmp_path, policy_profile="strict_world_allowlist")
+        srv_policy = build_world_sync_policy(settings)
+        assert srv_policy.policy_profile == "strict_world_allowlist"
+        cfg = settings.to_sync_config(srv_policy)
+        assert cfg.policy_profile == "strict_world_allowlist"
+        client_policy = SyncPolicy.from_server_config(cfg)
+        assert client_policy.policy_profile == "strict_world_allowlist"
+        assert client_policy.can_upload("plugins/Essentials/userdata/u.yml")[0] is False
+        assert client_policy.can_upload("world/level.dat")[0] is True
+
+    async def test_f21_deleted_protected_file_triggers_revert_and_no_remote_delete(
+        self, tmp_path: Path, monkeypatch: Any
+    ) -> None:
+        import asyncio
+        import time
+
+        from watchfiles import Change
+
+        import peerhost.client.sync as sync_mod
+        from peerhost.client.sync import SyncEngine
+
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir(parents=True)
+        ops_path = watch_dir / "ops.json"
+        ops_path.write_bytes(b"[]")
+
+        coord = _DualStoreFakeCoordinator(
+            manifest_files={"ops.json": b'[{"name":"Admin"}]'},
+            snapshot_files={},
+        )
+        engine = SyncEngine(coord, watch_dir, retry_base_delay_seconds=0.0)
+        engine.update_policy(coord.world_config)
+
+        # Watch filter MUST allow deleted protected files through so handler can revert them.
+        flt = engine._build_watch_filter()  # noqa: SLF001
+        assert flt(Change.deleted, str(ops_path)) is True
+
+        # Deleting ops.json locally must trigger revert back to authoritative server bytes.
+        ops_path.unlink()
+        stop_event = asyncio.Event()
+
+        async def _fake_awatch(*_paths: Any, **kwargs: Any) -> AsyncIterator[set[Any]]:
+            wf = kwargs["watch_filter"]
+            ev = (Change.deleted, str(ops_path))
+            if wf(*ev):
+                yield {ev}
+            await stop_event.wait()
+
+        monkeypatch.setattr(sync_mod, "awatch", _fake_awatch)
+        task = asyncio.create_task(engine.watch_and_sync("tok", stop_event))
+        try:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (
+                not ops_path.exists() or ops_path.read_bytes() != b'[{"name":"Admin"}]'
+            ):
+                await asyncio.sleep(0.01)
+            assert ops_path.exists()
+            assert ops_path.read_bytes() == b'[{"name":"Admin"}]'
+        finally:
+            stop_event.set()
+            await asyncio.wait_for(task, timeout=2.0)
+

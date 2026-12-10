@@ -960,10 +960,10 @@ class TestSyncEngineBugFixes:
         assert flt(Change.modified, str(watch_dir / "session.lock")) is False
         assert flt(Change.modified, str(watch_dir / "server.properties")) is True
         assert flt(Change.added, str(watch_dir / "server.properties")) is True
-        assert flt(Change.deleted, str(watch_dir / "server.properties")) is False
+        assert flt(Change.deleted, str(watch_dir / "server.properties")) is True
         assert flt(Change.modified, str(watch_dir / "libraries" / "core.jar")) is True
         assert flt(Change.added, str(watch_dir / "libraries" / "core.jar")) is True
-        assert flt(Change.deleted, str(watch_dir / "libraries" / "core.jar")) is False
+        assert flt(Change.deleted, str(watch_dir / "libraries" / "core.jar")) is True
         assert flt(Change.modified, str(watch_dir / "rathole.toml")) is False
         assert flt(Change.modified, str(watch_dir / "meta" / "snapshots.db")) is False
         assert flt(Change.modified, str(sym)) is False
@@ -3585,8 +3585,9 @@ class TestDifferentialReviewClientSyncAppFixes:
                 await asyncio.sleep(0.01)
             assert props.read_bytes() == b"authoritative-props"
             assert jar.read_bytes() == b"authoritative-jar"
-            assert filtered_out == [(Change.deleted, str(props))]
+            assert filtered_out == []
             assert coord.upload_calls == []
+            assert coord.delete_calls == []
         finally:
             stop_event.set()
             await asyncio.wait_for(watcher, timeout=2.0)

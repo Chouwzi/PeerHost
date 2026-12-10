@@ -233,6 +233,7 @@ class WorldSyncConfigResponse(BaseModel):
     snapshot_interval_seconds: int = Field(default=60, ge=1)
     ws_heartbeat_interval: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     ws_lease_timeout: float = Field(default=5.0, gt=0.0, allow_inf_nan=False)
+    policy_profile: Literal["balanced", "strict_world_allowlist"] = "balanced"
 
 
 class ClientManifestFileEntry(BaseModel):

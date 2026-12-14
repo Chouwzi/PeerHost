@@ -370,6 +370,49 @@ class ClientSettings(BaseSettings):
         description="Protected void dummy world name kept loaded during hot_paper standby.",
     )
 
+    # --- Structured local JSONL logging & remote error diagnostics ---
+    log_dir: Path = Field(
+        default=Path("logs"),
+        description="Local directory for rotated JSONL logs, crash reports, and diagnostic zips.",
+    )
+    log_file_enabled: bool = Field(
+        default=True,
+        description="Write structured redacted JSONL logs to log_dir/client.jsonl.",
+    )
+    log_file_max_bytes: int = Field(
+        default=5 * 1024 * 1024,
+        ge=4096,
+        le=100 * 1024 * 1024,
+        description="Maximum size in bytes per rotated client.jsonl file (default 5 MiB).",
+    )
+    log_file_backup_count: int = Field(
+        default=5,
+        ge=0,
+        le=20,
+        description="Number of rotated client.jsonl backup files retained locally.",
+    )
+    remote_log_enabled: bool = Field(
+        default=True,
+        description="Ship WARNING+ errors and crash reports to POST /world/client-logs.",
+    )
+    remote_log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
+        default="WARNING",
+        description="Minimum log level shipped remotely to Coordinator.",
+    )
+    remote_log_flush_interval: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=300.0,
+        allow_inf_nan=False,
+        description="Seconds between automatic remote diagnostic log batch flushes.",
+    )
+    remote_log_batch_size: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description="Maximum log entries shipped per POST /world/client-logs batch.",
+    )
+
     @field_validator("host_id", mode="before")
     @classmethod
     def _normalize_host_id(cls, value: Any) -> str:
@@ -447,6 +490,14 @@ class ClientSettings(BaseSettings):
             return value.strip().lower()
         return value
 
+    @field_validator("remote_log_level", mode="before")
+    @classmethod
+    def _normalize_remote_log_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip().upper()
+            return "WARNING" if cleaned == "WARN" else cleaned
+        return value
+
     @field_validator("rcon_host", "tunnel_server_addr", mode="before")
     @classmethod
     def _validate_network_endpoint_str(cls, value: Any) -> str:
@@ -493,6 +544,16 @@ class ClientSettings(BaseSettings):
         resolved_watch = _resolve_rel(self.watch_dir)
         _validate_safe_watch_dir(resolved_watch)
 
+        resolved_log = _resolve_rel(self.log_dir)
+        if (
+            resolved_log == resolved_watch
+            or resolved_log.is_relative_to(resolved_watch)
+            or resolved_watch.is_relative_to(resolved_log)
+        ):
+            raise ValueError(
+                f"log_dir must be strictly disjoint from watch_dir (got {resolved_log})."
+            )
+
         runtime_explicit = (
             "runtime_dir" in self.model_fields_set or "PEERHOST_RUNTIME_DIR" in os.environ
         )
@@ -506,6 +567,7 @@ class ClientSettings(BaseSettings):
         object.__setattr__(self, "base_dir", resolved_base)
         object.__setattr__(self, "watch_dir", resolved_watch)
         object.__setattr__(self, "cache_dir", _resolve_rel(self.cache_dir))
+        object.__setattr__(self, "log_dir", resolved_log)
         object.__setattr__(self, "runtime_dir", resolved_runtime)
         if self.tunnel_config_file is not None:
             object.__setattr__(
@@ -544,6 +606,16 @@ class ClientSettings(BaseSettings):
     def process_state_file(self) -> Path:
         """Path where managed child process PIDs and creation times are tracked."""
         return self.cache_dir / "processes.json"
+
+    @property
+    def log_file(self) -> Path:
+        """Path to the primary rotated JSONL client log file."""
+        return self.log_dir / "client.jsonl"
+
+    @property
+    def pending_logs_file(self) -> Path:
+        """Path to the bounded offline disk spool for unsent remote log batches."""
+        return self.cache_dir / "pending_logs.jsonl"
 
     @classmethod
     def load(

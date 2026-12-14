@@ -65,9 +65,11 @@ from peerhost.shared.protocol import (
     EPOCH_HEADER,
     FILE_HASH_HEADER,
     NODE_ID_HEADER,
+    REQUEST_ID_HEADER,
     ROUTE_WORLD_BLOBS_BATCH,
     ROUTE_WORLD_BLOBS_FETCH,
     ROUTE_WORLD_BLOBS_MISSING,
+    ROUTE_WORLD_CLIENT_LOGS,
     ROUTE_WORLD_CONFIG,
     ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
@@ -79,6 +81,8 @@ from peerhost.shared.protocol import (
     BlobsFetchRequest,
     BlobsMissingRequest,
     BlobsMissingResponse,
+    ClientLogBatchRequest,
+    ClientLogBatchResponse,
     FileUploadResponse,
     HandoffRequest,
     HandoffStateResponse,
@@ -119,9 +123,16 @@ class SseEvent:
 class CoordinatorError(Exception):
     """Base domain error raised when communicating with the Coordinator Server."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        request_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.request_id = request_id
 
 
 class IntegrityError(CoordinatorError):
@@ -153,8 +164,9 @@ class EpochStaleError(ConflictError):
         *,
         status_code: int | None = 409,
         current_epoch: int = 0,
+        request_id: str | None = None,
     ) -> None:
-        super().__init__(message, status_code=status_code)
+        super().__init__(message, status_code=status_code, request_id=request_id)
         self.current_epoch = current_epoch
 
 
@@ -171,8 +183,9 @@ class RateLimitedError(CoordinatorError):
         *,
         status_code: int | None = 429,
         retry_after: float | None = None,
+        request_id: str | None = None,
     ) -> None:
-        super().__init__(message, status_code=status_code)
+        super().__init__(message, status_code=status_code, request_id=request_id)
         self.retry_after = retry_after
 
 
@@ -594,35 +607,51 @@ def _extract_epoch_stale(response: httpx.Response) -> int | None:
     return raw_epoch
 
 
+def _extract_request_id(headers: httpx.Headers) -> str | None:
+    """Extract a bounded, control-char-free ``X-Request-ID`` header if present."""
+    raw = headers.get(REQUEST_ID_HEADER)
+    if not raw:
+        return None
+    cleaned = sanitize_terminal_text(raw, allow_newlines=False).strip()
+    if not cleaned:
+        return None
+    return cleaned[:64]
+
+
 def _raise_for_status(response: httpx.Response, *, action: str) -> None:
     """Map non-success HTTP status codes explicitly to domain exceptions."""
     code = response.status_code
     detail = _extract_error_detail(response)
+    req_id = _extract_request_id(response.headers)
     message = f"{action} failed (HTTP {code}): {detail}"
 
     if code == 400:
-        raise IntegrityError(message, status_code=code)
+        raise IntegrityError(message, status_code=code, request_id=req_id)
     if code == 401:
-        raise UnauthorizedError(message, status_code=code)
+        raise UnauthorizedError(message, status_code=code, request_id=req_id)
     if code == 403:
-        raise ForbiddenError(message, status_code=code)
+        raise ForbiddenError(message, status_code=code, request_id=req_id)
     if code == 404:
-        raise NotFoundError(message, status_code=code)
+        raise NotFoundError(message, status_code=code, request_id=req_id)
     if code == 408:
-        raise NetworkError(message, status_code=code)
+        raise NetworkError(message, status_code=code, request_id=req_id)
     if code == 409:
         stale_epoch = _extract_epoch_stale(response)
         if stale_epoch is not None:
-            raise EpochStaleError(message, status_code=code, current_epoch=stale_epoch)
-        raise ConflictError(message, status_code=code)
+            raise EpochStaleError(
+                message, status_code=code, current_epoch=stale_epoch, request_id=req_id
+            )
+        raise ConflictError(message, status_code=code, request_id=req_id)
     if code == 413:
-        raise PayloadTooLargeError(message, status_code=code)
+        raise PayloadTooLargeError(message, status_code=code, request_id=req_id)
     if code == 429:
         retry_after = _parse_retry_after(response.headers.get("retry-after"))
-        raise RateLimitedError(message, status_code=code, retry_after=retry_after)
+        raise RateLimitedError(
+            message, status_code=code, retry_after=retry_after, request_id=req_id
+        )
     if 500 <= code <= 599:
-        raise ServerError(message, status_code=code)
-    raise CoordinatorError(message, status_code=code)
+        raise ServerError(message, status_code=code, request_id=req_id)
+    raise CoordinatorError(message, status_code=code, request_id=req_id)
 
 
 def _raise_zstd_limit_error(*, ratio_cap: int, size_cap: int, wire_len: int) -> None:
@@ -741,12 +770,14 @@ def _parse_json_model(
     *,
     action: str,
 ) -> _ModelT:
+    req_id = _extract_request_id(response.headers)
     try:
         data = response.json()
     except ValueError as exc:
         raise CoordinatorError(
             f"{action} returned invalid JSON (HTTP {response.status_code}).",
             status_code=response.status_code,
+            request_id=req_id,
         ) from exc
 
     validator = getattr(model_cls, "model_validate", None)
@@ -758,6 +789,7 @@ def _parse_json_model(
         raise CoordinatorError(
             f"{action} returned an unexpected response schema.",
             status_code=response.status_code,
+            request_id=req_id,
         ) from exc
     return validated
 
@@ -920,6 +952,7 @@ class HttpxCoordinatorAdapter:
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._http2_active: bool = False
+        self._last_request_id: str | None = None
 
     @classmethod
     def from_settings(
@@ -959,9 +992,19 @@ class HttpxCoordinatorAdapter:
         return self._http2_active
 
     @property
+    def last_request_id(self) -> str | None:
+        """Most recent ``X-Request-ID`` received from the Coordinator Server."""
+        return self._last_request_id
+
+    @property
     def limits(self) -> httpx.Limits:
         """Configured pooled connection and keepalive limits."""
         return self._limits
+
+    def _record_request_id(self, headers: httpx.Headers) -> None:
+        req_id = _extract_request_id(headers)
+        if req_id is not None:
+            self._last_request_id = req_id
 
     def _should_enable_http2(self) -> bool:
         if not self._use_http2 or self._transport is not None:
@@ -1037,6 +1080,7 @@ class HttpxCoordinatorAdapter:
         content: bytes | AsyncIterator[bytes] | None = None,
         timeout: httpx.Timeout | None = None,
         max_response_bytes: int = _DEFAULT_MAX_CONTROL_RESPONSE_BYTES,
+        track_request_id: bool = True,
     ) -> httpx.Response:
         client = await self._ensure_client()
         try:
@@ -1048,6 +1092,8 @@ class HttpxCoordinatorAdapter:
                 content=content,
                 timeout=timeout or self._request_timeout,
             ) as response:
+                if track_request_id:
+                    self._record_request_id(response.headers)
                 safe_headers = _copy_decoded_headers(response.headers)
                 if response.status_code not in expected_statuses:
                     err_body = await _read_bounded_bytes(
@@ -1112,6 +1158,7 @@ class HttpxCoordinatorAdapter:
                 headers=headers,
                 timeout=self._transfer_timeout,
             ) as response:
+                self._record_request_id(response.headers)
                 if response.status_code != 200:
                     err_body = await _read_bounded_bytes(
                         response,
@@ -1556,6 +1603,7 @@ class HttpxCoordinatorAdapter:
                 headers=headers,
                 timeout=self._sse_timeout,
             ) as response:
+                self._record_request_id(response.headers)
                 if response.status_code != 200:
                     err_body = await _read_bounded_bytes(
                         response,
@@ -1619,6 +1667,28 @@ class HttpxCoordinatorAdapter:
             raise
         except httpx.HTTPError as exc:
             raise NetworkError(f"{action} network error: {type(exc).__name__}") from exc
+
+    async def send_client_logs(
+        self,
+        batch: ClientLogBatchRequest,
+        *,
+        token: str | None = None,
+    ) -> ClientLogBatchResponse:
+        """Ship a redacted client diagnostic/error log batch to ``POST /world/client-logs``."""
+        headers: dict[str, str] | None = None
+        if token:
+            headers = self._auth_headers(token)
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_CLIENT_LOGS,
+            action="Send client logs",
+            expected_statuses=(200, 202),
+            headers=headers,
+            json_body=batch.model_dump(mode="json", exclude_none=True),
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=5.0),
+            track_request_id=False,
+        )
+        return _parse_json_model(response, ClientLogBatchResponse, action="Send client logs")
 
 
 __all__ = [

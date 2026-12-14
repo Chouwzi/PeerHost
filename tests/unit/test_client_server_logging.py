@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import stat
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -557,5 +559,297 @@ class TestTask3ServerClientLogsAndRequestId:
             # 7. Client logs MUST NOT pollute meta/audit.db!
             audit_rows, _ = app.state.audit_log.query(limit=50)
             assert all(row.action != "client_log" for row in audit_rows)
+
+
+class TestTask4ClientDiagnosticsAndApiClient:
+    """Task 4: ClientSettings, HttpxCoordinatorAdapter correlation & ClientDiagnostics."""
+
+    def test_client_settings_logging_defaults_and_rejects_log_dir_inside_watch_dir(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.client.config import ClientSettings
+
+        cfg = ClientSettings(
+            server_url="https://coord.example.com",
+            base_dir=tmp_path,
+        )
+        assert cfg.log_dir == (tmp_path / "logs").resolve()
+        assert cfg.log_file == cfg.log_dir / "client.jsonl"
+        assert cfg.pending_logs_file == cfg.cache_dir / "pending_logs.jsonl"
+        assert cfg.log_file_enabled is True
+        assert cfg.remote_log_enabled is True
+        assert cfg.remote_log_level == "WARNING"
+        assert cfg.remote_log_flush_interval == 5.0
+        assert cfg.remote_log_batch_size == 25
+
+        with pytest.raises(ValueError, match="watch_dir"):
+            ClientSettings(
+                server_url="https://coord.example.com",
+                base_dir=tmp_path,
+                log_dir=tmp_path / "world" / "logs",
+            )
+
+    def test_api_client_captures_request_id_and_sends_client_logs(self, tmp_path: Path) -> None:
+        import asyncio
+
+        import httpx
+
+        from peerhost.client.api_client import HttpxCoordinatorAdapter, ServerError
+
+        captured_bodies: list[dict[str, Any]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/world/session":
+                return httpx.Response(
+                    500,
+                    json={"detail": "boom"},
+                    headers={REQUEST_ID_HEADER: "abc12345def67890"},
+                )
+            if request.url.path == ROUTE_WORLD_CLIENT_LOGS:
+                captured_bodies.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(
+                    202,
+                    json={"accepted": 1, "dropped": 0},
+                    headers={REQUEST_ID_HEADER: "ship-req-should-not-overwrite"},
+                )
+            return httpx.Response(404, json={"detail": "not found"})
+
+        async def _run() -> None:
+            adapter = HttpxCoordinatorAdapter(
+                "https://coord.example.com",
+                api_key="phk_alice.secret123",
+                node_id="alice",
+                transport=httpx.MockTransport(_handler),
+            )
+            async with adapter:
+                with pytest.raises(ServerError) as exc_info:
+                    await adapter.get_session_status()
+                assert exc_info.value.request_id == "abc12345def67890"
+                assert adapter.last_request_id == "abc12345def67890"
+
+                batch = ClientLogBatchRequest(
+                    host_id="alice",
+                    session_id="sess-1",
+                    entries=[
+                        ClientLogEntryIn(
+                            ts="2026-12-13T12:00:00Z",
+                            level="ERROR",
+                            logger="peerhost.client.sync",
+                            message="Sync failed",
+                            session_id="sess-1",
+                            request_id="abc12345def67890",
+                        )
+                    ],
+                )
+                resp = await adapter.send_client_logs(batch)
+                assert resp.accepted == 1
+                # send_client_logs MUST NOT overwrite last_request_id from actual API calls.
+                assert adapter.last_request_id == "abc12345def67890"
+
+        asyncio.run(_run())
+        assert len(captured_bodies) == 1
+        assert captured_bodies[0]["entries"][0]["request_id"] == "abc12345def67890"
+
+    def test_client_diagnostics_local_jsonl_breadcrumbs_anti_recursion_spool_and_bundle(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+        import zipfile
+
+        from peerhost.client.api_client import NetworkError, ServerError
+        from peerhost.client.config import ClientSettings
+        from peerhost.client.diagnostics import ClientDiagnostics
+
+        cfg = ClientSettings(
+            server_url="https://coord.example.com",
+            api_key="phk_alice.super_secret_key",
+            rcon_password="rcon_ultra_secret_pw",
+            host_id="alice-pc",
+            base_dir=tmp_path,
+            remote_log_level="WARNING",
+        )
+        # Create a fake Minecraft latest.log to ensure zip bundle redacts & includes it.
+        mc_logs_dir = cfg.watch_dir / "logs"
+        mc_logs_dir.mkdir(parents=True, exist_ok=True)
+        (mc_logs_dir / "latest.log").write_text(
+            "[12:00:00] Starting MC server with Bearer mc_leak_token\n",
+            encoding="utf-8",
+        )
+
+        shipped: list[ClientLogBatchRequest] = []
+        fail_first = {"should_fail": True}
+
+        async def _fake_ship(
+            batch: ClientLogBatchRequest, _token: str | None
+        ) -> ClientLogBatchResponse:
+            if fail_first["should_fail"]:
+                fail_first["should_fail"] = False
+                raise NetworkError("Coordinator offline")
+            shipped.append(batch)
+            return ClientLogBatchResponse(accepted=len(batch.entries), dropped=0)
+
+        diag = ClientDiagnostics(
+            cfg,
+            ship_fn=_fake_ship,
+            get_state=lambda: {
+                "state": "HOST",
+                "epoch": 4,
+                "rev": 12,
+                "request_id": "req-state-9999",
+            },
+        )
+        test_logger = logging.getLogger("peerhost.client.test_diag")
+        test_logger.setLevel(logging.DEBUG)
+        test_logger.propagate = False
+        test_logger.addHandler(diag.handler)
+
+        shipper_logger = logging.getLogger("peerhost.client.diagnostics.shipper")
+        shipper_logger.setLevel(logging.DEBUG)
+        shipper_logger.propagate = False
+        shipper_logger.addHandler(diag.handler)
+
+        try:
+            # 1. DEBUG & INFO go to local JSONL + breadcrumbs, NOT to remote queue.
+            test_logger.debug("Preparing sync pass")
+            test_logger.info("Connecting to https://user:pw123@coord.example.com")
+            assert diag.pending_remote_count == 0
+
+            # 2. ERROR with CoordinatorError(request_id=...) goes to remote queue with breadcrumbs.
+            try:
+                raise ServerError("500 internal", status_code=500, request_id="req-exc-1122")
+            except ServerError:
+                test_logger.exception("Commit failed with Bearer topsecret_jwt")
+
+            assert diag.pending_remote_count == 1
+
+            # 3. Anti-recursion: shipper errors or skip_remote_log MUST NOT enqueue remotely!
+            shipper_logger.error("Failed to POST /world/client-logs")
+            test_logger.error("Skipped remote error", extra={"skip_remote_log": True})
+            assert diag.pending_remote_count == 1
+
+            # 4. First flush fails (NetworkError) -> persists to offline spool!
+            async def _test_spool_and_retry() -> None:
+                sent1 = await diag.flush_once()
+                assert sent1 == 0
+                assert cfg.pending_logs_file.is_file()
+                if os.name == "posix":
+                    assert stat.S_IMODE(cfg.pending_logs_file.stat().st_mode) == 0o600
+
+                # Second flush (after connectivity returns) succeeds and clears spool!
+                sent2 = await diag.flush_once(force=True)
+                assert sent2 == 1
+                assert not cfg.pending_logs_file.exists()
+
+            asyncio.run(_test_spool_and_retry())
+
+            assert len(shipped) == 1
+            entry = shipped[0].entries[0]
+            assert entry.level == "ERROR"
+            assert entry.request_id == "req-exc-1122"
+            assert entry.state == "HOST"
+            assert entry.epoch == 4
+            assert entry.rev == 12
+            assert "topsecret_jwt" not in entry.message
+            assert "Bearer [REDACTED]" in entry.message
+            assert len(entry.breadcrumbs) >= 2
+            assert all("pw123" not in json.dumps(bc) for bc in entry.breadcrumbs)
+
+            # 5. Crash hook writes redacted crash-*.json, enqueues CRITICAL & restores hook.
+            orig_sys_hook = sys.excepthook
+            orig_thread_hook = threading.excepthook
+            diag.install_exception_hooks(chain_original=False)
+            assert sys.excepthook is not orig_sys_hook
+            try:
+                raise RuntimeError("Unhandled boom with phk_alice.crashsecret")
+            except RuntimeError as exc:
+                sys.excepthook(type(exc), exc, exc.__traceback__)
+            diag.uninstall_exception_hooks()
+            assert sys.excepthook is orig_sys_hook
+            assert threading.excepthook is orig_thread_hook
+
+            crash_files = list(cfg.log_dir.glob("crash-*.json"))
+            assert len(crash_files) == 1
+            crash_text = crash_files[0].read_text(encoding="utf-8")
+            assert "crashsecret" not in crash_text
+            assert "phk_alice.[REDACTED]" in crash_text
+            assert diag.pending_remote_count == 1
+
+            # 6. Export redacted diagnostic .zip bundle with zero leaked secrets!
+            bundle_path = diag.export_diagnostic_bundle()
+            assert bundle_path.is_file()
+            with zipfile.ZipFile(bundle_path, "r") as zf:
+                names = set(zf.namelist())
+                assert "summary.json" in names
+                assert any(n.startswith("crash-") and n.endswith(".json") for n in names)
+                assert "minecraft_latest.log" in names
+                summary_raw = zf.read("summary.json").decode("utf-8")
+                mc_raw = zf.read("minecraft_latest.log").decode("utf-8")
+                assert "super_secret_key" not in summary_raw
+                assert "rcon_ultra_secret_pw" not in summary_raw
+                assert "mc_leak_token" not in mc_raw
+        finally:
+            test_logger.removeHandler(diag.handler)
+            shipper_logger.removeHandler(diag.handler)
+            diag.close()
+
+        # Local JSONL captured DEBUG + INFO + ERROR, fully redacted!
+        assert cfg.log_file.is_file()
+        local_text = cfg.log_file.read_text(encoding="utf-8")
+        assert "Preparing sync pass" in local_text
+        assert "pw123" not in local_text
+        assert "topsecret_jwt" not in local_text
+
+    def test_diagnostics_asyncio_hook_and_spool_symlink_refusal(self, tmp_path: Path) -> None:
+        import asyncio
+
+        from peerhost.client.api_client import NetworkError
+        from peerhost.client.config import ClientSettings
+        from peerhost.client.diagnostics import ClientDiagnostics
+
+        cfg = ClientSettings(
+            server_url="https://coord.example.com",
+            host_id="bob-pc",
+            base_dir=tmp_path,
+        )
+        cfg.cache_dir.mkdir(parents=True, exist_ok=True)
+        outside = tmp_path / "outside_victim.txt"
+        outside.write_text("KEEP_ME", encoding="utf-8")
+        if os.name == "posix":
+            os.symlink(outside, cfg.pending_logs_file)
+
+        async def _always_offline(
+            _batch: ClientLogBatchRequest, _token: str | None
+        ) -> ClientLogBatchResponse:
+            raise NetworkError("offline")
+
+        diag = ClientDiagnostics(cfg, ship_fn=_always_offline)
+        try:
+
+            async def _exercise_loop() -> None:
+                loop = asyncio.get_running_loop()
+                orig = loop.get_exception_handler()
+                diag.install_asyncio_exception_handler(loop, chain_original=False)
+                loop.call_exception_handler(
+                    {
+                        "message": "Unhandled task exception",
+                        "exception": ValueError("Async crash Bearer async_secret_xyz"),
+                    }
+                )
+                diag.uninstall_exception_hooks()
+                assert loop.get_exception_handler() is orig
+                # Attempt flush (fails -> tries to write spool -> MUST refuse symlink!)
+                await diag.flush_once(force=True)
+
+            asyncio.run(_exercise_loop())
+            assert outside.read_text(encoding="utf-8") == "KEEP_ME"
+            crash_files = list(cfg.log_dir.glob("crash-*.json"))
+            assert len(crash_files) == 1
+            crash_text = crash_files[0].read_text(encoding="utf-8")
+            assert "async_secret_xyz" not in crash_text
+            assert "Bearer [REDACTED]" in crash_text
+        finally:
+            diag.close()
+
+
 
 

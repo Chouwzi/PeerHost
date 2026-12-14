@@ -216,3 +216,139 @@ class TestTask1SharedLoggingAndProtocol:
                 session_id="s1",
                 extra_field="nope",  # type: ignore[call-arg]
             )
+
+
+class TestTask2ClientLogStore:
+    """Task 2: SQLite WAL ClientLogStore ring buffer, server re-redaction, query & export."""
+
+    def test_lazy_init_redaction_ring_trim_and_filtering(self, tmp_path: Path) -> None:
+        from peerhost.server.client_logs import ClientLogStore
+        from peerhost.server.event_bus import EventBus
+
+        db_path = tmp_path / "meta" / "client_logs.db"
+        bus = EventBus()
+        published: list[tuple[str, dict[str, Any], str]] = []
+        orig_pub = bus.publish
+
+        def _capture(
+            event: str,
+            data: Any,
+            *,
+            channel: Any = "world",
+            priority_peer_id: str | None = None,
+        ) -> int:
+            published.append((event, dict(data), str(channel)))
+            return orig_pub(event, data, channel=channel, priority_peer_id=priority_peer_id)
+
+        bus.publish = _capture  # type: ignore[method-assign]
+
+        store = ClientLogStore(db_path, max_rows=5, event_bus=bus)
+        # Lazy init: zero filesystem I/O on construction.
+        assert not db_path.exists()
+
+        try:
+            batch1 = ClientLogBatchRequest(
+                host_id="alice",
+                session_id="sess-a",
+                client_version="3.0.0",
+                os_info="Linux",
+                python_version="3.12",
+                entries=[
+                    ClientLogEntryIn(
+                        ts="2026-12-13T12:00:00Z",
+                        level="WARNING",
+                        logger="peerhost.client.sync",
+                        message="Warn with Bearer secret_jwt_xyz and phk_alice.secret999",
+                        session_id="sess-a",
+                        request_id="req-111",
+                        context={"api_key": "must-scrub", "path": "world/level.dat"},
+                        breadcrumbs=[
+                            {"ts": "t1", "level": "DEBUG", "message": "password=topsecret"}
+                        ],
+                    ),
+                    ClientLogEntryIn(
+                        ts="2026-12-13T12:00:01Z",
+                        level="ERROR",
+                        logger="peerhost.client.sync",
+                        message="Sync crashed \x1b[31mred\x1b[0m",
+                        session_id="sess-a",
+                        request_id="req-222",
+                        exc_type="NetworkError",
+                        traceback="Traceback:\n  token=leakme\n",
+                        state="HOST",
+                        epoch=4,
+                        rev=10,
+                    ),
+                ],
+            )
+            accepted = store.ingest_batch(
+                batch1,
+                peer_id="alice",
+                client_ip="203.0.113.10",
+            )
+            assert accepted == 2
+            assert db_path.is_file()
+            if os.name == "posix":
+                assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+            # Only ERROR/CRITICAL publishes to admin SSE (WARNING does not).
+            assert len(published) == 1
+            assert published[0][0] == "client_log"
+            assert published[0][2] == "admin"
+            assert published[0][1]["peer_id"] == "alice"
+
+            # Verify server-side re-redaction on message, traceback, context, breadcrumbs.
+            items, total = store.query(peer_id="alice")
+            assert total == 2
+            err_row, warn_row = items[0], items[1]
+            assert err_row.level == "ERROR"
+            assert "\x1b" not in err_row.message
+            assert "leakme" not in (err_row.traceback or "")
+            assert err_row.epoch == 4 and err_row.rev == 10
+            assert "secret_jwt_xyz" not in warn_row.message
+            assert "phk_alice.[REDACTED]" in warn_row.message
+            assert warn_row.context["api_key"] == "[REDACTED]"
+            assert "topsecret" not in str(warn_row.breadcrumbs)
+
+            # Ingest 5 more rows for bob -> ring-buffer trims to max_rows=5!
+            batch2 = ClientLogBatchRequest(
+                host_id="bob",
+                session_id="sess-b",
+                entries=[
+                    ClientLogEntryIn(
+                        ts=f"2026-12-13T12:01:0{i}Z",
+                        level="CRITICAL" if i == 4 else "INFO",
+                        logger="peerhost.client.ws",
+                        message=f"bob msg {i} 100%_match",
+                        session_id="sess-b",
+                        request_id=f"req-b-{i}",
+                    )
+                    for i in range(5)
+                ],
+            )
+            assert store.ingest_batch(batch2, peer_id="bob", client_ip="203.0.113.20") == 5
+            all_items, all_total = store.query(limit=50)
+            assert all_total == 5
+            assert len(all_items) == 5
+            assert store.list_peers() == ["bob"]
+
+            # Query filters: min_level, request_id, literal '%' in q, and JSONL export.
+            crit_items, crit_total = store.query(min_level="ERROR")
+            assert crit_total == 1
+            assert crit_items[0].level == "CRITICAL"
+
+            req_items, req_total = store.query(request_id="req-b-2")
+            assert req_total == 1
+            assert req_items[0].request_id == "req-b-2"
+
+            q_items, q_total = store.query(q="100%_match")
+            assert q_total == 5
+
+            jsonl_lines = list(store.iter_jsonl(peer_id="bob", min_level="CRITICAL"))
+            assert len(jsonl_lines) == 1
+            exported = json.loads(jsonl_lines[0])
+            assert exported["peer_id"] == "bob"
+            assert exported["level"] == "CRITICAL"
+        finally:
+            store.close()
+

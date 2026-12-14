@@ -32,27 +32,55 @@ from peerhost.launcher.updater import (
     UpdateError,
     install_requirements,
 )
+from peerhost.shared.logging_utils import (
+    create_private_rotating_file_handler,
+    redact_log_text,
+)
 from peerhost.shared.paths import (
     PathTraversalError,
     has_symlink_component,
-    sanitize_terminal_text,
 )
 
 logger = logging.getLogger(__name__)
 
+_LAUNCHER_LOG_MAX_BYTES: int = 2 * 1024 * 1024  # 2 MiB
+_LAUNCHER_LOG_BACKUP_COUNT: int = 3
+
 
 class SanitizingFormatter(logging.Formatter):
-    """Log formatter stripping ANSI/C0/C1 control sequences and flattening newlines."""
+    """Log formatter stripping ANSI/C0/C1 control sequences, flattening newlines & redacting."""
 
     def format(self, record: logging.LogRecord) -> str:
-        return sanitize_terminal_text(super().format(record), allow_newlines=False)
+        return redact_log_text(super().format(record), allow_newlines=False)
 
 
-def _configure_logging(*, verbose: bool) -> None:
+def _configure_logging(
+    *,
+    verbose: bool,
+    log_file: Path | None = None,
+) -> logging.Handler | None:
     level = logging.DEBUG if verbose else logging.INFO
-    handler = logging.StreamHandler()
-    handler.setFormatter(SanitizingFormatter("[Launcher] %(levelname)s: %(message)s"))
-    logging.basicConfig(level=level, handlers=[handler])
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(SanitizingFormatter("[Launcher] %(levelname)s: %(message)s"))
+    handlers: list[logging.Handler] = [stream_handler]
+
+    file_handler: logging.Handler | None = None
+    if log_file is not None:
+        with contextlib.suppress(OSError, ValueError):
+            file_handler = create_private_rotating_file_handler(
+                log_file,
+                max_bytes=_LAUNCHER_LOG_MAX_BYTES,
+                backup_count=_LAUNCHER_LOG_BACKUP_COUNT,
+                formatter=SanitizingFormatter("%(asctime)s [Launcher] %(levelname)s: %(message)s"),
+                level=level,
+            )
+            handlers.append(file_handler)
+
+    logging.basicConfig(level=level, handlers=handlers)
+    root = logging.getLogger()
+    if file_handler is not None and file_handler not in root.handlers:
+        root.addHandler(file_handler)
+    return file_handler
 
 
 def _configure_windows_utf8() -> None:
@@ -313,13 +341,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("Invalid launcher configuration: %s", exc)
         return 2
 
-    return run_launcher(
-        config,
-        skip_java=bool(args.skip_java),
-        skip_update=bool(args.skip_update),
-        skip_deps=bool(args.skip_deps),
-        check_only=bool(args.check_only),
+    file_handler = _configure_logging(
+        verbose=bool(args.verbose),
+        log_file=config.base_dir / "logs" / "launcher.log",
     )
+    try:
+        return run_launcher(
+            config,
+            skip_java=bool(args.skip_java),
+            skip_update=bool(args.skip_update),
+            skip_deps=bool(args.skip_deps),
+            check_only=bool(args.check_only),
+        )
+    finally:
+        if file_handler is not None:
+            logging.getLogger().removeHandler(file_handler)
+            with contextlib.suppress(Exception):
+                file_handler.close()
 
 
 if __name__ == "__main__":

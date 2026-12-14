@@ -358,6 +358,44 @@ class NonBlockingJsonlLogWriter:
             self._file_handler.close()
 
 
+def create_private_rotating_file_handler(
+    log_path: Path,
+    *,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+    backup_count: int = DEFAULT_LOG_BACKUP_COUNT,
+    formatter: logging.Formatter | None = None,
+    level: int = logging.DEBUG,
+) -> logging.Handler:
+    """Create a symlink-safe ``0o600`` rotating file handler for plain or JSONL logs."""
+    expanded = log_path.expanduser()
+    if expanded.is_symlink():
+        raise ValueError(f"Refusing symlinked log file target: {expanded}")
+    parent = expanded.parent
+    if parent.is_symlink():
+        raise ValueError(f"Refusing symlinked log directory: {parent}")
+    existed = parent.exists()
+    parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if os.name == "posix" and not existed:
+        with contextlib.suppress(OSError):
+            os.chmod(parent, 0o700)
+
+    resolved = expanded.resolve()
+    if resolved.is_symlink():
+        raise ValueError(f"Refusing symlinked log file target: {resolved}")
+
+    handler = _PrivateRotatingFileHandler(
+        str(resolved),
+        maxBytes=max(256, max_bytes),
+        backupCount=max(0, backup_count),
+        encoding="utf-8",
+        delay=False,
+    )
+    handler.setLevel(level)
+    if formatter is not None:
+        handler.setFormatter(formatter)
+    return handler
+
+
 __all__ = [
     "DEFAULT_LOG_BACKUP_COUNT",
     "DEFAULT_LOG_MAX_BYTES",
@@ -370,6 +408,7 @@ __all__ = [
     "JsonlLogFormatter",
     "NonBlockingJsonlLogWriter",
     "client_session_id_var",
+    "create_private_rotating_file_handler",
     "format_redacted_traceback",
     "redact_log_text",
     "request_id_var",

@@ -147,6 +147,14 @@ class ClientUI:
         self.console: Console = console if console is not None else create_console()
         self._debug = debug
         self._loggers: dict[str, logging.Logger] = {}
+        self._rich_handlers: dict[str, logging.Handler] = {}
+        self._extra_handlers: list[logging.Handler] = []
+
+    def _effective_logger_level(self) -> int:
+        return logging.DEBUG if (self._debug or self._extra_handlers) else logging.INFO
+
+    def _terminal_handler_level(self) -> int:
+        return logging.DEBUG if self._debug else logging.INFO
 
     def get_logger(self, name: str) -> logging.Logger:
         """Return an instance-configured logger wired to this UI's themed console.
@@ -159,8 +167,7 @@ class ClientUI:
             return existing
 
         logger = logging.getLogger(name)
-        level = logging.DEBUG if self._debug else logging.INFO
-        logger.setLevel(level)
+        logger.setLevel(self._effective_logger_level())
         logger.propagate = False
 
         # Remove stale handlers created by prior ClientUI instances on the same logger name.
@@ -176,17 +183,44 @@ class ClientUI:
             markup=False,
             enable_link_path=False,
         )
+        handler.setLevel(self._terminal_handler_level())
         handler.setFormatter(logging.Formatter("%(message)s"))
         logger.addHandler(handler)
+        for extra in self._extra_handlers:
+            logger.addHandler(extra)
         self._loggers[name] = logger
+        self._rich_handlers[name] = handler
         return logger
+
+    def attach_handler(self, handler: logging.Handler) -> None:
+        """Attach an extra logging handler (e.g. ``ClientDiagnostics``) to all UI loggers."""
+        if handler not in self._extra_handlers:
+            self._extra_handlers.append(handler)
+        eff_level = self._effective_logger_level()
+        for logger in self._loggers.values():
+            logger.setLevel(eff_level)
+            if handler not in logger.handlers:
+                logger.addHandler(handler)
+
+    def detach_handler(self, handler: logging.Handler) -> None:
+        """Detach an extra logging handler from all UI loggers."""
+        if handler in self._extra_handlers:
+            self._extra_handlers.remove(handler)
+        eff_level = self._effective_logger_level()
+        for logger in self._loggers.values():
+            if handler in logger.handlers:
+                logger.removeHandler(handler)
+            logger.setLevel(eff_level)
 
     def set_debug_mode(self, enabled: bool) -> None:
         """Update DEBUG/INFO log level across all loggers managed by this UI."""
         self._debug = enabled
-        level = logging.DEBUG if enabled else logging.INFO
+        term_level = self._terminal_handler_level()
+        eff_level = self._effective_logger_level()
+        for rich_handler in self._rich_handlers.values():
+            rich_handler.setLevel(term_level)
         for logger in self._loggers.values():
-            logger.setLevel(level)
+            logger.setLevel(eff_level)
 
     def create_progress_sink(self, *, transient: bool = True) -> RichProgressSink:
         """Return a :class:`RichProgressSink` bound to this UI's console."""

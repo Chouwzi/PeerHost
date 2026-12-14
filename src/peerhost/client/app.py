@@ -44,6 +44,7 @@ from peerhost.client.api_client import (
     UnauthorizedError,
 )
 from peerhost.client.config import ClientSettings
+from peerhost.client.diagnostics import ClientDiagnostics
 from peerhost.client.game_server import (
     CommandValidationError,
     GameServerManager,
@@ -64,6 +65,8 @@ from peerhost.shared.paths import (
 )
 from peerhost.shared.process import ProcessTracker
 from peerhost.shared.protocol import (
+    ClientLogBatchRequest,
+    ClientLogBatchResponse,
     PeerRankRole,
     SessionStatusResponse,
     WorldSyncConfigResponse,
@@ -150,6 +153,7 @@ class ClientApp:
         token_store: SessionStoreFile | None = None,
         process_tracker: ProcessTracker | None = None,
         ui: ClientUI | None = None,
+        diagnostics: ClientDiagnostics | None = None,
         cleanup_orphans_on_start: bool = True,
         clear_on_start: bool = False,
         enable_interactive_commands: bool = False,
@@ -163,6 +167,9 @@ class ClientApp:
     ) -> None:
         self._settings = settings
         self._ui = ui if ui is not None else ClientUI(debug=settings.debug)
+        self._diagnostics: ClientDiagnostics | None = diagnostics
+        if self._diagnostics is not None:
+            self._ui.attach_handler(self._diagnostics.handler)
         self._log: logging.Logger = self._ui.get_logger("peerhost.client")
 
         self._coordinator: CoordinatorPort = (
@@ -2081,9 +2088,11 @@ class ClientApp:
             )
         if cmd == "help":
             return (
-                "Commands: status, mc <server-command>, "
+                "Commands: status, diag [upload], mc <server-command>, "
                 "/snapshot [note], /handoff [target_peer_id], stop"
             )
+        if cmd in ("diag", "/diag"):
+            return await self._cmd_diag(arg)
         if cmd == "mc":
             if not arg:
                 return "Usage: mc <command>"
@@ -2099,6 +2108,68 @@ class ClientApp:
         if cmd in ("/handoff", "handoff"):
             return await self._cmd_handoff(arg)
         return f"Unknown command: {cmd}. Type 'help' for options."
+
+    def ensure_diagnostics(self) -> ClientDiagnostics:
+        """Lazily create and attach :class:`ClientDiagnostics` to this client's loggers."""
+        if self._diagnostics is not None:
+            return self._diagnostics
+
+        send_fn = getattr(self._coordinator, "send_client_logs", None)
+        ship_cb: Any = None
+        if callable(send_fn):
+
+            async def _ship(
+                batch: ClientLogBatchRequest,
+                token: str | None,
+            ) -> ClientLogBatchResponse:
+                res = await send_fn(batch, token=token)
+                return (
+                    res
+                    if isinstance(res, ClientLogBatchResponse)
+                    else ClientLogBatchResponse(accepted=0)
+                )
+
+            ship_cb = _ship
+
+        def _state_snapshot() -> dict[str, Any]:
+            return {
+                "state": self.state_machine.current_state.name,
+                "epoch": self._host_epoch,
+                "rev": self._last_synced_rev,
+                "request_id": getattr(self._coordinator, "last_request_id", None),
+            }
+
+        diag = ClientDiagnostics(
+            self._settings,
+            ship_fn=ship_cb,
+            get_state=_state_snapshot,
+            get_token=lambda: self._active_token,
+        )
+        self._diagnostics = diag
+        self._ui.attach_handler(diag.handler)
+        return diag
+
+    async def _cmd_diag(self, arg: str) -> str:
+        diag = self.ensure_diagnostics()
+        cleaned = arg.strip()
+        if cleaned.lower() == "upload":
+            diag.record_manual_diagnostic("Operator triggered manual diagnostic upload")
+            sent = await diag.flush_all(max_batches=5, force=True)
+            if sent > 0:
+                return (
+                    f"Uploaded {sent} diagnostic log record(s) to Coordinator "
+                    f"(session={diag.session_id})."
+                )
+            return (
+                "Diagnostic snapshot spooled locally "
+                "(Coordinator unreachable or remote logging disabled)."
+            )
+        out_path = Path(cleaned) if cleaned else None
+        try:
+            bundle = await anyio.to_thread.run_sync(diag.export_diagnostic_bundle, out_path)
+        except OSError as exc:
+            return f"Failed to export diagnostic bundle: {exc}"
+        return f"Diagnostic bundle written to {bundle}"
 
     async def _cmd_snapshot(self, note: str) -> str:
         token = self._active_token
@@ -2258,6 +2329,8 @@ class ClientApp:
     async def start(self) -> None:
         """Run orphan cleanup, open HTTP/SSE/WS channels, and execute the state machine."""
         self._loop = asyncio.get_running_loop()
+        diag = self.ensure_diagnostics()
+        diag.install_exception_hooks()
         self._ensure_managers()
         if self._cleanup_orphans_on_start and self._process_tracker is not None:
             orphans = await anyio.to_thread.run_sync(self._process_tracker.cleanup_orphans)
@@ -2271,6 +2344,7 @@ class ClientApp:
 
         remove_signals = self._install_signal_handlers(self._loop)
         await self._coordinator.open()
+        await diag.start()
         self.start_sse_listener()
         self.start_ws_control()
         if self._enable_interactive_commands:
@@ -2307,6 +2381,11 @@ class ClientApp:
         await self.stop_ws_control()
         if self._standby_manager is not None:
             await self._standby_manager.close()
+        if self._diagnostics is not None:
+            diag = self._diagnostics
+            self._diagnostics = None
+            await diag.aclose()
+            self._ui.detach_handler(diag.handler)
         await self._coordinator.close()
 
     def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> Callable[[], None]:
@@ -2428,6 +2507,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Disable interactive terminal command prompt.",
     )
+    parser.add_argument(
+        "--export-diagnostics",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Export a redacted diagnostic .zip bundle (optionally to PATH) and exit.",
+    )
     return parser
 
 
@@ -2454,6 +2541,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     except (ValidationError, ValueError, OSError) as exc:
         log.critical("[Client] Invalid configuration: %s", exc)
         raise SystemExit(2) from exc
+
+    if args.export_diagnostics is not None:
+        diag = ClientDiagnostics(settings, auto_open=False)
+        try:
+            out_path = Path(args.export_diagnostics) if args.export_diagnostics else None
+            bundle = diag.export_diagnostic_bundle(out_path)
+        except OSError as exc:
+            log.critical("[Client] Failed to export diagnostic bundle: %s", exc)
+            raise SystemExit(1) from exc
+        finally:
+            diag.close()
+        ui.console.print(f"Diagnostic bundle written to: {bundle}")
+        return
 
     ui.set_debug_mode(settings.debug)
     app = ClientApp(

@@ -851,5 +851,338 @@ class TestTask4ClientDiagnosticsAndApiClient:
             diag.close()
 
 
+class TestTask5ClientAppDiagnosticsAndE2E:
+    """Task 5: ClientUI, ClientApp diag commands, CLI export, launcher.log & E2E roundtrip."""
+
+    def test_client_ui_attach_detach_handler_captures_debug_without_terminal_noise(self) -> None:
+        from io import StringIO
+
+        from rich.console import Console
+
+        from peerhost.client.ui import ClientUI
+
+        buf = StringIO()
+        ui = ClientUI(console=Console(file=buf, force_terminal=False, no_color=True), debug=False)
+        log_before = ui.get_logger("peerhost.client.test_ui_before")
+
+        captured: list[logging.LogRecord] = []
+
+        class _MemHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured.append(record)
+
+        mem = _MemHandler(level=logging.DEBUG)
+        ui.attach_handler(mem)
+        log_after = ui.get_logger("peerhost.client.test_ui_after")
+
+        try:
+            log_before.debug("debug before message")
+            log_after.debug("debug after message")
+            log_after.info("info visible message")
+
+            msgs = [r.getMessage() for r in captured]
+            assert "debug before message" in msgs
+            assert "debug after message" in msgs
+            assert "info visible message" in msgs
+            # Terminal output stayed INFO+ (no DEBUG noise in Rich console).
+            console_out = buf.getvalue()
+            assert "debug before message" not in console_out
+            assert "info visible message" in console_out
+        finally:
+            ui.detach_handler(mem)
+
+    def test_client_app_diag_commands_and_cli_export_diagnostics(self, tmp_path: Path) -> None:
+        import asyncio
+        import zipfile
+        from io import StringIO
+
+        from rich.console import Console
+
+        from peerhost.client.app import ClientApp
+        from peerhost.client.app import main as client_main
+        from peerhost.client.config import ClientSettings
+        from peerhost.client.ui import ClientUI
+
+        shipped: list[ClientLogBatchRequest] = []
+
+        class _StubCoordinator:
+            last_request_id = "req-stub-4242"
+
+            async def open(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def __aenter__(self) -> Any:
+                return self
+
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+
+            async def claim_session(self, host_id: str) -> Any:
+                raise NotImplementedError
+
+            async def heartbeat(self, token: str) -> Any:
+                raise NotImplementedError
+
+            async def get_session_status(self) -> Any:
+                raise NotImplementedError
+
+            async def release_session(self, token: str) -> None:
+                return None
+
+            async def get_world_config(self) -> Any:
+                raise NotImplementedError
+
+            async def get_world_manifest(self) -> Any:
+                raise NotImplementedError
+
+            async def download_world_file(self, *_a: Any, **_kw: Any) -> int:
+                return 0
+
+            async def upload_world_file(self, *_a: Any, **_kw: Any) -> Any:
+                raise NotImplementedError
+
+            async def send_client_logs(
+                self,
+                batch: ClientLogBatchRequest,
+                *,
+                token: str | None = None,
+            ) -> ClientLogBatchResponse:
+                _ = token
+                shipped.append(batch)
+                return ClientLogBatchResponse(accepted=len(batch.entries), dropped=0)
+
+        cfg = ClientSettings(
+            server_url="https://coord.example.com",
+            api_key="phk_alice.cli_secret_value",
+            host_id="alice-pc",
+            base_dir=tmp_path,
+        )
+        ui = ClientUI(
+            console=Console(file=StringIO(), force_terminal=False, no_color=True),
+            debug=False,
+        )
+        app = ClientApp(
+            cfg,
+            coordinator=_StubCoordinator(),
+            ui=ui,
+            cleanup_orphans_on_start=False,
+        )
+        # Invariant: __init__ MUST NOT create logs/client.jsonl yet.
+        assert not cfg.log_file.exists()
+
+        async def _exercise() -> None:
+            help_text = await app.handle_command("help")
+            assert "diag" in help_text
+
+            diag_reply = await app.handle_command("diag")
+            assert ".zip" in diag_reply
+            zips = list(cfg.log_dir.glob("peerhost-diag-*.zip"))
+            assert len(zips) == 1
+            with zipfile.ZipFile(zips[0], "r") as zf:
+                assert "cli_secret_value" not in zf.read("summary.json").decode("utf-8")
+
+            upload_reply = await app.handle_command("diag upload")
+            assert "uploaded" in upload_reply.lower() or "sent" in upload_reply.lower()
+            await app.stop()
+
+        asyncio.run(_exercise())
+        assert len(shipped) == 1
+        assert shipped[0].entries[0].logger == "peerhost.client.diag"
+
+        # CLI --export-diagnostics exports a bundle without starting the runtime loop.
+        settings_json = tmp_path / "settings.json"
+        settings_json.write_text(
+            json.dumps(
+                {
+                    "server_url": "https://coord.example.com",
+                    "api_key": "phk_alice.cli_secret_value",
+                    "host_id": "alice-pc",
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_zip = tmp_path / "manual-export.zip"
+        client_main(["--settings", str(settings_json), "--export-diagnostics", str(out_zip)])
+        assert out_zip.is_file()
+        with zipfile.ZipFile(out_zip, "r") as zf:
+            assert "summary.json" in zf.namelist()
+            assert "cli_secret_value" not in zf.read("summary.json").decode("utf-8")
+
+    def test_end_to_end_client_to_real_coordinator_correlation_and_admin_query(
+        self, tmp_path: Path
+    ) -> None:
+        import asyncio
+        from io import StringIO
+
+        import httpx
+        from fastapi.responses import JSONResponse
+        from rich.console import Console
+
+        from peerhost.client.api_client import HttpxCoordinatorAdapter, ServerError
+        from peerhost.client.app import ClientApp
+        from peerhost.client.config import ClientSettings
+        from peerhost.client.ui import ClientUI
+        from peerhost.server.app import create_app
+        from peerhost.server.config import ServerSettings
+        from peerhost.shared.protocol import CSRF_HEADER, ROUTE_ADMIN_API_PREFIX
+
+        server_settings = ServerSettings(
+            secret_key="s" * 48,
+            api_key="k" * 32,
+            admin_key="a" * 32,
+            storage_dir=tmp_path / "srv",
+            world_dir=tmp_path / "srv" / "world",
+            meta_dir=tmp_path / "srv" / "meta",
+            blobs_dir=tmp_path / "srv" / "blobs",
+            orphan_gc_interval_seconds=0.0,
+        )
+        server_app = create_app(server_settings)
+
+        # Register a probe route that logs a server error under the active X-Request-ID
+        # and returns HTTP 500, simulating a real Coordinator fault during a client call.
+        @server_app.get("/world/_probe_500")
+        async def _probe_500() -> JSONResponse:
+            logging.getLogger("peerhost.server.e2e_probe").error(
+                "Simulated coordinator fault during client call"
+            )
+            return JSONResponse(status_code=500, content={"detail": "simulated fault"})
+
+        async def _run_e2e() -> str:
+            async with server_app.router.lifespan_context(server_app):
+                transport = httpx.ASGITransport(app=server_app)
+                async with httpx.AsyncClient(
+                    transport=transport, base_url="https://coord.test"
+                ) as admin_http:
+                    r_login = await admin_http.post(
+                        f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
+                        json={"admin_key": "a" * 32},
+                        headers={"Origin": "https://coord.test"},
+                    )
+                    assert r_login.status_code == 200, r_login.text
+                    csrf = r_login.json()["csrf_token"]
+                    admin_hdr = {"Origin": "https://coord.test", CSRF_HEADER: csrf}
+
+                    r_peer = await admin_http.post(
+                        f"{ROUTE_ADMIN_API_PREFIX}/peers",
+                        json={"peer_id": "alice-pc", "role": "host"},
+                        headers=admin_hdr,
+                    )
+                    assert r_peer.status_code == 201, r_peer.text
+                    alice_token = r_peer.json()["token"]
+
+                    client_cfg = ClientSettings(
+                        server_url="https://coord.test",
+                        api_key=alice_token,
+                        host_id="alice-pc",
+                        base_dir=tmp_path / "cli",
+                    )
+                    adapter = HttpxCoordinatorAdapter.from_settings(
+                        client_cfg,
+                        transport=transport,
+                    )
+                    ui = ClientUI(
+                        console=Console(file=StringIO(), force_terminal=False, no_color=True),
+                        debug=False,
+                    )
+                    cli_app = ClientApp(
+                        client_cfg,
+                        coordinator=adapter,
+                        ui=ui,
+                        cleanup_orphans_on_start=False,
+                    )
+                    diag = cli_app.ensure_diagnostics()
+                    await adapter.open()
+                    await diag.start()
+                    try:
+                        cli_app._log.debug("Starting E2E operation breadcrumb")  # noqa: SLF001
+                        with pytest.raises(ServerError) as exc_info:
+                            await adapter._request(  # noqa: SLF001
+                                "GET",
+                                "/world/_probe_500",
+                                action="Probe fault",
+                                expected_statuses=(200,),
+                            )
+                        req_id = exc_info.value.request_id
+                        assert req_id is not None and len(req_id) == 16
+                        try:
+                            raise exc_info.value
+                        except ServerError:
+                            cli_app._log.exception(  # noqa: SLF001
+                                "Client hit coordinator fault with %s", alice_token
+                            )
+
+                        flushed = await diag.flush_all()
+                        assert flushed == 1
+                    finally:
+                        await cli_app.stop()
+
+                    # Admin queries /admin/api/client-logs by the EXACT X-Request-ID!
+                    r_logs = await admin_http.get(
+                        f"{ROUTE_ADMIN_API_PREFIX}/client-logs",
+                        params={"request_id": req_id},
+                        headers=admin_hdr,
+                    )
+                    assert r_logs.status_code == 200, r_logs.text
+                    payload = r_logs.json()
+                    assert payload["total"] == 1
+                    rec = payload["items"][0]
+                    assert rec["peer_id"] == "alice-pc"
+                    assert rec["request_id"] == req_id
+                    assert rec["exc_type"] == "ServerError"
+                    assert "phk_alice-pc.[REDACTED]" in rec["message"]
+                    assert alice_token not in rec["message"]
+                    assert any(
+                        "Starting E2E operation breadcrumb" in bc.get("message", "")
+                        for bc in rec["breadcrumbs"]
+                    )
+                    return req_id
+
+        correlated_req_id = asyncio.run(_run_e2e())
+
+        # Verify server.jsonl ALSO logged the exact same X-Request-ID!
+        server_log = server_settings.resolved_log_dir / "server.jsonl"
+        assert server_log.is_file()
+        server_records = [
+            json.loads(ln)
+            for ln in server_log.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert any(
+            r.get("request_id") == correlated_req_id
+            and "Simulated coordinator fault" in r.get("message", "")
+            for r in server_records
+        )
+
+    def test_launcher_configure_logging_writes_redacted_private_log_file(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.launcher.main import _configure_logging
+
+        log_path = tmp_path / "logs" / "launcher.log"
+        file_handler = _configure_logging(verbose=True, log_file=log_path)
+        assert file_handler is not None
+        root = logging.getLogger()
+        try:
+            logging.getLogger("peerhost.launcher.test").warning(
+                "Update \x1b[31merror\x1b[0m with Bearer launcher_secret_tok"
+            )
+            file_handler.flush()
+        finally:
+            root.removeHandler(file_handler)
+            file_handler.close()
+
+        assert log_path.is_file()
+        if os.name == "posix":
+            assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+        content = log_path.read_text(encoding="utf-8")
+        assert "\x1b" not in content
+        assert "launcher_secret_tok" not in content
+        assert "Bearer [REDACTED]" in content
+
+
+
 
 

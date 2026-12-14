@@ -179,6 +179,7 @@ class ClientDiagnostics:
         get_state: StateProviderFn | None = None,
         get_token: TokenProviderFn | None = None,
         session_id: str | None = None,
+        auto_open: bool = True,
     ) -> None:
         self._settings = settings
         self._ship_fn = ship_fn
@@ -216,18 +217,25 @@ class ClientDiagnostics:
 
         self._local_writer: NonBlockingJsonlLogWriter | None = None
         self._local_writer_error: str | None = None
-        if settings.log_file_enabled:
+        self._spool_loaded: bool = False
+        self._handler = _DiagnosticsHandler(self)
+        if auto_open:
+            self.open()
+
+    def open(self) -> None:
+        """Lazily start the local JSONL writer and load any offline spooled log entries."""
+        if self._local_writer is None and self._settings.log_file_enabled:
             try:
                 self._local_writer = NonBlockingJsonlLogWriter(
-                    settings.log_file,
-                    max_bytes=settings.log_file_max_bytes,
-                    backup_count=settings.log_file_backup_count,
+                    self._settings.log_file,
+                    max_bytes=self._settings.log_file_max_bytes,
+                    backup_count=self._settings.log_file_backup_count,
                 )
             except (OSError, ValueError) as exc:
                 self._local_writer_error = str(exc)
-
-        self._handler = _DiagnosticsHandler(self)
-        self._load_spool_into_queue()
+        if not self._spool_loaded:
+            self._spool_loaded = True
+            self._load_spool_into_queue()
 
     @property
     def session_id(self) -> str:
@@ -779,6 +787,7 @@ class ClientDiagnostics:
 
     async def start(self) -> None:
         """Start the background async remote log shipper and install asyncio crash hook."""
+        self.open()
         loop = asyncio.get_running_loop()
         self._loop = loop
         self._wake_event = asyncio.Event()

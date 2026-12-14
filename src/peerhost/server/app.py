@@ -818,7 +818,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                     NonBlockingJsonlLogWriter,
                     server_log_path,
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 logger.warning("Disabling server JSONL log writer: %s", exc)
                 server_log_writer = None
             else:

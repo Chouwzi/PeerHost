@@ -13,6 +13,7 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -45,6 +46,7 @@ from peerhost.server.api.deps import (
 )
 from peerhost.server.audit_log import AuditLogStore
 from peerhost.server.auth import TokenService
+from peerhost.server.client_logs import ClientLogStore
 from peerhost.server.config import (
     ServerSettings,
     apply_admin_settings_overrides,
@@ -69,8 +71,10 @@ from peerhost.server.tunnel import ApiTunnelManager
 from peerhost.server.world_store import WorldStore
 from peerhost.server.ws_hub import WS_MAX_FRAME_BYTES, WsHub
 from peerhost.shared.files import StatCache, read_json
+from peerhost.shared.logging_utils import NonBlockingJsonlLogWriter, request_id_var
 from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, SyncPolicy
 from peerhost.shared.protocol import (
+    REQUEST_ID_HEADER,
     ROUTE_ADMIN_API_PREFIX,
     ROUTE_ADMIN_PREFIX,
     ROUTE_WORLD_BLOBS_BATCH,
@@ -436,6 +440,51 @@ class _SecurityHeadersMiddleware:
         await self._app(scope, receive, _send_with_headers)
 
 
+class _RequestIdMiddleware:
+    """Pure ASGI middleware assigning a fresh server-generated ``X-Request-ID`` per HTTP call."""
+
+    _HEADER_BYTES: bytes = REQUEST_ID_HEADER.lower().encode("ascii")
+
+    def __init__(self, app: _ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        req_id = secrets.token_hex(8)
+        state = scope.get("state")
+        if isinstance(state, dict):
+            state["request_id"] = req_id
+        else:
+            scope["state"] = {"request_id": req_id}
+
+        req_id_bytes = req_id.encode("ascii")
+        ctx_token = request_id_var.set(req_id)
+
+        async def _send_with_req_id(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers: list[tuple[bytes, bytes]] = [
+                    (k, v)
+                    for k, v in message.get("headers", [])
+                    if k.lower() != self._HEADER_BYTES
+                ]
+                raw_headers.append((self._HEADER_BYTES, req_id_bytes))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        try:
+            await self._app(scope, receive, _send_with_req_id)
+        finally:
+            request_id_var.reset(ctx_token)
+
+
 def _env_flag_enabled(name: str) -> bool:
     raw = os.environ.get(name)
     if not raw:
@@ -524,6 +573,10 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_requests=30,
         window_seconds=60,
     )
+    client_log_limiter = RateLimiter(
+        max_requests=settings.client_log_rate_limit_per_minute,
+        window_seconds=60,
+    )
     tunnel_manager = ApiTunnelManager(
         settings.resolved_tunnel_dir,
         tunnel_name=settings.api_tunnel_name,
@@ -586,6 +639,11 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_rows=settings.admin_audit_max_rows,
         event_bus=event_bus,
     )
+    client_logs = ClientLogStore(
+        settings.resolved_meta_dir / "client_logs.db",
+        max_rows=settings.client_log_max_rows,
+        event_bus=event_bus,
+    )
     admin_auth = AdminAuthService(
         secret_key=settings.secret_key,
         admin_key=settings.admin_key,
@@ -626,6 +684,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.revoked_jti_limiter = revoked_jti_limiter
     app.state.console_rate_limiter = console_rate_limiter
     app.state.peer_audit_limiter = peer_audit_limiter
+    app.state.client_log_limiter = client_log_limiter
     app.state.peer_registry = peer_registry
     app.state.blob_fetch_semaphore = asyncio.Semaphore(settings.max_concurrent_blob_fetches)
     app.state.tunnel_manager = tunnel_manager
@@ -638,11 +697,13 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.admin_auth = admin_auth
     app.state.admin_files = admin_files
     app.state.audit_log = audit_log
+    app.state.client_logs = client_logs
     app.state.telemetry = telemetry
     app.state.recent_events = deque(maxlen=_RECENT_EVENTS_MAXLEN)
     app.state.admin_static_dir = _DEFAULT_ADMIN_STATIC_DIR
     app.state.monitor_task = None
     app.state.gc_task = None
+    app.state.server_log_writer = None
     app.state.background_tasks = set()
     app.state.initialized = True
 
@@ -736,6 +797,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         world_store: WorldStore = application.state.world_store
         snapshot_store: SnapshotStore = application.state.snapshot_store
         audit_log: AuditLogStore = application.state.audit_log
+        client_logs: ClientLogStore = application.state.client_logs
         admin_files: AdminFileStore = application.state.admin_files
         event_bus: EventBus = application.state.event_bus
         ws_hub: WsHub = application.state.ws_hub
@@ -745,6 +807,26 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         active_settings.resolved_world_dir.mkdir(parents=True, exist_ok=True)
         active_settings.resolved_meta_dir.mkdir(parents=True, exist_ok=True)
         active_settings.resolved_blobs_dir.mkdir(parents=True, exist_ok=True)
+
+        server_logger = logging.getLogger("peerhost.server")
+        prev_server_log_level: int | None = None
+        server_log_writer: NonBlockingJsonlLogWriter | None = None
+        if active_settings.server_log_file_enabled:
+            try:
+                server_log_path = active_settings.resolved_log_dir / "server.jsonl"
+                server_log_writer = await anyio.to_thread.run_sync(
+                    NonBlockingJsonlLogWriter,
+                    server_log_path,
+                )
+            except OSError as exc:
+                logger.warning("Disabling server JSONL log writer: %s", exc)
+                server_log_writer = None
+            else:
+                if server_logger.level == logging.NOTSET:
+                    prev_server_log_level = server_logger.level
+                    server_logger.setLevel(logging.INFO)
+                server_logger.addHandler(server_log_writer.handler)
+                application.state.server_log_writer = server_log_writer
 
         # Safely load persisted non-secret allowlisted admin settings overrides if present.
         persisted_overrides = await anyio.to_thread.run_sync(
@@ -790,6 +872,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         # Open isolated SQLite WAL stores lazily on lifespan startup.
         await snapshot_store.open()
         await anyio.to_thread.run_sync(audit_log.open)
+        await anyio.to_thread.run_sync(client_logs.open)
         persisted_revoked = await anyio.to_thread.run_sync(audit_log.load_active_revoked_jtis)
         if persisted_revoked:
             application.state.admin_auth.load_revoked_jtis(persisted_revoked)
@@ -867,6 +950,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             event_bus.close_all()
             await proxy.close()
             await snapshot_store.close()
+            await anyio.to_thread.run_sync(client_logs.close)
             await anyio.to_thread.run_sync(audit_log.close)
             peer_registry: PeerRegistryStore | None = getattr(
                 application.state, "peer_registry", None
@@ -874,6 +958,12 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             if peer_registry is not None:
                 await peer_registry.close()
             await tunnel_manager.stop()
+            if server_log_writer is not None:
+                server_logger.removeHandler(server_log_writer.handler)
+                if prev_server_log_level is not None:
+                    server_logger.setLevel(prev_server_log_level)
+                application.state.server_log_writer = None
+                await anyio.to_thread.run_sync(server_log_writer.close)
 
     docs_enabled = (
         settings.enable_docs
@@ -888,10 +978,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
-    # Middleware order (LIFO): _SecurityHeadersMiddleware runs outermost so even
-    # _RequestGuardMiddleware 404/408/413 responses receive defensive headers.
+    # Middleware order (LIFO): _RequestIdMiddleware runs outermost so every HTTP response
+    # (including 404/408/413 from _RequestGuardMiddleware) gets a server-generated X-Request-ID.
     application.add_middleware(_RequestGuardMiddleware, fastapi_app=application)
     application.add_middleware(_SecurityHeadersMiddleware, fastapi_app=application)
+    application.add_middleware(_RequestIdMiddleware)
 
     if settings is not None:
         _attach_services(application, settings)

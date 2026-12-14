@@ -25,6 +25,7 @@ from peerhost.server.admin_auth import AdminAuthService
 from peerhost.server.admin_files import AdminFileStore
 from peerhost.server.audit_log import AuditLogStore
 from peerhost.server.auth import TokenService, VerifiedToken
+from peerhost.server.client_logs import ClientLogStore
 from peerhost.server.config import ProxyNetwork, ServerSettings
 from peerhost.server.distribution import ClientDistributionStore
 from peerhost.server.election import StandbyElection
@@ -174,6 +175,16 @@ def get_console_rate_limiter(request: Request) -> RateLimiter:
 def get_peer_registry(request: Request) -> PeerRegistryStore:
     """Return the bound :class:`PeerRegistryStore` instance."""
     return cast(PeerRegistryStore, _state_attr(request, "peer_registry"))
+
+
+def get_client_logs(request: Request) -> ClientLogStore:
+    """Return the bound :class:`ClientLogStore` instance."""
+    return cast(ClientLogStore, _state_attr(request, "client_logs"))
+
+
+def get_client_log_limiter(request: Request) -> RateLimiter:
+    """Return the dedicated per-peer rate limiter for ``POST /world/client-logs``."""
+    return cast(RateLimiter, _state_attr(request, "client_log_limiter"))
 
 
 def _parse_ip(raw: str) -> IPAddress | None:
@@ -626,6 +637,70 @@ async def require_read_auth(
     )
 
 
+async def require_client_log_auth(
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    revoked_jti_limiter: Annotated[RateLimiter, Depends(get_revoked_jti_limiter)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> AuthPrincipal:
+    """Authorize ``POST /world/client-logs`` (never permits anonymous callers)."""
+    revoked_jti: str | None = None
+    token = extract_bearer_token(authorization)
+    if token is not None:
+        try:
+            verified = session_store.decode_token(token)
+        except SessionUnauthorizedError:
+            verified = None
+        if verified is not None:
+            jti_allowed, _ = revoked_jti_limiter.check(f"revoked_jti:{verified.jti}")
+            if jti_allowed:
+                try:
+                    active_subject = await session_store.verify_active_host(
+                        token, verified=verified
+                    )
+                    return AuthPrincipal(peer_id=active_subject, role="host", is_legacy=False)
+                except (SessionUnauthorizedError, EpochStaleError):
+                    revoked_jti = verified.jti
+            else:
+                revoked_jti = verified.jti
+
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    ip_allowed, ip_retry = auth_failure_limiter.check(f"auth_failure:{norm_ip}")
+    if not ip_allowed:
+        raise_rate_limited(ip_retry)
+
+    if is_peer_token_format(x_api_key):
+        principal = await peer_registry.authenticate_token(x_api_key)
+        if principal is not None:
+            return principal
+    elif (
+        settings.legacy_api_key_role != "disabled"
+        and settings.api_key
+        and TokenService.verify_api_key(x_api_key, settings.api_key)
+    ):
+        return AuthPrincipal(
+            peer_id=None,
+            role=settings.legacy_api_key_role,
+            is_legacy=True,
+        )
+
+    record_auth_failure(
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti=revoked_jti,
+        revoked_jti_limiter=revoked_jti_limiter,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required to submit client logs.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
 def check_rate_limit(scope: str) -> Callable[..., None]:
     """Build a FastAPI dependency enforcing per-scope, per-client-IP sliding-window limits."""
 
@@ -803,6 +878,11 @@ def summarize_event_for_admin(event: str, data: Mapping[str, Any]) -> str:
             else "nbt"
         )
         return f"Security alert ({code_text}) from {host_id}"[:120]
+    if event == "client_log":
+        level = str(data.get("level") or "ERROR")
+        peer = str(data.get("peer_id") or "peer")
+        msg = str(data.get("message") or "")
+        return f"[{level}] {peer}: {msg}"[:120]
     if event == "console_line":
         return str(data.get("line") or "")[:120]
     return event
@@ -979,11 +1059,14 @@ __all__ = [
     "get_auth_failure_limiter",
     "get_blob_fetch_semaphore",
     "get_client_ip",
+    "get_client_log_limiter",
+    "get_client_logs",
     "get_console_rate_limiter",
     "get_distribution_store",
     "get_election",
     "get_event_bus",
     "get_expected_origin",
+    "get_peer_registry",
     "get_proxy",
     "get_rate_limiter",
     "get_session_store",
@@ -1008,6 +1091,7 @@ __all__ = [
     "record_recent_event",
     "require_api_key",
     "require_bearer_token",
+    "require_client_log_auth",
     "require_host_session",
     "require_host_token",
     "require_read_auth",

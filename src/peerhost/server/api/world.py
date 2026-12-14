@@ -43,6 +43,8 @@ from peerhost.server.api.deps import (
     get_auth_failure_limiter,
     get_blob_fetch_semaphore,
     get_client_ip,
+    get_client_log_limiter,
+    get_client_logs,
     get_event_bus,
     get_peer_registry,
     get_rate_limiter,
@@ -54,16 +56,19 @@ from peerhost.server.api.deps import (
     parse_json_model,
     parse_optional_epoch_header,
     prepend_first_chunk,
+    raise_rate_limited,
     record_auth_failure,
     record_peer_security_audit,
     record_recent_event,
     require_bearer_token,
+    require_client_log_auth,
     require_host_session,
     require_read_auth,
     stream_fd_response,
     utc_now_iso,
 )
 from peerhost.server.auth import TokenService, VerifiedToken
+from peerhost.server.client_logs import ClientLogStore
 from peerhost.server.config import ServerSettings
 from peerhost.server.event_bus import (
     BusEvent,
@@ -84,7 +89,7 @@ from peerhost.server.peer_registry import (
     PeerRegistryStore,
     is_peer_token_format,
 )
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import EpochStaleError, SessionStore, SessionUnauthorizedError
 from peerhost.server.snapshot_store import (
     BaseRevMismatchError,
@@ -124,6 +129,7 @@ from peerhost.shared.protocol import (
     ROUTE_WORLD_BLOBS_BATCH,
     ROUTE_WORLD_BLOBS_FETCH,
     ROUTE_WORLD_BLOBS_MISSING,
+    ROUTE_WORLD_CLIENT_LOGS,
     ROUTE_WORLD_CONFIG,
     ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
@@ -134,6 +140,8 @@ from peerhost.shared.protocol import (
     BlobsFetchRequest,
     BlobsMissingRequest,
     BlobsMissingResponse,
+    ClientLogBatchRequest,
+    ClientLogBatchResponse,
     FileUploadResponse,
     SnapshotCommitRequest,
     SnapshotDetailResponse,
@@ -1413,6 +1421,58 @@ async def get_world_snapshot(
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
     response.headers["ETag"] = etag
     return detail
+
+
+# ---------------------------------------------------------------------------
+# v3 Client diagnostics & error log ingestion (isolated meta/client_logs.db)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    ROUTE_WORLD_CLIENT_LOGS,
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=ClientLogBatchResponse,
+)
+async def ingest_client_logs(
+    request: Request,
+    principal: Annotated[AuthPrincipal, Depends(require_client_log_auth)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    client_logs: Annotated[ClientLogStore, Depends(get_client_logs)],
+    client_log_limiter: Annotated[RateLimiter, Depends(get_client_log_limiter)],
+) -> ClientLogBatchResponse:
+    """Ingest a redacted diagnostic/error log batch from an authenticated PeerHost client."""
+    # DRA-01: Enforce per-peer rate limit strictly BEFORE JSON/Pydantic parsing.
+    rate_key = (
+        f"client_logs:peer:{principal.peer_id}"
+        if principal.peer_id is not None
+        else f"client_logs:ip:{normalize_rate_limit_ip(client_ip)}"
+    )
+    allowed, retry_after = client_log_limiter.allow(rate_key)
+    if not allowed:
+        raise_rate_limited(retry_after)
+
+    payload = await parse_json_model(request, ClientLogBatchRequest)
+    if principal.peer_id is not None:
+        # Never trust payload.host_id when the caller holds a bound per-peer / host identity.
+        effective_peer_id = principal.peer_id
+    else:
+        raw_host = (payload.host_id or "").strip()
+        try:
+            effective_peer_id = (
+                validate_safe_identifier(raw_host, name="host_id") if raw_host else "legacy-peer"
+            )
+        except ValueError:
+            effective_peer_id = "legacy-peer"
+
+    accepted = await anyio.to_thread.run_sync(
+        functools.partial(
+            client_logs.ingest_batch,
+            payload,
+            peer_id=effective_peer_id,
+            client_ip=client_ip,
+        )
+    )
+    return ClientLogBatchResponse(accepted=accepted, dropped=0)
 
 
 # ---------------------------------------------------------------------------

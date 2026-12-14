@@ -88,6 +88,7 @@ from peerhost.server.api.deps import (
     get_admin_files,
     get_audit_log,
     get_client_ip,
+    get_client_logs,
     get_console_rate_limiter,
     get_election,
     get_event_bus,
@@ -113,6 +114,13 @@ from peerhost.server.api.deps import (
 )
 from peerhost.server.api.world import BoundedStreamingResponse
 from peerhost.server.audit_log import AuditLogStore, AuditResult
+from peerhost.server.client_logs import (
+    DEFAULT_CLIENT_LOG_QUERY_LIMIT,
+    MAX_CLIENT_LOG_EXPORT_ROWS,
+    MAX_CLIENT_LOG_QUERY_LIMIT,
+    VALID_LEVEL_NAMES,
+    ClientLogStore,
+)
 from peerhost.server.config import (
     ADMIN_MUTABLE_SETTING_KEYS,
     ServerSettings,
@@ -180,6 +188,7 @@ from peerhost.shared.protocol import (
     MAX_SQLITE_INT64,
     ROUTE_ADMIN_API_PREFIX,
     ROUTE_ADMIN_PREFIX,
+    ClientLogListResponse,
     HandoffStateResponse,
     PeerRankEntry,
     SnapshotChunkSpec,
@@ -3968,6 +3977,108 @@ async def internal_frps_hook(
         return {"reject": False, "unchange": True}
 
     return {"reject": True, "reject_reason": "Slot does not belong to active or promoting Host."}
+
+
+# ---------------------------------------------------------------------------
+# 9c. Isolated Client Diagnostic Logs (meta/client_logs.db)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    f"{ROUTE_ADMIN_API_PREFIX}/client-logs",
+    status_code=status.HTTP_200_OK,
+    response_model=ClientLogListResponse,
+)
+async def admin_list_client_logs(
+    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    client_logs: Annotated[ClientLogStore, Depends(get_client_logs)],
+    limit: Annotated[int, Query(ge=1, le=MAX_CLIENT_LOG_QUERY_LIMIT)] = (
+        DEFAULT_CLIENT_LOG_QUERY_LIMIT
+    ),
+    offset: Annotated[int, Query(ge=0, le=MAX_SQLITE_INT64)] = 0,
+    peer_id: Annotated[str | None, Query(max_length=128)] = None,
+    level: Annotated[str | None, Query(max_length=16)] = None,
+    min_level: Annotated[str | None, Query(max_length=16)] = None,
+    session_id: Annotated[str | None, Query(max_length=64)] = None,
+    request_id: Annotated[str | None, Query(max_length=64)] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+) -> ClientLogListResponse:
+    """Query structured client diagnostic logs stored in ``meta/client_logs.db``."""
+    try:
+        items, total = await anyio.to_thread.run_sync(
+            lambda: client_logs.query(
+                limit=limit,
+                offset=offset,
+                peer_id=peer_id,
+                level=level,
+                min_level=min_level,
+                session_id=session_id,
+                request_id=request_id,
+                q=q,
+            )
+        )
+    except ValueError as exc:
+        raise AdminApiError(
+            status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR"
+        ) from exc
+    peers = await anyio.to_thread.run_sync(client_logs.list_peers)
+    return ClientLogListResponse(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        peers=peers,
+        levels=list(VALID_LEVEL_NAMES),
+    )
+
+
+@router.get(
+    f"{ROUTE_ADMIN_API_PREFIX}/client-logs/export",
+    status_code=status.HTTP_200_OK,
+)
+async def admin_export_client_logs(
+    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    client_logs: Annotated[ClientLogStore, Depends(get_client_logs)],
+    max_rows: Annotated[int, Query(ge=1, le=MAX_CLIENT_LOG_EXPORT_ROWS)] = 1000,
+    peer_id: Annotated[str | None, Query(max_length=128)] = None,
+    level: Annotated[str | None, Query(max_length=16)] = None,
+    min_level: Annotated[str | None, Query(max_length=16)] = None,
+    session_id: Annotated[str | None, Query(max_length=64)] = None,
+    request_id: Annotated[str | None, Query(max_length=64)] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+) -> StreamingResponse:
+    """Export matching client diagnostic logs as downloadable NDJSON (``.jsonl``)."""
+    try:
+        lines = await anyio.to_thread.run_sync(
+            lambda: list(
+                client_logs.iter_jsonl(
+                    peer_id=peer_id,
+                    level=level,
+                    min_level=min_level,
+                    session_id=session_id,
+                    request_id=request_id,
+                    q=q,
+                    max_rows=max_rows,
+                )
+            )
+        )
+    except ValueError as exc:
+        raise AdminApiError(
+            status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR"
+        ) from exc
+
+    async def _yield_lines() -> AsyncIterator[bytes]:
+        for line in lines:
+            yield line.encode("utf-8")
+
+    return StreamingResponse(
+        _yield_lines(),
+        media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": 'attachment; filename="peerhost-client-logs.jsonl"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

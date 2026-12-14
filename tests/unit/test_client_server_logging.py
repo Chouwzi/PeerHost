@@ -352,3 +352,210 @@ class TestTask2ClientLogStore:
         finally:
             store.close()
 
+
+class TestTask3ServerClientLogsAndRequestId:
+    """Task 3: X-Request-ID correlation, server.jsonl, POST /world/client-logs & Admin APIs."""
+
+    @staticmethod
+    def _make_settings(tmp_path: Path, **overrides: Any) -> Any:
+        from peerhost.server.config import ServerSettings
+
+        defaults: dict[str, Any] = {
+            "secret_key": "s" * 48,
+            "api_key": "k" * 32,
+            "admin_key": "a" * 32,
+            "storage_dir": tmp_path / "storage",
+            "world_dir": tmp_path / "storage" / "world",
+            "meta_dir": tmp_path / "storage" / "meta",
+            "blobs_dir": tmp_path / "storage" / "blobs",
+            "orphan_gc_interval_seconds": 0.0,
+        }
+        defaults.update(overrides)
+        return ServerSettings(**defaults)
+
+    @staticmethod
+    def _admin_login(client: Any) -> dict[str, str]:
+        from peerhost.shared.protocol import CSRF_HEADER, ROUTE_ADMIN_API_PREFIX
+
+        r = client.post(
+            f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
+            json={"admin_key": "a" * 32},
+            headers={"Origin": "https://testserver"},
+        )
+        assert r.status_code == 200, r.text
+        csrf = r.json()["csrf_token"]
+        return {"Origin": "https://testserver", CSRF_HEADER: csrf}
+
+    def test_request_id_header_and_server_jsonl_file_logging(self, tmp_path: Path) -> None:
+        from fastapi.testclient import TestClient
+
+        from peerhost.server.app import create_app
+
+        settings = self._make_settings(tmp_path)
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            r1 = client.get("/health", headers={REQUEST_ID_HEADER: "attacker-spoofed-id"})
+            assert r1.status_code == 200
+            req_id = r1.headers.get(REQUEST_ID_HEADER)
+            assert req_id is not None and len(req_id) == 16
+            # Server MUST generate its own request_id and ignore untrusted client header.
+            assert req_id != "attacker-spoofed-id"
+
+            # Trigger a real request-scoped server log (failed admin login -> logger.warning)
+            # and verify server.jsonl captures the EXACT X-Request-ID returned to the caller!
+            r_bad = client.post(
+                "/admin/api/auth/login",
+                json={"admin_key": "wrong-key"},
+                headers={"Origin": "https://testserver"},
+            )
+            assert r_bad.status_code == 401
+            bad_req_id = r_bad.headers.get(REQUEST_ID_HEADER)
+            assert bad_req_id is not None and len(bad_req_id) == 16
+
+            # Emit a server log with a secret -> redacted in logs/server.jsonl.
+            logging.getLogger("peerhost.server.test_probe").warning(
+                "Server warning with Bearer secret_token_abc"
+            )
+
+        server_log = settings.resolved_log_dir / "server.jsonl"
+        assert server_log.is_file()
+        records = [
+            json.loads(ln)
+            for ln in server_log.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert any(
+            "Server warning with Bearer [REDACTED]" in rec.get("message", "") for rec in records
+        )
+        assert all("secret_token_abc" not in json.dumps(rec) for rec in records)
+        assert any(rec.get("request_id") == bad_req_id for rec in records)
+
+    def test_client_log_ingestion_auth_identity_binding_isolation_and_admin_query_export(
+        self, tmp_path: Path
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from peerhost.server.app import create_app
+        from peerhost.shared.protocol import API_KEY_HEADER, ROUTE_ADMIN_API_PREFIX
+
+        # Even with allow_anonymous_read=True, POST /world/client-logs MUST reject unauth callers!
+        settings = self._make_settings(
+            tmp_path,
+            allow_anonymous_read=True,
+            client_log_rate_limit_per_minute=2,
+        )
+        app = create_app(settings)
+        with TestClient(app, base_url="https://testserver") as client:
+            # 1. Pre-auth malformed JSON MUST return 401 (DRA-01, never 422).
+            r_unauth = client.post(
+                ROUTE_WORLD_CLIENT_LOGS,
+                content=b"{not-valid-json",
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_unauth.status_code == 401
+
+            # 2. Create a per-peer 'participant' token for 'bob-pc' via Admin API.
+            admin_hdr = self._admin_login(client)
+            r_peer = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/peers",
+                json={"peer_id": "bob-pc", "role": "participant"},
+                headers=admin_hdr,
+            )
+            assert r_peer.status_code == 201, r_peer.text
+            bob_token = r_peer.json()["token"]
+
+            # 3. Bob attempts to spoof host_id="alice-pc" -> server MUST force peer_id="bob-pc"!
+            batch_payload = {
+                "host_id": "alice-pc",
+                "session_id": "sess-bob-1",
+                "client_version": "3.0.0",
+                "os_info": "Windows-11",
+                "python_version": "3.12.16",
+                "entries": [
+                    {
+                        "ts": "2026-12-13T12:00:00Z",
+                        "level": "ERROR",
+                        "logger": "peerhost.client.sync",
+                        "message": "Cold clone failed with phk_bob-pc.supersecret",
+                        "session_id": "sess-bob-1",
+                        "request_id": "req-deadbeef1234",
+                        "exc_type": "IntegrityError",
+                        "traceback": "Traceback:\n  IntegrityError: mismatch\n",
+                        "state": "PARTICIPANT",
+                        "epoch": 2,
+                        "rev": 5,
+                        "breadcrumbs": [
+                            {"ts": "2026-12-13T11:59:58Z", "level": "INFO", "message": "sync start"}
+                        ],
+                    }
+                ],
+            }
+            r_ok1 = client.post(
+                ROUTE_WORLD_CLIENT_LOGS,
+                json=batch_payload,
+                headers={API_KEY_HEADER: bob_token},
+            )
+            assert r_ok1.status_code == 202, r_ok1.text
+            assert r_ok1.json()["accepted"] == 1
+
+            # 4. Per-peer rate limit (2/min): 2nd succeeds, 3rd returns 429!
+            r_ok2 = client.post(
+                ROUTE_WORLD_CLIENT_LOGS,
+                json=batch_payload,
+                headers={API_KEY_HEADER: bob_token},
+            )
+            assert r_ok2.status_code == 202
+            r_429 = client.post(
+                ROUTE_WORLD_CLIENT_LOGS,
+                json=batch_payload,
+                headers={API_KEY_HEADER: bob_token},
+            )
+            assert r_429.status_code == 429
+
+            # 5. Admin API queries persisted client logs with filters & verifies anti-spoofing!
+            r_list = client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/client-logs",
+                params={"peer_id": "bob-pc", "request_id": "req-deadbeef1234"},
+                headers=admin_hdr,
+            )
+            assert r_list.status_code == 200, r_list.text
+            data = r_list.json()
+            assert data["total"] == 2
+            assert data["peers"] == ["bob-pc"]
+            first = data["items"][0]
+            assert first["peer_id"] == "bob-pc"
+            assert "supersecret" not in first["message"]
+            assert "phk_bob-pc.[REDACTED]" in first["message"]
+            assert first["breadcrumbs"][0]["message"] == "sync start"
+
+            # Invalid level filter returns clean 400 (never 500).
+            r_bad_level = client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/client-logs",
+                params={"level": "BOGUS"},
+                headers=admin_hdr,
+            )
+            assert r_bad_level.status_code == 400
+            r_bad_export = client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/client-logs/export",
+                params={"min_level": "BOGUS"},
+                headers=admin_hdr,
+            )
+            assert r_bad_export.status_code == 400
+
+            # 6. Admin JSONL export downloads valid NDJSON.
+            r_exp = client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/client-logs/export",
+                params={"peer_id": "bob-pc", "min_level": "ERROR"},
+                headers=admin_hdr,
+            )
+            assert r_exp.status_code == 200, r_exp.text
+            assert "attachment;" in r_exp.headers.get("content-disposition", "")
+            exported_lines = [ln for ln in r_exp.text.splitlines() if ln.strip()]
+            assert len(exported_lines) == 2
+            assert json.loads(exported_lines[0])["peer_id"] == "bob-pc"
+
+            # 7. Client logs MUST NOT pollute meta/audit.db!
+            audit_rows, _ = app.state.audit_log.query(limit=50)
+            assert all(row.action != "client_log" for row in audit_rows)
+
+

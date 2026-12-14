@@ -188,6 +188,9 @@ class ServerSettings(BaseSettings):
     token_ttl_seconds: int = Field(default=DEFAULT_TOKEN_TTL_SECONDS, ge=1)
     admin_session_ttl_seconds: int = Field(default=DEFAULT_ADMIN_SESSION_TTL_SECONDS, ge=1)
     admin_audit_max_rows: int = Field(default=DEFAULT_ADMIN_AUDIT_MAX_ROWS, ge=1)
+    client_log_max_rows: int = Field(default=20_000, ge=1)
+    client_log_rate_limit_per_minute: int = Field(default=20, ge=1)
+    server_log_file_enabled: bool = Field(default=True)
     policy_profile: Literal["balanced", "strict_world_allowlist"] = Field(default="balanced")
     nbt_audit_mode: Literal["alert_and_pin", "enforce", "off"] = Field(default="alert_and_pin")
 
@@ -270,6 +273,7 @@ class ServerSettings(BaseSettings):
     meta_dir: Path | None = Field(default=None)
     blobs_dir: Path | None = Field(default=None)
     tunnel_dir: Path | None = Field(default=None)
+    log_dir: Path | None = Field(default=None)
 
     # --- HTTP Server & Features ---
     enable_tunnel: bool = Field(default=False)
@@ -434,7 +438,7 @@ class ServerSettings(BaseSettings):
                 else (resolved_root / raw_storage).resolve()
             )
 
-        for attr in ("world_dir", "meta_dir", "blobs_dir", "tunnel_dir"):
+        for attr in ("world_dir", "meta_dir", "blobs_dir", "tunnel_dir", "log_dir"):
             raw_path: Path | None = getattr(self, attr)
             if raw_path is not None:
                 expanded = raw_path.expanduser()
@@ -449,11 +453,14 @@ class ServerSettings(BaseSettings):
         meta = self.resolved_meta_dir.resolve()
         blobs = self.resolved_blobs_dir.resolve()
         tunnel = self.resolved_tunnel_dir.resolve()
+        logs = self.resolved_log_dir.resolve()
 
         if _paths_overlap(meta, world):
             raise ValueError("meta_dir and world_dir must be disjoint directories.")
         if _paths_overlap(tunnel, world):
             raise ValueError("tunnel_dir and world_dir must be disjoint directories.")
+        if _paths_overlap(logs, world):
+            raise ValueError("log_dir and world_dir must be disjoint directories.")
         if resolved_root == world or resolved_root.is_relative_to(world):
             raise ValueError("world_dir must not equal or contain repo_root.")
 
@@ -496,6 +503,11 @@ class ServerSettings(BaseSettings):
         if self.tunnel_dir is not None:
             return self.tunnel_dir
         return self.storage_dir / "server_tunnel"
+
+    @property
+    def resolved_log_dir(self) -> Path:
+        """Concrete path to the Coordinator server structured JSONL log directory."""
+        return self.log_dir if self.log_dir is not None else self.storage_dir / "logs"
 
     def validate_runtime(self) -> None:
         """Fail fast on missing, short, or placeholder secrets before serving traffic."""

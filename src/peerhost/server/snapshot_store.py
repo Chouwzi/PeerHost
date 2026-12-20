@@ -28,6 +28,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import zlib
 from collections import Counter, OrderedDict
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -37,10 +38,26 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 
+from peerhost.server.pack_store import (
+    DEFAULT_PACK_TARGET_BYTES,
+    LocalPackBackend,
+    PackBackend,
+    PackBackendError,
+    PackEntryMeta,
+    PackFormatError,
+    PackNotFoundError,
+    build_pack_bytes,
+    decode_pack_slice,
+)
+from peerhost.server.session_store import EpochStaleError
 from peerhost.shared.anvil import (
+    BLOB_CODEC_CANONICAL_NBT,
+    BLOB_CODEC_RAW,
+    COMPRESSION_ZLIB,
     DEFAULT_MAX_FIXED_BLOCKS,
     DEFAULT_MAX_MCA_BYTES,
     EXTERNAL_CHUNK_FLAG,
+    FIXED_64K_BLOCK_BYTES,
     FIXED_BLOCK_BYTES,
     HEADER_BYTES,
     MAX_INLINE_PAYLOAD_BYTES,
@@ -101,7 +118,11 @@ from peerhost.shared.protocol import (
     MAX_BLOBS_MISSING_REQUEST,
     MAX_SQLITE_INT64,
     BlobBatchUploadResponse,
+    BlobPresignResponse,
+    PresignedPackEntry,
+    PresignedPackRange,
     SnapshotChunkSpec,
+    SnapshotDeltaResponse,
     SnapshotDetailResponse,
     SnapshotDiffEntry,
     SnapshotDiffResponse,
@@ -117,6 +138,10 @@ if TYPE_CHECKING:
 
 DEFAULT_MAX_BATCH_FRAMES: int = MAX_BLOBS_FETCH_REQUEST  # 4,096 frames
 DEFAULT_MAX_ORPHAN_BLOB_BYTES: int = 512 * 1024 * 1024  # 512 MiB unreferenced blob cap
+DEFAULT_MAX_STAGING_BLOB_BYTES: int = 4 * 1024 * 1024 * 1024  # 4 GiB active staging cap
+DEFAULT_ORPHAN_STAGING_GRACE_SECONDS: float = 600.0
+DEFAULT_MAX_CACHED_SNAPSHOT_CHUNKS: int = 25_000
+DEFAULT_PRESIGN_TTL_SECONDS: int = 300
 DEFAULT_RETAIN_SNAPSHOTS: int = 5
 DEFAULT_SNAPSHOT_CACHE_SIZE: int = 4
 DEFAULT_CHECKPOINT_INTERVAL: int = 50
@@ -129,18 +154,112 @@ DEFAULT_COLD_ARCHIVE_MAX_DURATION_SECONDS: float = 600.0
 
 _UNSET: Any = object()
 _VALID_SNAPSHOT_KINDS: frozenset[str] = frozenset({"commit", "rollback", "import", "admin"})
-_VALID_FILE_MODES: frozenset[str] = frozenset({"whole", "fixed_4k", "anvil_mca", "anvil_empty"})
+_VALID_FILE_MODES: frozenset[str] = frozenset(
+    {"whole", "fixed_4k", "fixed_64k", "anvil_mca", "anvil_empty"}
+)
 _MAX_UINT32: int = 0xFFFFFFFF
 _TEMP_PREFIX: str = ".ph-"
 _TEMP_SUFFIX: str = ".tmp"
 _TRASH_DIR_NAME: str = ".trash"
-_SCHEMA_VERSION: str = "1"
+_SCHEMA_VERSION: str = "2"
 _MAX_LIST_LIMIT: int = 200
 _READER_COMPACT_THRESHOLD: int = 65_536
 _STREAM_IO_CHUNK_SIZE: int = 65_536
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _MCA_HEADER_UINT32_STRUCT = struct.Struct("!1024I")
 _MCA_CHUNK_PREFIX_STRUCT = struct.Struct("!IB")
+_STAGING_AUTO_SCALE_THRESHOLD_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+_MAX_RAW_NBT_BYTES: int = 16 * 1024 * 1024  # 16 MiB (matches client nbt_codec cap)
+_S3_OBSOLETE_PACK_EXTRA_GRACE_SECONDS: float = 60.0
+_PACK_ENTRY_OVERHEAD_BYTES: int = 41
+_MANIFEST_STREAM_FILE_BATCH: int = 256
+_FV_MAGIC: bytes = b"FV01"
+_FV_HEADER_STRUCT = struct.Struct("!4sI")
+_FV_CHUNK_STRUCT = struct.Struct("!QBIQ32sBQ")
+
+_CREATE_PACKS_SQL: str = """
+    CREATE TABLE IF NOT EXISTS packs (
+        pack_id TEXT PRIMARY KEY,
+        total_bytes INTEGER NOT NULL CHECK (total_bytes >= 0),
+        live_bytes INTEGER NOT NULL CHECK (live_bytes >= 0),
+        blob_count INTEGER NOT NULL CHECK (blob_count >= 0),
+        created_at REAL NOT NULL,
+        sealed INTEGER NOT NULL DEFAULT 1 CHECK (sealed IN (0, 1)),
+        obsolete_at REAL NULL
+    ) WITHOUT ROWID
+    """
+
+_CREATE_IDX_PACKS_OBSOLETE_SQL: str = """
+    CREATE INDEX IF NOT EXISTS idx_packs_obsolete
+        ON packs (obsolete_at)
+        WHERE obsolete_at IS NOT NULL
+    """
+
+_CREATE_BLOBS_SQL: str = """
+    CREATE TABLE IF NOT EXISTS blobs (
+        hash TEXT PRIMARY KEY,
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+        ref_count INTEGER NOT NULL CHECK (ref_count >= 0),
+        created_at REAL NOT NULL,
+        codec INTEGER NOT NULL DEFAULT 0 CHECK (codec IN (0, 1)),
+        raw_size INTEGER NOT NULL DEFAULT 0 CHECK (raw_size >= 0),
+        pack_id TEXT NULL REFERENCES packs(pack_id),
+        pack_offset INTEGER NULL CHECK (pack_offset IS NULL OR pack_offset >= 0),
+        pack_wire_len INTEGER NULL CHECK (pack_wire_len IS NULL OR pack_wire_len >= 0),
+        pack_flags INTEGER NULL CHECK (pack_flags IS NULL OR pack_flags IN (0, 1))
+    ) WITHOUT ROWID
+    """
+
+_CREATE_IDX_BLOBS_ORPHAN_SQL: str = """
+    CREATE INDEX IF NOT EXISTS idx_blobs_orphan
+        ON blobs (created_at)
+        WHERE ref_count = 0
+    """
+
+_CREATE_IDX_BLOBS_PACK_SQL: str = """
+    CREATE INDEX IF NOT EXISTS idx_blobs_pack
+        ON blobs (pack_id)
+        WHERE pack_id IS NOT NULL
+    """
+
+_CREATE_FILE_VERSIONS_SQL: str = """
+    CREATE TABLE IF NOT EXISTS file_versions (
+        version_id TEXT PRIMARY KEY,
+        mode TEXT NOT NULL CHECK (
+            mode IN ('whole', 'fixed_4k', 'fixed_64k', 'anvil_mca', 'anvil_empty')
+        ),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+        sha256_hex TEXT NOT NULL DEFAULT '',
+        blake3_hex TEXT NOT NULL,
+        blob_hash TEXT NULL REFERENCES blobs(hash),
+        chunk_count INTEGER NOT NULL DEFAULT 0 CHECK (chunk_count >= 0),
+        chunks_zstd BLOB NOT NULL DEFAULT X'',
+        ref_count INTEGER NOT NULL DEFAULT 0 CHECK (ref_count >= 0)
+    ) WITHOUT ROWID
+    """
+
+_CREATE_SNAPSHOT_FILES_SQL: str = """
+    CREATE TABLE IF NOT EXISTS snapshot_files (
+        rev INTEGER NOT NULL REFERENCES snapshots(rev) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK (
+            mode IN ('whole', 'fixed_4k', 'fixed_64k', 'anvil_mca', 'anvil_empty')
+        ),
+        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+        sha256_hex TEXT NOT NULL DEFAULT '',
+        blake3_hex TEXT NOT NULL,
+        blob_hash TEXT NULL REFERENCES blobs(hash),
+        mtime_ns INTEGER NOT NULL DEFAULT 0 CHECK (mtime_ns >= 0),
+        version_id TEXT NULL REFERENCES file_versions(version_id),
+        PRIMARY KEY (rev, path)
+    ) WITHOUT ROWID
+    """
+
+_CREATE_IDX_SNAPSHOT_FILES_VERSION_SQL: str = """
+    CREATE INDEX IF NOT EXISTS idx_snapshot_files_version
+        ON snapshot_files (version_id)
+        WHERE version_id IS NOT NULL
+    """
 
 _SCHEMA_SQL: tuple[str, ...] = (
     """
@@ -149,19 +268,12 @@ _SCHEMA_SQL: tuple[str, ...] = (
         value TEXT NOT NULL
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS blobs (
-        hash TEXT PRIMARY KEY,
-        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
-        ref_count INTEGER NOT NULL CHECK (ref_count >= 0),
-        created_at REAL NOT NULL
-    ) WITHOUT ROWID
-    """,
-    """
-    CREATE INDEX IF NOT EXISTS idx_blobs_orphan
-        ON blobs (created_at)
-        WHERE ref_count = 0
-    """,
+    _CREATE_PACKS_SQL,
+    _CREATE_IDX_PACKS_OBSOLETE_SQL,
+    _CREATE_BLOBS_SQL,
+    _CREATE_IDX_BLOBS_ORPHAN_SQL,
+    _CREATE_IDX_BLOBS_PACK_SQL,
+    _CREATE_FILE_VERSIONS_SQL,
     """
     CREATE TABLE IF NOT EXISTS snapshots (
         rev INTEGER PRIMARY KEY,
@@ -181,19 +293,8 @@ _SCHEMA_SQL: tuple[str, ...] = (
         created_at TEXT NOT NULL
     )
     """,
-    """
-    CREATE TABLE IF NOT EXISTS snapshot_files (
-        rev INTEGER NOT NULL REFERENCES snapshots(rev) ON DELETE CASCADE,
-        path TEXT NOT NULL,
-        mode TEXT NOT NULL CHECK (mode IN ('whole', 'fixed_4k', 'anvil_mca', 'anvil_empty')),
-        size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
-        sha256_hex TEXT NOT NULL DEFAULT '',
-        blake3_hex TEXT NOT NULL,
-        blob_hash TEXT NULL REFERENCES blobs(hash),
-        mtime_ns INTEGER NOT NULL DEFAULT 0 CHECK (mtime_ns >= 0),
-        PRIMARY KEY (rev, path)
-    ) WITHOUT ROWID
-    """,
+    _CREATE_SNAPSHOT_FILES_SQL,
+    _CREATE_IDX_SNAPSHOT_FILES_VERSION_SQL,
     """
     CREATE TABLE IF NOT EXISTS snapshot_chunks (
         rev INTEGER NOT NULL,
@@ -270,6 +371,37 @@ class MissingBlobsError(SnapshotStoreError):
 
 
 @dataclass(frozen=True, slots=True)
+class BlobLocation:
+    """Storage location metadata for a single content-addressed BLAKE3 blob."""
+
+    blob_hash: str
+    size_bytes: int
+    codec: int
+    raw_size: int
+    pack_id: str | None
+    pack_offset: int | None
+    pack_wire_len: int | None
+    pack_flags: int | None
+
+    @property
+    def is_packed(self) -> bool:
+        """Return ``True`` when the blob is stored inside an immutable ``.phpack`` object."""
+        return self.pack_id is not None
+
+
+@dataclass(frozen=True, slots=True)
+class PackCompactResult:
+    """Outcome summary returned by :meth:`SnapshotStore.compact_packs`."""
+
+    compacted_packs: int
+    new_packs: int
+    moved_blobs: int
+    reclaimed_bytes: int
+    deleted_obsolete_packs: int
+    dry_run: bool
+
+
+@dataclass(frozen=True, slots=True)
 class GcResult:
     """Outcome summary returned by :meth:`SnapshotStore.gc_unreferenced_blobs`."""
 
@@ -342,6 +474,17 @@ def _validate_int_bound(value: int, *, name: str, minimum: int) -> int:
     return value
 
 
+def _validate_non_negative_float(value: float, *, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0.0
+    ):
+        raise ValueError(f"{name} must be a finite non-negative number.")
+    return float(value)
+
+
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -354,23 +497,274 @@ def _is_temp_name(name: str) -> bool:
     return name.startswith(_TEMP_PREFIX) and name.endswith(_TEMP_SUFFIX)
 
 
+def _format_chunk_digest_token(
+    slot_idx: int,
+    compression_type: int,
+    timestamp_sec: int,
+    payload_size: int,
+    blob_hash: str,
+    codec: int,
+    raw_size: int,
+) -> bytes:
+    if codec == BLOB_CODEC_RAW and raw_size == 0:
+        return f"{slot_idx}:{compression_type}:{timestamp_sec}:{payload_size}:{blob_hash}".encode(
+            "ascii"
+        )
+    return (
+        f"{slot_idx}:{compression_type}:{timestamp_sec}:{payload_size}:{blob_hash}"
+        f":{codec}:{raw_size}"
+    ).encode("ascii")
+
+
+def _feed_file_to_tree_digest(
+    hasher: Any,
+    *,
+    path: str,
+    mode: str,
+    size_bytes: int,
+    blake3_hex: str,
+    blob_hash: str | None,
+    chunk_tuples: Iterable[tuple[int, int, int, int, str, int, int]],
+) -> None:
+    """Stream one file's canonical digest representation into ``hasher`` (< 1 MiB RAM)."""
+    blob_part = blob_hash if blob_hash is not None else ""
+    hasher.update(f"{path}\0{mode}\0{size_bytes}\0{blake3_hex}\0{blob_part}\0".encode())
+    first = True
+    for slot_idx, comp_type, ts_sec, payload_size, c_hash, codec, raw_size in chunk_tuples:
+        if not first:
+            hasher.update(b",")
+        hasher.update(
+            _format_chunk_digest_token(
+                slot_idx, comp_type, ts_sec, payload_size, c_hash, codec, raw_size
+            )
+        )
+        first = False
+    hasher.update(b"\n")
+
+
 def _compute_tree_digest(tree: dict[str, SnapshotFileSpec]) -> str:
     """Compute a deterministic lowercase 64-hex BLAKE3 digest over a sorted snapshot tree."""
-    parts: list[bytes] = []
+    from blake3 import blake3 as blake3_hasher
+
+    hasher = blake3_hasher()
     for path in sorted(tree):
         spec = tree[path]
-        blob_part = spec.blob_hash if spec.blob_hash is not None else ""
-        parts.append(
-            f"{spec.path}\0{spec.mode}\0{spec.size_bytes}\0{spec.blake3_hex}\0{blob_part}\0".encode()
+        ordered = sorted(spec.chunks, key=lambda item: item.slot_idx)
+        _feed_file_to_tree_digest(
+            hasher,
+            path=spec.path,
+            mode=spec.mode,
+            size_bytes=spec.size_bytes,
+            blake3_hex=spec.blake3_hex,
+            blob_hash=spec.blob_hash,
+            chunk_tuples=(
+                (
+                    c.slot_idx,
+                    c.compression_type,
+                    c.timestamp_sec,
+                    c.payload_size,
+                    c.blob_hash,
+                    c.codec,
+                    c.raw_size,
+                )
+                for c in ordered
+            ),
         )
-        if spec.chunks:
-            chunk_tokens = ",".join(
-                f"{c.slot_idx}:{c.compression_type}:{c.timestamp_sec}:{c.payload_size}:{c.blob_hash}"
-                for c in sorted(spec.chunks, key=lambda item: item.slot_idx)
+    return str(hasher.hexdigest())
+
+
+def _compute_file_version_id(spec: SnapshotFileSpec) -> str:
+    """Compute a deterministic 64-hex BLAKE3 content key for a deduplicated file version."""
+    from blake3 import blake3 as blake3_hasher
+
+    blob_part = spec.blob_hash if spec.blob_hash is not None else ""
+    hasher = blake3_hasher(
+        f"{spec.mode}\0{spec.size_bytes}\0{spec.sha256_hex}\0{spec.blake3_hex}\0{blob_part}\0".encode()
+    )
+    if spec.chunks:
+        for c in sorted(spec.chunks, key=lambda item: item.slot_idx):
+            hasher.update(
+                _format_chunk_digest_token(
+                    c.slot_idx,
+                    c.compression_type,
+                    c.timestamp_sec,
+                    c.payload_size,
+                    c.blob_hash,
+                    c.codec,
+                    c.raw_size,
+                )
             )
-            parts.append(chunk_tokens.encode("ascii"))
-        parts.append(b"\n")
-    return blake3_bytes(b"".join(parts))
+            hasher.update(b",")
+    return str(hasher.hexdigest())
+
+
+def _encode_file_version_chunks(chunks: Sequence[SnapshotChunkSpec]) -> bytes:
+    """Serialize sorted ``SnapshotChunkSpec`` entries into a compact zstd-compressed binary blob."""
+    count = len(chunks)
+    if count == 0:
+        return b""
+    ordered = sorted(chunks, key=lambda item: item.slot_idx)
+    buf = bytearray(_FV_HEADER_STRUCT.size + count * _FV_CHUNK_STRUCT.size)
+    _FV_HEADER_STRUCT.pack_into(buf, 0, _FV_MAGIC, count)
+    pos = _FV_HEADER_STRUCT.size
+    for c in ordered:
+        _FV_CHUNK_STRUCT.pack_into(
+            buf,
+            pos,
+            c.slot_idx,
+            c.compression_type,
+            c.timestamp_sec,
+            c.payload_size,
+            bytes.fromhex(c.blob_hash),
+            c.codec,
+            c.raw_size,
+        )
+        pos += _FV_CHUNK_STRUCT.size
+    zstd = _import_zstandard()
+    return bytes(zstd.ZstdCompressor(level=DEFAULT_ZSTD_LEVEL).compress(bytes(buf)))
+
+
+def _decompress_file_version_raw(chunks_zstd: bytes, chunk_count: int) -> bytes:
+    if chunk_count == 0:
+        return b""
+    expected_len = _FV_HEADER_STRUCT.size + chunk_count * _FV_CHUNK_STRUCT.size
+    zstd = _import_zstandard()
+    try:
+        raw = bytes(zstd.ZstdDecompressor().decompress(chunks_zstd, max_output_size=expected_len))
+    except Exception as exc:
+        raise SnapshotStoreError(f"Corrupted file_versions.chunks_zstd payload: {exc}") from exc
+    if len(raw) != expected_len:
+        raise SnapshotStoreError(
+            f"Corrupted file_versions.chunks_zstd size: expected {expected_len}, got {len(raw)}."
+        )
+    magic, stored_count = _FV_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != _FV_MAGIC or stored_count != chunk_count:
+        raise SnapshotStoreError(
+            f"Corrupted file_versions header: magic={magic!r}, count={stored_count}."
+        )
+    return raw
+
+
+def _iter_file_version_chunk_tuples(
+    chunks_zstd: bytes,
+    chunk_count: int,
+) -> Iterator[tuple[int, int, int, int, str, int, int]]:
+    """Yield ``(slot_idx, comp_type, ts_sec, payload_size, blob_hash, codec, raw_size)`` tuples."""
+    if chunk_count == 0 or not chunks_zstd:
+        return
+    raw = _decompress_file_version_raw(chunks_zstd, chunk_count)
+    view = memoryview(raw)[_FV_HEADER_STRUCT.size :]
+    for slot_idx, comp_type, ts_sec, payload_size, digest_bytes, codec, raw_size in (
+        _FV_CHUNK_STRUCT.iter_unpack(view)
+    ):
+        yield (
+            int(slot_idx),
+            int(comp_type),
+            int(ts_sec),
+            int(payload_size),
+            digest_bytes.hex(),
+            int(codec),
+            int(raw_size),
+        )
+
+
+def _decode_file_version_chunks(chunks_zstd: bytes, chunk_count: int) -> list[SnapshotChunkSpec]:
+    """Decode ``file_versions.chunks_zstd`` back into ``SnapshotChunkSpec`` models."""
+    return [
+        SnapshotChunkSpec(
+            slot_idx=slot_idx,
+            compression_type=comp_type,
+            timestamp_sec=ts_sec,
+            payload_size=payload_size,
+            blob_hash=blob_hash,
+            codec=codec,
+            raw_size=raw_size,
+        )
+        for slot_idx, comp_type, ts_sec, payload_size, blob_hash, codec, raw_size in (
+            _iter_file_version_chunk_tuples(chunks_zstd, chunk_count)
+        )
+    ]
+
+
+def _iter_file_version_chunk_hashes(chunks_zstd: bytes, chunk_count: int) -> Iterator[str]:
+    """Yield blob hashes referenced by ``chunks_zstd`` without allocating Pydantic models."""
+    if chunk_count == 0 or not chunks_zstd:
+        return
+    raw = _decompress_file_version_raw(chunks_zstd, chunk_count)
+    view = memoryview(raw)[_FV_HEADER_STRUCT.size :]
+    for _slot, _comp, _ts, _psz, digest_bytes, _codec, _rsz in _FV_CHUNK_STRUCT.iter_unpack(view):
+        yield digest_bytes.hex()
+
+
+def _compute_initial_pack_live_bytes(
+    pack_total_bytes: int,
+    entries: Sequence[PackEntryMeta],
+    used_hashes: set[str],
+) -> int:
+    """Compute initial ``packs.live_bytes`` accounting proportionally for header/footer bytes."""
+    total_count = len(entries)
+    used_count = len(used_hashes)
+    if total_count <= 0 or used_count <= 0:
+        return 0
+    if used_count >= total_count:
+        return pack_total_bytes
+    all_entry_bytes = sum(e.wire_len + _PACK_ENTRY_OVERHEAD_BYTES for e in entries)
+    used_entry_bytes = sum(
+        e.wire_len + _PACK_ENTRY_OVERHEAD_BYTES
+        for e in entries
+        if e.blob_hash in used_hashes
+    )
+    overhead = max(0, pack_total_bytes - all_entry_bytes)
+    return min(pack_total_bytes, used_entry_bytes + (overhead * used_count) // total_count)
+
+
+def _decrement_pack_live_bytes_locked(
+    conn: sqlite3.Connection,
+    pack_id: str,
+    removed_entry_bytes: int,
+    now_ts: float,
+) -> int:
+    """Recompute ``packs.blob_count`` & ``live_bytes`` after removing blobs from ``pack_id``.
+
+    Must be called inside an active SQLite write transaction after the ``blobs``
+    rows referencing ``pack_id`` have already been deleted or reassigned.
+    Returns the remaining live blob count for ``pack_id``.
+    """
+    row = conn.execute(
+        "SELECT total_bytes, live_bytes, blob_count FROM packs WHERE pack_id = ?",
+        (pack_id,),
+    ).fetchone()
+    if row is None:
+        return 0
+    total_b = int(row["total_bytes"])
+    old_live = int(row["live_bytes"])
+    old_cnt = int(row["blob_count"])
+    rem_row = conn.execute(
+        "SELECT COUNT(*) AS cnt, "
+        "COALESCE(SUM(COALESCE(pack_wire_len, 0) + ?), 0) AS rem_entry_bytes "
+        "FROM blobs WHERE pack_id = ?",
+        (_PACK_ENTRY_OVERHEAD_BYTES, pack_id),
+    ).fetchone()
+    rem_cnt = int(rem_row["cnt"]) if rem_row is not None else 0
+    rem_entry_bytes = int(rem_row["rem_entry_bytes"]) if rem_row is not None else 0
+    if rem_cnt <= 0:
+        conn.execute(
+            "UPDATE packs SET blob_count = 0, live_bytes = 0, "
+            "obsolete_at = COALESCE(obsolete_at, ?) WHERE pack_id = ?",
+            (now_ts, pack_id),
+        )
+        return 0
+    if old_cnt > 0:
+        prev_overhead = max(0, old_live - removed_entry_bytes - rem_entry_bytes)
+        rem_overhead = (prev_overhead * rem_cnt) // old_cnt
+        new_live = min(total_b, rem_entry_bytes + rem_overhead)
+    else:
+        new_live = min(total_b, rem_entry_bytes)
+    conn.execute(
+        "UPDATE packs SET blob_count = ?, live_bytes = ? WHERE pack_id = ?",
+        (rem_cnt, new_live, pack_id),
+    )
+    return rem_cnt
 
 
 def _ensure_dir_no_symlinks(resolved_root: Path, rel_parts: Sequence[str]) -> Path:
@@ -616,6 +1010,30 @@ class _StagedBlob:
     target_path: Path
     size_bytes: int
     tmp_path: Path | None
+    raw_bytes: bytes | None = None
+
+
+@dataclass(slots=True)
+class _PreparedFileEntry:
+    spec: SnapshotFileSpec
+    version_id: str
+    chunks_zstd: bytes
+
+
+@dataclass(slots=True)
+class _PreparedCommitInputs:
+    base_rev: int
+    host_epoch: int
+    host_id: str
+    actor: str
+    kind: SnapshotKind
+    note: str
+    raw_bytes_equivalent: int
+    uploaded_bytes: int
+    files: list[_PreparedFileEntry]
+    deleted: list[str]
+    referenced_sizes: dict[str, int]
+    canonical_nbt_blobs: dict[str, int]
 
 
 class SnapshotStore:
@@ -647,6 +1065,13 @@ class SnapshotStore:
         cold_archive_max_duration_seconds: float | None = (
             DEFAULT_COLD_ARCHIVE_MAX_DURATION_SECONDS
         ),
+        pack_backend: PackBackend | None = None,
+        pack_target_bytes: int = DEFAULT_PACK_TARGET_BYTES,
+        max_staging_blob_bytes: int | None = None,
+        orphan_staging_grace_seconds: float = DEFAULT_ORPHAN_STAGING_GRACE_SECONDS,
+        max_cached_snapshot_chunks: int = DEFAULT_MAX_CACHED_SNAPSHOT_CHUNKS,
+        presign_ttl_seconds: int = DEFAULT_PRESIGN_TTL_SECONDS,
+        owns_pack_backend: bool = True,
     ) -> None:
         """Configure paths and bounds without performing any filesystem or SQLite I/O."""
         self._db_path = db_path
@@ -696,6 +1121,30 @@ class SnapshotStore:
         self._cold_archive_max_duration_seconds = _validate_optional_positive_timeout(
             cold_archive_max_duration_seconds, name="cold_archive_max_duration_seconds"
         )
+        self._pack_backend: PackBackend | None = pack_backend
+        self._owns_pack_backend: bool = bool(owns_pack_backend)
+        self._pack_target_bytes = _validate_int_bound(
+            pack_target_bytes, name="pack_target_bytes", minimum=1
+        )
+        self._max_staging_blob_bytes: int | None = (
+            None
+            if max_staging_blob_bytes is None
+            else _validate_int_bound(
+                max_staging_blob_bytes, name="max_staging_blob_bytes", minimum=0
+            )
+        )
+        self._orphan_staging_grace_seconds = _validate_non_negative_float(
+            orphan_staging_grace_seconds, name="orphan_staging_grace_seconds"
+        )
+        self._max_cached_snapshot_chunks = _validate_int_bound(
+            max_cached_snapshot_chunks, name="max_cached_snapshot_chunks", minimum=0
+        )
+        self._presign_ttl_seconds = _validate_int_bound(
+            presign_ttl_seconds, name="presign_ttl_seconds", minimum=1
+        )
+        if self._presign_ttl_seconds > 3600:
+            raise ValueError("presign_ttl_seconds must be <= 3600.")
+        self._backend_supports_presign_cache: bool | None = None
 
         self._write_lock = threading.Lock()
         self._inflight_lock = threading.Lock()
@@ -718,6 +1167,59 @@ class SnapshotStore:
     def blobs_dir(self) -> Path:
         """Root directory holding sharded content-addressed BLAKE3 blobs."""
         return self._blobs_dir
+
+    @property
+    def pack_backend(self) -> PackBackend | None:
+        """Optional immutable ``.phpack`` storage backend (``None`` for loose shard mode)."""
+        return self._pack_backend
+
+    @property
+    def pack_target_bytes(self) -> int:
+        """Target byte ceiling for newly sealed ``.phpack`` packfiles."""
+        return self._pack_target_bytes
+
+    @property
+    def presign_ttl_seconds(self) -> int:
+        """Default expiry TTL in seconds for presigned packfile ``Range`` URLs."""
+        return self._presign_ttl_seconds
+
+    @property
+    def max_cached_snapshot_chunks(self) -> int:
+        """Maximum chunk count permitted inside an in-memory cached snapshot detail."""
+        return self._max_cached_snapshot_chunks
+
+    @property
+    def orphan_staging_grace_seconds(self) -> float:
+        """Grace window during which active multi-GB uploads use ``max_staging_blob_bytes``."""
+        return self._orphan_staging_grace_seconds
+
+    @property
+    def max_staging_blob_bytes(self) -> int:
+        """Effective active staging byte limit for uncommitted uploads within grace."""
+        return self._effective_staging_blob_limit()
+
+    def _effective_staging_blob_limit(self) -> int:
+        if self._max_staging_blob_bytes is not None:
+            return self._max_staging_blob_bytes
+        if self._max_orphan_blob_bytes >= _STAGING_AUTO_SCALE_THRESHOLD_BYTES:
+            return max(self._max_orphan_blob_bytes, DEFAULT_MAX_STAGING_BLOB_BYTES)
+        return self._max_orphan_blob_bytes
+
+    def _backend_requires_presign_grace(self) -> bool:
+        if self._pack_backend is None or isinstance(self._pack_backend, LocalPackBackend):
+            return False
+        if self._backend_supports_presign_cache is None:
+            try:
+                probe = self._pack_backend.presign_get_url("0" * 32, expires_seconds=60)
+            except Exception:
+                probe = None
+            self._backend_supports_presign_cache = probe is not None
+        return self._backend_supports_presign_cache
+
+    def _default_pack_obsolete_grace(self) -> float:
+        if self._backend_requires_presign_grace():
+            return float(self._presign_ttl_seconds) + _S3_OBSOLETE_PACK_EXTRA_GRACE_SECONDS
+        return 0.0
 
     @property
     def policy(self) -> SyncPolicy:
@@ -885,6 +1387,133 @@ class SnapshotStore:
             unlink_quietly(tmp)
             raise
 
+    @staticmethod
+    def _migrate_v1_to_v2_locked(conn: sqlite3.Connection) -> None:
+        """Idempotently migrate a schema v1 ``snapshots.db`` to v2 without CASCADE-wiping chunks.
+
+        Runs ``PRAGMA foreign_keys = OFF`` strictly outside any transaction so rebuilding
+        ``snapshot_files`` (to add ``fixed_64k`` and ``version_id``) does not cascade-delete
+        legacy ``snapshot_chunks`` rows, then validates all FKs with ``PRAGMA foreign_key_check``
+        before ``COMMIT`` and restores ``PRAGMA foreign_keys = ON`` in ``finally:``.
+        """
+        conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(_CREATE_PACKS_SQL)
+                conn.execute(_CREATE_IDX_PACKS_OBSOLETE_SQL)
+
+                existing_blob_cols = {
+                    str(r["name"]) for r in conn.execute("PRAGMA table_info(blobs)").fetchall()
+                }
+                blob_alters: tuple[tuple[str, str], ...] = (
+                    (
+                        "codec",
+                        "ALTER TABLE blobs ADD COLUMN codec INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK (codec IN (0, 1))",
+                    ),
+                    (
+                        "raw_size",
+                        "ALTER TABLE blobs ADD COLUMN raw_size INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK (raw_size >= 0)",
+                    ),
+                    (
+                        "pack_id",
+                        "ALTER TABLE blobs ADD COLUMN pack_id TEXT NULL REFERENCES packs(pack_id)",
+                    ),
+                    (
+                        "pack_offset",
+                        "ALTER TABLE blobs ADD COLUMN pack_offset INTEGER NULL "
+                        "CHECK (pack_offset IS NULL OR pack_offset >= 0)",
+                    ),
+                    (
+                        "pack_wire_len",
+                        "ALTER TABLE blobs ADD COLUMN pack_wire_len INTEGER NULL "
+                        "CHECK (pack_wire_len IS NULL OR pack_wire_len >= 0)",
+                    ),
+                    (
+                        "pack_flags",
+                        "ALTER TABLE blobs ADD COLUMN pack_flags INTEGER NULL "
+                        "CHECK (pack_flags IS NULL OR pack_flags IN (0, 1))",
+                    ),
+                )
+                for col_name, alter_sql in blob_alters:
+                    if col_name not in existing_blob_cols:
+                        conn.execute(alter_sql)
+                conn.execute(_CREATE_IDX_BLOBS_PACK_SQL)
+
+                conn.execute(_CREATE_FILE_VERSIONS_SQL)
+
+                sf_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(snapshot_files)").fetchall()
+                }
+                sf_sql_row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'snapshot_files'"
+                ).fetchone()
+                sf_sql = str(sf_sql_row["sql"]) if sf_sql_row is not None else ""
+                if sf_cols and ("version_id" not in sf_cols or "fixed_64k" not in sf_sql):
+                    conn.execute("DROP TABLE IF EXISTS snapshot_files_v2")
+                    conn.execute(
+                        """
+                        CREATE TABLE snapshot_files_v2 (
+                            rev INTEGER NOT NULL REFERENCES snapshots(rev) ON DELETE CASCADE,
+                            path TEXT NOT NULL,
+                            mode TEXT NOT NULL CHECK (
+                                mode IN (
+                                    'whole', 'fixed_4k', 'fixed_64k', 'anvil_mca', 'anvil_empty'
+                                )
+                            ),
+                            size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+                            sha256_hex TEXT NOT NULL DEFAULT '',
+                            blake3_hex TEXT NOT NULL,
+                            blob_hash TEXT NULL REFERENCES blobs(hash),
+                            mtime_ns INTEGER NOT NULL DEFAULT 0 CHECK (mtime_ns >= 0),
+                            version_id TEXT NULL REFERENCES file_versions(version_id),
+                            PRIMARY KEY (rev, path)
+                        ) WITHOUT ROWID
+                        """
+                    )
+                    if "version_id" in sf_cols:
+                        conn.execute(
+                            "INSERT INTO snapshot_files_v2 "
+                            "(rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                            "blob_hash, mtime_ns, version_id) "
+                            "SELECT rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                            "blob_hash, mtime_ns, version_id FROM snapshot_files"
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO snapshot_files_v2 "
+                            "(rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                            "blob_hash, mtime_ns, version_id) "
+                            "SELECT rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                            "blob_hash, mtime_ns, NULL FROM snapshot_files"
+                        )
+                    conn.execute("DROP TABLE snapshot_files")
+                    conn.execute("ALTER TABLE snapshot_files_v2 RENAME TO snapshot_files")
+
+                conn.execute(_CREATE_IDX_SNAPSHOT_FILES_VERSION_SQL)
+
+                fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                if fk_violations:
+                    raise SnapshotStoreError(
+                        f"Schema v1->v2 migration failed foreign_key_check "
+                        f"({len(fk_violations)} violation(s))."
+                    )
+
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+                    (_SCHEMA_VERSION,),
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON")
+
     def _ensure_open_locked(self) -> sqlite3.Connection:
         if self._conn is not None:
             return self._conn
@@ -899,6 +1528,44 @@ class SnapshotStore:
         conn = open_sqlite_wal(self._db_path)
         conn.isolation_level = None  # Explicit BEGIN IMMEDIATE / COMMIT / ROLLBACK
         try:
+            has_meta = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+                ).fetchone()
+                is not None
+            )
+            needs_migration = False
+            if has_meta:
+                ver_row = conn.execute(
+                    "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                if ver_row is not None:
+                    existing_ver = str(ver_row["value"])
+                    if existing_ver == "1":
+                        needs_migration = True
+                    elif existing_ver != _SCHEMA_VERSION:
+                        raise SnapshotStoreError(
+                            f"Unsupported snapshots.db schema_version: {existing_ver!r}."
+                        )
+            if not needs_migration:
+                has_sf = (
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type = 'table' AND name = 'snapshot_files'"
+                    ).fetchone()
+                    is not None
+                )
+                if has_sf:
+                    sf_cols = {
+                        str(r["name"])
+                        for r in conn.execute("PRAGMA table_info(snapshot_files)").fetchall()
+                    }
+                    if "version_id" not in sf_cols:
+                        needs_migration = True
+
+            if needs_migration:
+                self._migrate_v1_to_v2_locked(conn)
+
             conn.execute("BEGIN IMMEDIATE")
             for stmt in _SCHEMA_SQL:
                 conn.execute(stmt)
@@ -915,7 +1582,8 @@ class SnapshotStore:
             conn.execute("COMMIT")
         except BaseException:
             with contextlib.suppress(sqlite3.Error):
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
             conn.close()
             raise
 
@@ -932,13 +1600,16 @@ class SnapshotStore:
         await anyio.to_thread.run_sync(self.open_sync)
 
     def close_sync(self) -> None:
-        """Close the underlying SQLite connection and clear the snapshot LRU cache."""
+        """Close SQLite connection, owned ``pack_backend``, and clear the snapshot LRU cache."""
         with self._write_lock:
             conn = self._conn
             self._conn = None
             if conn is not None:
                 with contextlib.suppress(sqlite3.Error):
                     conn.close()
+            if self._pack_backend is not None and self._owns_pack_backend:
+                with contextlib.suppress(Exception):
+                    self._pack_backend.close()
         with self._cache_lock:
             self._snapshot_cache.clear()
 
@@ -989,6 +1660,92 @@ class SnapshotStore:
             if row is not None:
                 found[str(row["hash"])] = (int(row["size_bytes"]), int(row["ref_count"]))
         return found
+
+    def _query_orphan_bytes_locked(
+        self,
+        conn: sqlite3.Connection,
+        now_ts: float,
+    ) -> tuple[int, int]:
+        """Return ``(total_orphan_bytes, stale_orphan_bytes)`` across unreferenced blobs."""
+        stale_cutoff = now_ts - self._orphan_staging_grace_seconds
+        row = conn.execute(
+            "SELECT "
+            "  COALESCE(SUM(size_bytes), 0) AS total, "
+            "  COALESCE(SUM(CASE WHEN created_at < ? THEN size_bytes ELSE 0 END), 0) AS stale "
+            "FROM blobs WHERE ref_count = 0 AND hash != ?",
+            (stale_cutoff, EMPTY_BLAKE3),
+        ).fetchone()
+        if row is None:
+            return 0, 0
+        return int(row["total"]), int(row["stale"])
+
+    def _check_orphan_quota(
+        self,
+        total_orphan: int,
+        stale_orphan: int,
+        adding_bytes: int,
+    ) -> None:
+        if adding_bytes <= 0:
+            return
+        staging_limit = self._effective_staging_blob_limit()
+        if total_orphan + adding_bytes > staging_limit:
+            raise BlobQuotaExceededError(
+                f"Unreferenced orphan blob storage quota exceeded ({staging_limit} bytes)."
+            )
+        if stale_orphan > 0 and (
+            stale_orphan >= self._max_orphan_blob_bytes
+            or (
+                self._orphan_staging_grace_seconds == 0.0
+                and stale_orphan + adding_bytes > self._max_orphan_blob_bytes
+            )
+        ):
+            raise BlobQuotaExceededError(
+                "Expired unreferenced orphan blob storage quota exceeded "
+                f"({self._max_orphan_blob_bytes} bytes)."
+            )
+
+    def _collect_pinned_hashes_and_packs_locked(
+        self,
+        conn: sqlite3.Connection,
+        pinned_revs: set[int],
+    ) -> tuple[set[str], set[str]]:
+        """Collect all blob hashes and ``pack_id``s referenced by ``pinned_revs``."""
+        pinned_hashes: set[str] = set()
+        for pinned_rev in pinned_revs:
+            for frow in conn.execute(
+                "SELECT blob_hash FROM snapshot_files WHERE rev = ? AND blob_hash IS NOT NULL",
+                (pinned_rev,),
+            ):
+                pinned_hashes.add(str(frow["blob_hash"]))
+            for crow in conn.execute(
+                "SELECT blob_hash FROM snapshot_chunks WHERE rev = ?",
+                (pinned_rev,),
+            ):
+                pinned_hashes.add(str(crow["blob_hash"]))
+            for fvrow in conn.execute(
+                "SELECT DISTINCT fv.blob_hash, fv.chunk_count, fv.chunks_zstd "
+                "FROM snapshot_files sf "
+                "JOIN file_versions fv ON sf.version_id = fv.version_id "
+                "WHERE sf.rev = ?",
+                (pinned_rev,),
+            ):
+                if fvrow["blob_hash"] is not None:
+                    pinned_hashes.add(str(fvrow["blob_hash"]))
+                ccount = int(fvrow["chunk_count"])
+                if ccount > 0:
+                    raw_zst = bytes(fvrow["chunks_zstd"])
+                    for chash in _iter_file_version_chunk_hashes(raw_zst, ccount):
+                        pinned_hashes.add(chash)
+
+        pinned_packs: set[str] = set()
+        for digest in pinned_hashes:
+            prow = conn.execute(
+                "SELECT pack_id FROM blobs WHERE hash = ? AND pack_id IS NOT NULL",
+                (digest,),
+            ).fetchone()
+            if prow is not None and prow["pack_id"] is not None:
+                pinned_packs.add(str(prow["pack_id"]))
+        return pinned_hashes, pinned_packs
 
     def _head_rev_locked(self, conn: sqlite3.Connection) -> int:
         row = conn.execute("SELECT COALESCE(MAX(rev), 0) AS head_rev FROM snapshots").fetchone()
@@ -1060,12 +1817,11 @@ class SnapshotStore:
         """Ingest a ``PHB1`` binary batch atomically with decompression & hash guards.
 
         All frames are decoded and verified against their 32-byte BLAKE3 digests
-        in constant time **before** ``os.fsync()`` and before any shard file or
-        SQLite row is committed. On any error or cancellation, all staged temp
-        files are removed and in-flight orphan byte reservations are released
-        inside a shielded cancel scope. Existing immutable shard files are never
-        overwritten, and their ``created_at`` timestamp is bumped atomically to
-        avoid races with background GC.
+        in constant time **before** any ``os.fsync()``, ``pack_backend.put_pack()``,
+        or SQLite commit. When ``pack_backend`` is configured, new blobs are sealed
+        into immutable ``<= pack_target_bytes`` ``.phpack`` files outside
+        ``SessionStore._async_lock`` (skipping pack writes when all hashes already
+        exist) and committed atomically inside Phase 2.
         """
         eff_wire = (
             self._max_batch_wire_bytes
@@ -1092,12 +1848,14 @@ class SnapshotStore:
             )
             staged: dict[str, _StagedBlob] = {}
             staged_tmp_paths: list[Path] = []
+            uncommitted_pack_ids: list[str] = []
             reserved_ref: list[int] = [0]
             ordered_hashes: list[str] = []
             dup_in_batch = 0
             total_raw_bytes = 0
             total_payload_wire_bytes = 0
             frame_count = 0
+            use_packs = self._pack_backend is not None
 
             def _release_reservation() -> None:
                 with self._inflight_lock:
@@ -1105,6 +1863,16 @@ class SnapshotStore:
                     if amt > 0:
                         self._inflight_orphan_bytes = max(0, self._inflight_orphan_bytes - amt)
                         reserved_ref[0] = 0
+
+            # Hoist orphan SUM query once per batch instead of repeating on every frame.
+            def _fetch_initial_orphan_bytes() -> tuple[int, int]:
+                with self._write_lock:
+                    conn = self._ensure_open_locked()
+                    return self._query_orphan_bytes_locked(conn, time.time())
+
+            base_total_orphan, base_stale_orphan = await anyio.to_thread.run_sync(
+                _fetch_initial_orphan_bytes
+            )
 
             try:
                 header = await reader.read_exact(
@@ -1159,7 +1927,7 @@ class SnapshotStore:
                         _already_staged: bool = already_staged,
                         _prior_wire: int = prior_wire,
                         _prior_raw: int = prior_raw,
-                    ) -> tuple[int, Path | None]:
+                    ) -> tuple[int, Path | None, bytes | None]:
                         if _flags == BLOB_FLAG_RAW:
                             if len(_wire) > _remaining:
                                 raise BlobTooLargeError(
@@ -1190,40 +1958,46 @@ class SnapshotStore:
                                 f"BLAKE3 mismatch for blob {_expected}: got {actual_hex}."
                             )
 
+                        raw_size = len(raw_bytes)
                         if _already_staged or _expected == EMPTY_BLAKE3:
-                            return len(raw_bytes), None
+                            return raw_size, None, None
+
+                        if use_packs:
+                            try:
+                                with self._inflight_lock:
+                                    self._check_orphan_quota(
+                                        base_total_orphan + self._inflight_orphan_bytes,
+                                        base_stale_orphan,
+                                        raw_size,
+                                    )
+                                    self._inflight_orphan_bytes += raw_size
+                                    reserved_ref[0] += raw_size
+                            except BlobQuotaExceededError:
+                                with self._write_lock:
+                                    conn = self._ensure_open_locked()
+                                    if conn.execute(
+                                        "SELECT 1 FROM blobs WHERE hash = ?",
+                                        (_expected,),
+                                    ).fetchone():
+                                        return raw_size, None, None
+                                raise
+                            return raw_size, None, raw_bytes
+
                         if _target.is_symlink():
                             raise InvalidBlobHashError(
                                 f"Refusing symlinked blob shard for {_expected}."
                             )
-                        # Stage verified temp file if missing on disk. If already present on disk,
-                        # skip overwriting/fsyncing immutable content; atomic commit below bumps
-                        # created_at and protects against GC races.
                         if _target.is_file():
-                            return len(raw_bytes), None
+                            return raw_size, None, None
 
-                        raw_size = len(raw_bytes)
-                        with self._write_lock:
-                            conn = self._ensure_open_locked()
-                            orphan_row = conn.execute(
-                                "SELECT COALESCE(SUM(size_bytes), 0) AS total "
-                                "FROM blobs WHERE ref_count = 0 AND hash != ?",
-                                (EMPTY_BLAKE3,),
-                            ).fetchone()
-                            current_orphan = (
-                                int(orphan_row["total"]) if orphan_row is not None else 0
+                        with self._inflight_lock:
+                            self._check_orphan_quota(
+                                base_total_orphan + self._inflight_orphan_bytes,
+                                base_stale_orphan,
+                                raw_size,
                             )
-                            with self._inflight_lock:
-                                if (
-                                    current_orphan + self._inflight_orphan_bytes + raw_size
-                                    > self._max_orphan_blob_bytes
-                                ):
-                                    raise BlobQuotaExceededError(
-                                        "Unreferenced orphan blob storage quota exceeded "
-                                        f"({self._max_orphan_blob_bytes} bytes)."
-                                    )
-                                self._inflight_orphan_bytes += raw_size
-                                reserved_ref[0] += raw_size
+                            self._inflight_orphan_bytes += raw_size
+                            reserved_ref[0] += raw_size
 
                         try:
                             tmp_path = _write_verified_temp_blob(_target, raw_bytes)
@@ -1235,9 +2009,11 @@ class SnapshotStore:
                                 reserved_ref[0] = max(0, reserved_ref[0] - raw_size)
                             raise
                         staged_tmp_paths.append(tmp_path)
-                        return raw_size, tmp_path
+                        return raw_size, tmp_path, None
 
-                    raw_len, tmp_path = await anyio.to_thread.run_sync(_decode_verify_and_stage)
+                    raw_len, tmp_path, raw_buf = await anyio.to_thread.run_sync(
+                        _decode_verify_and_stage
+                    )
                     total_payload_wire_bytes += wire_len
                     total_raw_bytes += raw_len
                     if already_staged:
@@ -1248,6 +2024,7 @@ class SnapshotStore:
                         target_path=target_path,
                         size_bytes=raw_len,
                         tmp_path=tmp_path,
+                        raw_bytes=raw_buf,
                     )
                     ordered_hashes.append(expected_hex)
 
@@ -1260,6 +2037,66 @@ class SnapshotStore:
                         hashes=[],
                     )
 
+                # Phase 1 (packed mode): build & persist immutable .phpack file(s) strictly
+                # outside SessionStore._async_lock and SnapshotStore._write_lock.
+                written_packs: list[tuple[str, int, tuple[PackEntryMeta, ...]]] = []
+                pack_backend_ref = self._pack_backend
+                if pack_backend_ref is not None:
+                    pack_backend = pack_backend_ref
+
+                    def _write_new_packs() -> list[tuple[str, int, tuple[PackEntryMeta, ...]]]:
+                        with self._write_lock:
+                            conn = self._ensure_open_locked()
+                            existing_pre = self._query_existing_blobs_locked(conn, ordered_hashes)
+
+                        to_pack: list[tuple[str, bytes]] = []
+                        for digest in ordered_hashes:
+                            entry = staged[digest]
+                            if digest == EMPTY_BLAKE3 or digest in existing_pre:
+                                entry.raw_bytes = None
+                                continue
+                            if entry.raw_bytes is not None:
+                                to_pack.append((digest, entry.raw_bytes))
+
+                        if not to_pack:
+                            return []
+
+                        built: list[tuple[str, int, tuple[PackEntryMeta, ...]]] = []
+                        partition: list[tuple[str, bytes, bool]] = []
+                        partition_bytes = 0
+
+                        def _flush_partition() -> None:
+                            nonlocal partition, partition_bytes
+                            if not partition:
+                                return
+                            pack_id = secrets.token_hex(16)
+                            try:
+                                pack_bytes, entries = build_pack_bytes(partition)
+                                pack_backend.put_pack(pack_id, pack_bytes)
+                            except PackFormatError as exc:
+                                raise BlobFormatError(str(exc)) from exc
+                            except PackBackendError as exc:
+                                raise SnapshotStoreError(str(exc)) from exc
+                            uncommitted_pack_ids.append(pack_id)
+                            built.append((pack_id, len(pack_bytes), entries))
+                            for h_packed, _, _ in partition:
+                                staged[h_packed].raw_bytes = None
+                            partition = []
+                            partition_bytes = 0
+
+                        for digest, raw_data in to_pack:
+                            item_len = len(raw_data)
+                            if partition and partition_bytes + item_len > self._pack_target_bytes:
+                                _flush_partition()
+                            partition.append((digest, raw_data, True))
+                            partition_bytes += item_len
+                        _flush_partition()
+                        return built
+
+                    written_packs = await anyio.to_thread.run_sync(_write_new_packs)
+
+                unused_packs_to_delete: list[str] = []
+
                 def _commit_staged() -> BlobBatchUploadResponse:
                     now_ts = time.time()
                     moved_targets: list[Path] = []
@@ -1268,72 +2105,138 @@ class SnapshotStore:
                         conn.execute("BEGIN IMMEDIATE")
                         try:
                             existing = self._query_existing_blobs_locked(conn, ordered_hashes)
-                            orphan_row = conn.execute(
-                                "SELECT COALESCE(SUM(size_bytes), 0) AS total "
-                                "FROM blobs WHERE ref_count = 0 AND hash != ?",
-                                (EMPTY_BLAKE3,),
-                            ).fetchone()
-                            current_orphan = (
-                                int(orphan_row["total"]) if orphan_row is not None else 0
+                            current_orphan, current_stale = self._query_orphan_bytes_locked(
+                                conn, now_ts
                             )
-
                             new_orphan_bytes = sum(
                                 staged[h].size_bytes
                                 for h in ordered_hashes
                                 if h != EMPTY_BLAKE3 and h not in existing
                             )
-                            if current_orphan + new_orphan_bytes > self._max_orphan_blob_bytes:
-                                raise BlobQuotaExceededError(
-                                    "Unreferenced orphan blob storage quota exceeded "
-                                    f"({self._max_orphan_blob_bytes} bytes)."
-                                )
+                            self._check_orphan_quota(
+                                current_orphan, current_stale, new_orphan_bytes
+                            )
 
                             stored_count = 0
                             dedup_count = dup_in_batch
                             stored_bytes = 0
 
-                            for digest in ordered_hashes:
-                                entry = staged[digest]
-                                if digest == EMPTY_BLAKE3:
-                                    conn.execute(
-                                        "UPDATE blobs SET created_at = ? WHERE hash = ?",
-                                        (now_ts, EMPTY_BLAKE3),
-                                    )
-                                    dedup_count += 1
-                                    continue
+                            if use_packs:
+                                packed_lookup: dict[str, tuple[str, PackEntryMeta]] = {}
+                                for pack_id, _pack_total_bytes, entries in written_packs:
+                                    for meta in entries:
+                                        packed_lookup[meta.blob_hash] = (pack_id, meta)
 
-                                # Re-validate target containment & non-symlink right before commit.
-                                _, final_target = self._resolve_blob_path(digest)
-                                already_on_disk = final_target.is_file()
-                                if not already_on_disk:
-                                    if entry.tmp_path is None:
+                                pack_used_entries: dict[str, list[PackEntryMeta]] = {}
+                                for digest in ordered_hashes:
+                                    if digest == EMPTY_BLAKE3:
+                                        conn.execute(
+                                            "UPDATE blobs SET created_at = ? WHERE hash = ?",
+                                            (now_ts, EMPTY_BLAKE3),
+                                        )
+                                        dedup_count += 1
+                                        continue
+                                    if digest in existing:
+                                        conn.execute(
+                                            "UPDATE blobs SET created_at = ? WHERE hash = ?",
+                                            (now_ts, digest),
+                                        )
+                                        dedup_count += 1
+                                        continue
+                                    located = packed_lookup.get(digest)
+                                    if located is None:
                                         raise SnapshotStoreError(
                                             f"Blob {digest} disappeared during concurrent GC; "
                                             "retry upload."
                                         )
-                                    final_target.parent.mkdir(parents=True, exist_ok=True)
-                                    os.replace(entry.tmp_path, final_target)
-                                    entry.tmp_path = None
-                                    moved_targets.append(final_target)
+                                    pid, meta = located
+                                    pack_used_entries.setdefault(pid, []).append(meta)
 
-                                if digest in existing:
-                                    conn.execute(
-                                        "UPDATE blobs SET created_at = ? WHERE hash = ?",
-                                        (now_ts, digest),
+                                for pack_id, pack_total_bytes, entries in written_packs:
+                                    used = pack_used_entries.get(pack_id)
+                                    if not used:
+                                        unused_packs_to_delete.append(pack_id)
+                                        continue
+                                    used_set = {m.blob_hash for m in used}
+                                    live_bytes = _compute_initial_pack_live_bytes(
+                                        pack_total_bytes, entries, used_set
                                     )
-                                    dedup_count += 1
-                                else:
                                     conn.execute(
-                                        "INSERT INTO blobs (hash, size_bytes, ref_count, "
-                                        "created_at) VALUES (?, ?, 0, ?) "
-                                        "ON CONFLICT(hash) DO UPDATE "
-                                        "SET created_at = excluded.created_at",
-                                        (digest, entry.size_bytes, now_ts),
+                                        "INSERT INTO packs "
+                                        "(pack_id, total_bytes, live_bytes, blob_count, "
+                                        "created_at, sealed, obsolete_at) "
+                                        "VALUES (?, ?, ?, ?, ?, 1, NULL)",
+                                        (
+                                            pack_id,
+                                            pack_total_bytes,
+                                            live_bytes,
+                                            len(used),
+                                            now_ts,
+                                        ),
                                     )
-                                    stored_count += 1
-                                    stored_bytes += entry.size_bytes
+                                    for meta in used:
+                                        conn.execute(
+                                            "INSERT INTO blobs "
+                                            "(hash, size_bytes, ref_count, created_at, "
+                                            "codec, raw_size, pack_id, pack_offset, "
+                                            "pack_wire_len, pack_flags) "
+                                            "VALUES (?, ?, 0, ?, 0, 0, ?, ?, ?, ?)",
+                                            (
+                                                meta.blob_hash,
+                                                meta.raw_len,
+                                                now_ts,
+                                                pack_id,
+                                                meta.data_offset,
+                                                meta.wire_len,
+                                                meta.flags,
+                                            ),
+                                        )
+                                        stored_count += 1
+                                        stored_bytes += meta.raw_len
+                            else:
+                                for digest in ordered_hashes:
+                                    entry = staged[digest]
+                                    if digest == EMPTY_BLAKE3:
+                                        conn.execute(
+                                            "UPDATE blobs SET created_at = ? WHERE hash = ?",
+                                            (now_ts, EMPTY_BLAKE3),
+                                        )
+                                        dedup_count += 1
+                                        continue
+
+                                    # Re-validate containment & non-symlink before commit.
+                                    _, final_target = self._resolve_blob_path(digest)
+                                    already_on_disk = final_target.is_file()
+                                    if not already_on_disk:
+                                        if entry.tmp_path is None:
+                                            raise SnapshotStoreError(
+                                                f"Blob {digest} disappeared during concurrent GC; "
+                                                "retry upload."
+                                            )
+                                        final_target.parent.mkdir(parents=True, exist_ok=True)
+                                        os.replace(entry.tmp_path, final_target)
+                                        entry.tmp_path = None
+                                        moved_targets.append(final_target)
+
+                                    if digest in existing:
+                                        conn.execute(
+                                            "UPDATE blobs SET created_at = ? WHERE hash = ?",
+                                            (now_ts, digest),
+                                        )
+                                        dedup_count += 1
+                                    else:
+                                        conn.execute(
+                                            "INSERT INTO blobs (hash, size_bytes, ref_count, "
+                                            "created_at) VALUES (?, ?, 0, ?) "
+                                            "ON CONFLICT(hash) DO UPDATE "
+                                            "SET created_at = excluded.created_at",
+                                            (digest, entry.size_bytes, now_ts),
+                                        )
+                                        stored_count += 1
+                                        stored_bytes += entry.size_bytes
 
                             conn.execute("COMMIT")
+                            uncommitted_pack_ids.clear()
                             _release_reservation()
                             self._maybe_checkpoint_locked(conn)
                         except BaseException:
@@ -1351,12 +2254,25 @@ class SnapshotStore:
                         hashes=ordered_hashes,
                     )
 
+                result: BlobBatchUploadResponse
                 if commit_guard is not None:
-                    result = await commit_guard(_commit_staged)
-                    if not isinstance(result, BlobBatchUploadResponse):
+                    raw_result = await commit_guard(_commit_staged)
+                    if not isinstance(raw_result, BlobBatchUploadResponse):
                         raise SnapshotStoreError("commit_guard returned unexpected batch result.")
-                    return result
-                return await anyio.to_thread.run_sync(_commit_staged)
+                    result = raw_result
+                else:
+                    result = await anyio.to_thread.run_sync(_commit_staged)
+
+                if unused_packs_to_delete and self._pack_backend is not None:
+                    pb = self._pack_backend
+
+                    def _drop_unused(ids: list[str] = unused_packs_to_delete) -> None:
+                        for pid in ids:
+                            with contextlib.suppress(Exception):
+                                pb.delete_pack(pid)
+
+                    await anyio.to_thread.run_sync(_drop_unused)
+                return result
             finally:
                 with anyio.CancelScope(shield=True):
                     _release_reservation()
@@ -1373,12 +2289,133 @@ class SnapshotStore:
                                 unlink_quietly(path)
 
                         await anyio.to_thread.run_sync(_cleanup_leftovers)
+                    if uncommitted_pack_ids and self._pack_backend is not None:
+                        orphan_pids = list(uncommitted_pack_ids)
+                        pb_cleanup = self._pack_backend
+
+                        def _cleanup_packs(pids: list[str] = orphan_pids) -> None:
+                            for pid in pids:
+                                with contextlib.suppress(Exception):
+                                    pb_cleanup.delete_pack(pid)
+
+                        await anyio.to_thread.run_sync(_cleanup_packs)
+
+    def _get_blob_location_locked(
+        self,
+        conn: sqlite3.Connection,
+        blob_hash: str,
+    ) -> BlobLocation:
+        try:
+            validated = validate_blake3_hex(blob_hash, name="blob_hash")
+        except ValueError as exc:
+            raise InvalidBlobHashError(str(exc)) from exc
+        row = conn.execute(
+            "SELECT hash, size_bytes, codec, raw_size, "
+            "pack_id, pack_offset, pack_wire_len, pack_flags "
+            "FROM blobs WHERE hash = ?",
+            (validated,),
+        ).fetchone()
+        if row is None:
+            raise BlobNotFoundError(f"Blob not found: {validated}.")
+        return BlobLocation(
+            blob_hash=str(row["hash"]),
+            size_bytes=int(row["size_bytes"]),
+            codec=int(row["codec"]),
+            raw_size=int(row["raw_size"]),
+            pack_id=str(row["pack_id"]) if row["pack_id"] is not None else None,
+            pack_offset=int(row["pack_offset"]) if row["pack_offset"] is not None else None,
+            pack_wire_len=(
+                int(row["pack_wire_len"]) if row["pack_wire_len"] is not None else None
+            ),
+            pack_flags=int(row["pack_flags"]) if row["pack_flags"] is not None else None,
+        )
+
+    async def get_blob_location(self, blob_hash: str) -> BlobLocation:
+        """Return full storage location metadata for a loose or packed CAS blob."""
+        try:
+            validated = validate_blake3_hex(blob_hash, name="blob_hash")
+        except ValueError as exc:
+            raise InvalidBlobHashError(str(exc)) from exc
+
+        def _lookup() -> BlobLocation:
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                return self._get_blob_location_locked(conn, validated)
+
+        return await anyio.to_thread.run_sync(_lookup)
+
+    async def get_blob_info(self, blob_hash: str) -> tuple[int, bool]:
+        """Return ``(size_bytes, is_packed)`` for a loose or packed CAS blob."""
+        loc = await self.get_blob_location(blob_hash)
+        return loc.size_bytes, loc.is_packed
+
+    def _read_packed_blob_sync(self, loc: BlobLocation) -> bytes:
+        if loc.pack_id is None or loc.pack_offset is None or loc.pack_wire_len is None:
+            raise SnapshotStoreError(f"Corrupted packed blob metadata for {loc.blob_hash}.")
+        if loc.pack_flags is None:
+            raise SnapshotStoreError(f"Missing pack_flags metadata for {loc.blob_hash}.")
+        if loc.size_bytes > self._max_blob_bytes:
+            raise BlobTooLargeError(f"Blob {loc.blob_hash} exceeds maximum allowed size.")
+        if self._pack_backend is None:
+            raise SnapshotStoreError(
+                f"Blob {loc.blob_hash} resides in pack '{loc.pack_id}', "
+                "but no pack_backend is configured."
+            )
+        try:
+            wire = self._pack_backend.read_range(loc.pack_id, loc.pack_offset, loc.pack_wire_len)
+        except PackNotFoundError as exc:
+            raise BlobNotFoundError(
+                f"Pack '{loc.pack_id}' missing for blob {loc.blob_hash}."
+            ) from exc
+        except PackFormatError as exc:
+            raise BlobFormatError(str(exc)) from exc
+        except PackBackendError as exc:
+            raise SnapshotStoreError(str(exc)) from exc
+
+        try:
+            return decode_pack_slice(
+                wire,
+                flags=loc.pack_flags,
+                expected_raw_len=loc.size_bytes,
+                expected_hash=loc.blob_hash,
+            )
+        except PackFormatError as exc:
+            if "BLAKE3 mismatch" in str(exc):
+                raise BlobHashMismatchError(str(exc)) from exc
+            raise BlobFormatError(str(exc)) from exc
 
     def _read_blob_bytes_sync(self, blob_hash: str) -> bytes:
-        """Read and verify a blob from disk via ``O_NOFOLLOW`` (called in worker thread)."""
+        """Read and verify a loose or packed blob (called in worker thread)."""
         validated, target = self._resolve_blob_path(blob_hash)
         if validated == EMPTY_BLAKE3:
             return b""
+
+        packed_loc: BlobLocation | None = None
+        with self._write_lock:
+            conn = self._ensure_open_locked()
+            row = conn.execute(
+                "SELECT hash, size_bytes, codec, raw_size, "
+                "pack_id, pack_offset, pack_wire_len, pack_flags "
+                "FROM blobs WHERE hash = ?",
+                (validated,),
+            ).fetchone()
+            if row is not None and row["pack_id"] is not None:
+                packed_loc = BlobLocation(
+                    blob_hash=str(row["hash"]),
+                    size_bytes=int(row["size_bytes"]),
+                    codec=int(row["codec"]),
+                    raw_size=int(row["raw_size"]),
+                    pack_id=str(row["pack_id"]),
+                    pack_offset=int(row["pack_offset"]) if row["pack_offset"] is not None else None,
+                    pack_wire_len=(
+                        int(row["pack_wire_len"]) if row["pack_wire_len"] is not None else None
+                    ),
+                    pack_flags=int(row["pack_flags"]) if row["pack_flags"] is not None else None,
+                )
+
+        if packed_loc is not None:
+            return self._read_packed_blob_sync(packed_loc)
+
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(target, flags)
@@ -1399,6 +2436,105 @@ class SnapshotStore:
             if fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
+
+    async def read_blob_bytes(self, blob_hash: str) -> bytes:
+        """Read the raw bytes of a loose or packed CAS blob off the event loop."""
+        try:
+            validated = validate_blake3_hex(blob_hash, name="blob_hash")
+        except ValueError as exc:
+            raise InvalidBlobHashError(str(exc)) from exc
+        return await anyio.to_thread.run_sync(self._read_blob_bytes_sync, validated)
+
+    async def presign_blob_ranges(
+        self,
+        hashes: Sequence[str],
+        *,
+        expires_seconds: int | None = None,
+    ) -> BlobPresignResponse:
+        """Return grouped presigned ``Range`` descriptors for packed blobs and fallbacks."""
+        if len(hashes) > MAX_BLOBS_FETCH_REQUEST:
+            raise BlobFormatError(
+                f"presign_blob_ranges accepts at most {MAX_BLOBS_FETCH_REQUEST} hashes."
+            )
+        ttl = (
+            self._presign_ttl_seconds
+            if expires_seconds is None
+            else min(_validate_int_bound(expires_seconds, name="expires_seconds", minimum=1), 3600)
+        )
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in hashes:
+            try:
+                validated = validate_blake3_hex(raw, name="hash")
+            except ValueError as exc:
+                raise InvalidBlobHashError(str(exc)) from exc
+            if validated not in seen:
+                seen.add(validated)
+                ordered.append(validated)
+
+        if not ordered:
+            return BlobPresignResponse(
+                packs=[],
+                fallback_hashes=[],
+                missing_hashes=[],
+                expires_in=0,
+            )
+
+        def _presign() -> BlobPresignResponse:
+            fallback: list[str] = []
+            missing: list[str] = []
+            pack_groups: dict[str, list[PresignedPackRange]] = {}
+
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                for digest in ordered:
+                    row = conn.execute(
+                        "SELECT size_bytes, pack_id, pack_offset, pack_wire_len, pack_flags "
+                        "FROM blobs WHERE hash = ?",
+                        (digest,),
+                    ).fetchone()
+                    if row is None:
+                        missing.append(digest)
+                        continue
+                    pack_id = row["pack_id"]
+                    if (
+                        digest == EMPTY_BLAKE3
+                        or pack_id is None
+                        or self._pack_backend is None
+                        or row["pack_offset"] is None
+                        or row["pack_wire_len"] is None
+                        or row["pack_flags"] is None
+                    ):
+                        fallback.append(digest)
+                        continue
+                    pack_groups.setdefault(str(pack_id), []).append(
+                        PresignedPackRange(
+                            blob_hash=digest,
+                            offset=int(row["pack_offset"]),
+                            wire_len=int(row["pack_wire_len"]),
+                            raw_len=int(row["size_bytes"]),
+                            flags=int(row["pack_flags"]),
+                        )
+                    )
+
+            packs: list[PresignedPackEntry] = []
+            if pack_groups and self._pack_backend is not None:
+                for pack_id, ranges in pack_groups.items():
+                    ranges.sort(key=lambda item: item.offset)
+                    url = self._pack_backend.presign_get_url(pack_id, expires_seconds=ttl)
+                    if url is None:
+                        fallback.extend(r.blob_hash for r in ranges)
+                    else:
+                        packs.append(PresignedPackEntry(pack_id=pack_id, url=url, ranges=ranges))
+
+            return BlobPresignResponse(
+                packs=packs,
+                fallback_hashes=fallback,
+                missing_hashes=missing,
+                expires_in=ttl if packs else 0,
+            )
+
+        return await anyio.to_thread.run_sync(_presign)
 
     async def get_blob_path(self, blob_hash: str) -> Path:
         """Validate ``blob_hash`` and return the resolved path to its immutable shard file."""
@@ -1671,6 +2807,7 @@ class SnapshotStore:
                     f"anvil_mca file {norm_path!r} must have blob_hash=None."
                 )
             max_mca_bytes = min(DEFAULT_MAX_MCA_BYTES, self._max_file_assembly_bytes)
+            max_nbt_bytes = min(_MAX_RAW_NBT_BYTES, self._max_blob_bytes)
             next_sector = 2
             seen_slots: set[int] = set()
             for chunk in sorted(spec.chunks, key=lambda c: c.slot_idx):
@@ -1701,21 +2838,56 @@ class SnapshotStore:
                         f"({chunk.payload_size!r}) exceeds maximum inline size "
                         f"({MAX_INLINE_PAYLOAD_BYTES} bytes) in {norm_path!r}."
                     )
+                if isinstance(chunk.codec, bool) or chunk.codec not in (
+                    BLOB_CODEC_RAW,
+                    BLOB_CODEC_CANONICAL_NBT,
+                ):
+                    raise SnapshotValidationError(
+                        f"Unsupported chunk codec {chunk.codec!r} in {norm_path!r}."
+                    )
+                if isinstance(chunk.raw_size, bool) or not isinstance(chunk.raw_size, int):
+                    raise SnapshotValidationError(
+                        f"Invalid chunk raw_size {chunk.raw_size!r} in {norm_path!r}."
+                    )
                 try:
                     c_hash = validate_blake3_hex(chunk.blob_hash, name="chunk.blob_hash")
                 except ValueError as exc:
                     raise SnapshotValidationError(str(exc)) from exc
-                if chunk.compression_type & EXTERNAL_CHUNK_FLAG:
-                    if chunk.payload_size != 0 or c_hash != EMPTY_BLAKE3:
+
+                if chunk.codec == BLOB_CODEC_CANONICAL_NBT:
+                    if chunk.compression_type & EXTERNAL_CHUNK_FLAG:
                         raise SnapshotValidationError(
                             f"External chunk slot {chunk.slot_idx} in {norm_path!r} "
-                            "must have payload_size=0 and EMPTY_BLAKE3."
+                            "cannot use codec=1."
                         )
-                elif chunk.payload_size == 0 and c_hash != EMPTY_BLAKE3:
-                    raise SnapshotValidationError(
-                        f"Zero-byte chunk slot {chunk.slot_idx} in {norm_path!r} "
-                        "must reference EMPTY_BLAKE3."
-                    )
+                    if not (0 < chunk.raw_size <= max_nbt_bytes):
+                        raise SnapshotValidationError(
+                            f"anvil_mca codec=1 chunk slot {chunk.slot_idx} raw_size "
+                            f"({chunk.raw_size}) must be in 1..{max_nbt_bytes} in {norm_path!r}."
+                        )
+                    if c_hash == EMPTY_BLAKE3:
+                        raise SnapshotValidationError(
+                            f"anvil_mca codec=1 chunk slot {chunk.slot_idx} in {norm_path!r} "
+                            "must not reference EMPTY_BLAKE3."
+                        )
+                else:
+                    if chunk.raw_size != 0:
+                        raise SnapshotValidationError(
+                            f"anvil_mca codec=0 chunk slot {chunk.slot_idx} in {norm_path!r} "
+                            "must have raw_size=0."
+                        )
+                    if chunk.compression_type & EXTERNAL_CHUNK_FLAG:
+                        if chunk.payload_size != 0 or c_hash != EMPTY_BLAKE3:
+                            raise SnapshotValidationError(
+                                f"External chunk slot {chunk.slot_idx} in {norm_path!r} "
+                                "must have payload_size=0 and EMPTY_BLAKE3."
+                            )
+                    elif chunk.payload_size == 0 and c_hash != EMPTY_BLAKE3:
+                        raise SnapshotValidationError(
+                            f"Zero-byte chunk slot {chunk.slot_idx} in {norm_path!r} "
+                            "must reference EMPTY_BLAKE3."
+                        )
+
                 sector_count = (4 + 1 + chunk.payload_size + SECTOR_BYTES - 1) // SECTOR_BYTES
                 if sector_count < 1 or sector_count > MAX_SECTOR_COUNT:
                     raise SnapshotValidationError(
@@ -1740,6 +2912,8 @@ class SnapshotStore:
                         timestamp_sec=chunk.timestamp_sec,
                         payload_size=chunk.payload_size,
                         blob_hash=c_hash,
+                        codec=chunk.codec,
+                        raw_size=chunk.raw_size,
                     )
                 )
             compacted_size = next_sector * SECTOR_BYTES
@@ -1752,19 +2926,23 @@ class SnapshotStore:
                     f"anvil_mca file {norm_path!r} size_bytes ({spec.size_bytes}) must be a "
                     f"multiple of {SECTOR_BYTES} between {compacted_size} and {max_mca_bytes}."
                 )
-        elif spec.mode == "fixed_4k":
+        elif spec.mode in ("fixed_4k", "fixed_64k"):
+            block_limit = FIXED_BLOCK_BYTES if spec.mode == "fixed_4k" else FIXED_64K_BLOCK_BYTES
+            block_limit_name = (
+                "FIXED_BLOCK_BYTES" if spec.mode == "fixed_4k" else "FIXED_64K_BLOCK_BYTES"
+            )
             if blob_hash is not None:
                 raise SnapshotValidationError(
-                    f"fixed_4k file {norm_path!r} must have blob_hash=None."
+                    f"{spec.mode} file {norm_path!r} must have blob_hash=None."
                 )
             if len(spec.chunks) > DEFAULT_MAX_FIXED_BLOCKS:
                 raise SnapshotValidationError(
-                    f"fixed_4k file {norm_path!r} chunk count ({len(spec.chunks)}) exceeds "
+                    f"{spec.mode} file {norm_path!r} chunk count ({len(spec.chunks)}) exceeds "
                     f"maximum ({DEFAULT_MAX_FIXED_BLOCKS})."
                 )
             if spec.size_bytes > self._max_file_assembly_bytes:
                 raise SnapshotValidationError(
-                    f"fixed_4k file {norm_path!r} size_bytes ({spec.size_bytes}) exceeds "
+                    f"{spec.mode} file {norm_path!r} size_bytes ({spec.size_bytes}) exceeds "
                     f"max_file_assembly_bytes ({self._max_file_assembly_bytes})."
                 )
             sorted_chunks = sorted(spec.chunks, key=lambda c: c.slot_idx)
@@ -1772,16 +2950,21 @@ class SnapshotStore:
             for expected_idx, chunk in enumerate(sorted_chunks):
                 if chunk.slot_idx != expected_idx:
                     raise SnapshotValidationError(
-                        f"fixed_4k chunks for {norm_path!r} must be contiguous from 0."
+                        f"{spec.mode} chunks for {norm_path!r} must be contiguous from 0."
+                    )
+                if chunk.codec != BLOB_CODEC_RAW or chunk.raw_size != 0:
+                    raise SnapshotValidationError(
+                        f"Non-zero codec/raw_size is not permitted in {spec.mode} mode "
+                        f"for {norm_path!r}."
                     )
                 if (
                     isinstance(chunk.payload_size, bool)
                     or not isinstance(chunk.payload_size, int)
-                    or not (0 <= chunk.payload_size <= FIXED_BLOCK_BYTES)
+                    or not (0 <= chunk.payload_size <= block_limit)
                 ):
                     raise SnapshotValidationError(
-                        f"fixed_4k block {chunk.slot_idx} payload_size ({chunk.payload_size!r}) "
-                        f"exceeds FIXED_BLOCK_BYTES ({FIXED_BLOCK_BYTES}) in {norm_path!r}."
+                        f"{spec.mode} block {chunk.slot_idx} payload_size ({chunk.payload_size!r}) "
+                        f"exceeds {block_limit_name} ({block_limit}) in {norm_path!r}."
                     )
                 try:
                     c_hash = validate_blake3_hex(chunk.blob_hash, name="chunk.blob_hash")
@@ -1804,12 +2987,12 @@ class SnapshotStore:
                 )
             if total_chunk_bytes != spec.size_bytes:
                 raise SnapshotValidationError(
-                    f"fixed_4k file {norm_path!r} chunk sum ({total_chunk_bytes}) "
+                    f"{spec.mode} file {norm_path!r} chunk sum ({total_chunk_bytes}) "
                     f"!= size_bytes ({spec.size_bytes})."
                 )
             if spec.size_bytes == 0 and blake3_hex != EMPTY_BLAKE3:
                 raise SnapshotValidationError(
-                    f"Empty fixed_4k file {norm_path!r} must have EMPTY_BLAKE3 digest."
+                    f"Empty {spec.mode} file {norm_path!r} must have EMPTY_BLAKE3 digest."
                 )
 
         return SnapshotFileSpec(
@@ -1849,6 +3032,52 @@ class SnapshotStore:
             etag=_format_snapshot_etag(rev, tree_digest),
         )
 
+    def _load_file_spec_from_row_locked(
+        self,
+        conn: sqlite3.Connection,
+        rev: int,
+        frow: sqlite3.Row,
+        legacy_chunk_map: dict[str, list[SnapshotChunkSpec]] | None = None,
+    ) -> SnapshotFileSpec:
+        fpath = str(frow["path"])
+        mode_val: SnapshotFileMode = str(frow["mode"])  # type: ignore[assignment]
+        raw_blob = frow["blob_hash"]
+        if frow["version_id"] is not None:
+            ccount = int(frow["chunk_count"]) if frow["chunk_count"] is not None else 0
+            chunks = (
+                _decode_file_version_chunks(bytes(frow["chunks_zstd"]), ccount)
+                if ccount > 0
+                else []
+            )
+        elif legacy_chunk_map is not None:
+            chunks = legacy_chunk_map.get(fpath, [])
+        else:
+            crows = conn.execute(
+                "SELECT slot_idx, compression_type, timestamp_sec, payload_size, blob_hash "
+                "FROM snapshot_chunks WHERE rev = ? AND path = ? ORDER BY slot_idx ASC",
+                (rev, fpath),
+            ).fetchall()
+            chunks = [
+                SnapshotChunkSpec(
+                    slot_idx=int(cr["slot_idx"]),
+                    compression_type=int(cr["compression_type"]),
+                    timestamp_sec=int(cr["timestamp_sec"]),
+                    payload_size=int(cr["payload_size"]),
+                    blob_hash=str(cr["blob_hash"]),
+                )
+                for cr in crows
+            ]
+        return SnapshotFileSpec(
+            path=fpath,
+            mode=mode_val,
+            size_bytes=int(frow["size_bytes"]),
+            sha256_hex=str(frow["sha256_hex"]),
+            blake3_hex=str(frow["blake3_hex"]),
+            blob_hash=str(raw_blob) if raw_blob is not None else None,
+            mtime_ns=int(frow["mtime_ns"]),
+            chunks=chunks,
+        )
+
     def _load_tree_locked(
         self,
         conn: sqlite3.Connection,
@@ -1856,48 +3085,164 @@ class SnapshotStore:
     ) -> dict[str, SnapshotFileSpec]:
         if rev == 0:
             return {}
-        chunk_map: dict[str, list[SnapshotChunkSpec]] = {}
-        chunk_rows = conn.execute(
-            "SELECT path, slot_idx, compression_type, timestamp_sec, payload_size, blob_hash "
-            "FROM snapshot_chunks WHERE rev = ? ORDER BY path ASC, slot_idx ASC",
+        file_rows = conn.execute(
+            "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
+            "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
+            "       fv.chunk_count, fv.chunks_zstd "
+            "FROM snapshot_files sf "
+            "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+            "WHERE sf.rev = ? ORDER BY sf.path ASC",
             (rev,),
         ).fetchall()
-        for crow in chunk_rows:
-            cpath = str(crow["path"])
-            chunk_map.setdefault(cpath, []).append(
-                SnapshotChunkSpec(
-                    slot_idx=int(crow["slot_idx"]),
-                    compression_type=int(crow["compression_type"]),
-                    timestamp_sec=int(crow["timestamp_sec"]),
-                    payload_size=int(crow["payload_size"]),
-                    blob_hash=str(crow["blob_hash"]),
+
+        has_legacy = any(frow["version_id"] is None for frow in file_rows)
+        legacy_chunk_map: dict[str, list[SnapshotChunkSpec]] | None = None
+        if has_legacy:
+            legacy_chunk_map = {}
+            chunk_rows = conn.execute(
+                "SELECT path, slot_idx, compression_type, timestamp_sec, payload_size, blob_hash "
+                "FROM snapshot_chunks WHERE rev = ? ORDER BY path ASC, slot_idx ASC",
+                (rev,),
+            ).fetchall()
+            for crow in chunk_rows:
+                cpath = str(crow["path"])
+                legacy_chunk_map.setdefault(cpath, []).append(
+                    SnapshotChunkSpec(
+                        slot_idx=int(crow["slot_idx"]),
+                        compression_type=int(crow["compression_type"]),
+                        timestamp_sec=int(crow["timestamp_sec"]),
+                        payload_size=int(crow["payload_size"]),
+                        blob_hash=str(crow["blob_hash"]),
+                    )
                 )
-            )
 
         tree: dict[str, SnapshotFileSpec] = {}
-        file_rows = conn.execute(
-            "SELECT path, mode, size_bytes, sha256_hex, blake3_hex, blob_hash, mtime_ns "
-            "FROM snapshot_files WHERE rev = ? ORDER BY path ASC",
-            (rev,),
-        ).fetchall()
         for frow in file_rows:
-            fpath = str(frow["path"])
-            mode_val: SnapshotFileMode = str(frow["mode"])  # type: ignore[assignment]
-            raw_blob = frow["blob_hash"]
-            tree[fpath] = SnapshotFileSpec(
-                path=fpath,
-                mode=mode_val,
-                size_bytes=int(frow["size_bytes"]),
-                sha256_hex=str(frow["sha256_hex"]),
-                blake3_hex=str(frow["blake3_hex"]),
-                blob_hash=str(raw_blob) if raw_blob is not None else None,
-                mtime_ns=int(frow["mtime_ns"]),
-                chunks=chunk_map.get(fpath, []),
-            )
+            spec = self._load_file_spec_from_row_locked(conn, rev, frow, legacy_chunk_map)
+            tree[spec.path] = spec
         return tree
+
+    def _compute_rev_tree_digest_locked(self, conn: sqlite3.Connection, rev: int) -> str:
+        """Stream exact v1-compatible BLAKE3 ``tree_digest`` 1 file at a time (< 1 MiB RAM)."""
+        from blake3 import blake3 as blake3_hasher
+
+        hasher = blake3_hasher()
+        cursor = conn.execute(
+            "SELECT sf.path, sf.mode, sf.size_bytes, sf.blake3_hex, sf.blob_hash, "
+            "       sf.version_id, fv.chunk_count, fv.chunks_zstd "
+            "FROM snapshot_files sf "
+            "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+            "WHERE sf.rev = ? ORDER BY sf.path ASC",
+            (rev,),
+        )
+        for row in cursor:
+            fpath = str(row["path"])
+            raw_blob = row["blob_hash"]
+            blob_str = str(raw_blob) if raw_blob is not None else None
+            if row["version_id"] is not None:
+                ccount = int(row["chunk_count"]) if row["chunk_count"] is not None else 0
+                chunk_tuples: Iterable[tuple[int, int, int, int, str, int, int]] = (
+                    _iter_file_version_chunk_tuples(bytes(row["chunks_zstd"]), ccount)
+                    if ccount > 0
+                    else ()
+                )
+            else:
+                crows = conn.execute(
+                    "SELECT slot_idx, compression_type, timestamp_sec, payload_size, blob_hash "
+                    "FROM snapshot_chunks WHERE rev = ? AND path = ? ORDER BY slot_idx ASC",
+                    (rev, fpath),
+                ).fetchall()
+                chunk_tuples = (
+                    (
+                        int(cr["slot_idx"]),
+                        int(cr["compression_type"]),
+                        int(cr["timestamp_sec"]),
+                        int(cr["payload_size"]),
+                        str(cr["blob_hash"]),
+                        BLOB_CODEC_RAW,
+                        0,
+                    )
+                    for cr in crows
+                )
+            _feed_file_to_tree_digest(
+                hasher,
+                path=fpath,
+                mode=str(row["mode"]),
+                size_bytes=int(row["size_bytes"]),
+                blake3_hex=str(row["blake3_hex"]),
+                blob_hash=blob_str,
+                chunk_tuples=chunk_tuples,
+            )
+        return str(hasher.hexdigest())
+
+    def _ensure_file_version_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        spec: SnapshotFileSpec,
+        version_id: str,
+        chunks_zstd: bytes,
+        created_versions: set[str],
+        new_blob_refs: Counter[str],
+    ) -> None:
+        if version_id in created_versions:
+            return
+        exists = conn.execute(
+            "SELECT 1 FROM file_versions WHERE version_id = ?",
+            (version_id,),
+        ).fetchone()
+        if exists is not None:
+            created_versions.add(version_id)
+            return
+        conn.execute(
+            "INSERT INTO file_versions "
+            "(version_id, mode, size_bytes, sha256_hex, blake3_hex, blob_hash, "
+            "chunk_count, chunks_zstd, ref_count) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (
+                version_id,
+                spec.mode,
+                spec.size_bytes,
+                spec.sha256_hex,
+                spec.blake3_hex,
+                spec.blob_hash,
+                len(spec.chunks),
+                chunks_zstd,
+            ),
+        )
+        created_versions.add(version_id)
+        if spec.blob_hash is not None:
+            new_blob_refs[spec.blob_hash] += 1
+        for chunk in spec.chunks:
+            new_blob_refs[chunk.blob_hash] += 1
+
+    def _bump_rev_version_and_blob_refs_locked(
+        self,
+        conn: sqlite3.Connection,
+        new_rev: int,
+        new_blob_refs: Counter[str],
+    ) -> None:
+        ver_rows = conn.execute(
+            "SELECT version_id, COUNT(*) AS cnt FROM snapshot_files "
+            "WHERE rev = ? AND version_id IS NOT NULL GROUP BY version_id",
+            (new_rev,),
+        ).fetchall()
+        if ver_rows:
+            conn.executemany(
+                "UPDATE file_versions SET ref_count = ref_count + ? WHERE version_id = ?",
+                [(int(r["cnt"]), str(r["version_id"])) for r in ver_rows],
+            )
+        if new_blob_refs:
+            conn.executemany(
+                "UPDATE blobs SET ref_count = ref_count + ? WHERE hash = ?",
+                [(count, digest) for digest, count in new_blob_refs.items()],
+            )
 
     def _cache_put(self, detail: SnapshotDetailResponse, etag: str) -> None:
         if self._snapshot_cache_size <= 0:
+            return
+        total_chunks = sum(len(f.chunks) for f in detail.files)
+        if total_chunks > self._max_cached_snapshot_chunks:
             return
         rev = detail.summary.rev
         with self._cache_lock:
@@ -1928,9 +3273,11 @@ class SnapshotStore:
             if candidate_rev in keep_revs or candidate_rev in pinned:
                 continue
             ref_deltas: Counter[str] = Counter()
+            # Legacy v1 rows (version_id IS NULL) own their blob refs directly.
             for frow in conn.execute(
                 "SELECT blob_hash, COUNT(*) AS cnt FROM snapshot_files "
-                "WHERE rev = ? AND blob_hash IS NOT NULL GROUP BY blob_hash",
+                "WHERE rev = ? AND version_id IS NULL AND blob_hash IS NOT NULL "
+                "GROUP BY blob_hash",
                 (candidate_rev,),
             ):
                 ref_deltas[str(frow["blob_hash"])] += int(frow["cnt"])
@@ -1941,7 +3288,42 @@ class SnapshotStore:
             ):
                 ref_deltas[str(crow["blob_hash"])] += int(crow["cnt"])
 
+            # Schema v2 rows reference deduplicated file_versions rows.
+            ver_deltas = [
+                (int(vrow["cnt"]), str(vrow["version_id"]))
+                for vrow in conn.execute(
+                    "SELECT version_id, COUNT(*) AS cnt FROM snapshot_files "
+                    "WHERE rev = ? AND version_id IS NOT NULL GROUP BY version_id",
+                    (candidate_rev,),
+                ).fetchall()
+            ]
+
             conn.execute("DELETE FROM snapshots WHERE rev = ?", (candidate_rev,))
+
+            for cnt, vid in ver_deltas:
+                conn.execute(
+                    "UPDATE file_versions SET ref_count = ref_count - ? WHERE version_id = ?",
+                    (cnt, vid),
+                )
+                dead_fv = conn.execute(
+                    "SELECT blob_hash, chunk_count, chunks_zstd "
+                    "FROM file_versions WHERE version_id = ? AND ref_count = 0",
+                    (vid,),
+                ).fetchone()
+                if dead_fv is not None:
+                    if dead_fv["blob_hash"] is not None:
+                        ref_deltas[str(dead_fv["blob_hash"])] += 1
+                    ccount = int(dead_fv["chunk_count"])
+                    if ccount > 0:
+                        for chash in _iter_file_version_chunk_hashes(
+                            bytes(dead_fv["chunks_zstd"]), ccount
+                        ):
+                            ref_deltas[chash] += 1
+                    conn.execute(
+                        "DELETE FROM file_versions WHERE version_id = ? AND ref_count = 0",
+                        (vid,),
+                    )
+
             for digest, count in ref_deltas.items():
                 if digest == EMPTY_BLAKE3:
                     conn.execute(
@@ -1959,149 +3341,22 @@ class SnapshotStore:
             pruned.append(candidate_rev)
         return pruned
 
-    def _insert_snapshot_tree_locked(
-        self,
-        conn: sqlite3.Connection,
-        *,
-        new_rev: int,
-        parent_rev: int,
-        host_epoch: int,
-        host_id: str,
-        actor: str,
-        kind: SnapshotKind,
-        note: str,
-        tree: dict[str, SnapshotFileSpec],
-        raw_bytes_equivalent: int,
-        uploaded_bytes: int,
-        changed_files: int,
-        deleted_files: int,
-    ) -> SnapshotDetailResponse:
-        sorted_files = [tree[path] for path in sorted(tree)]
-        tree_digest = _compute_tree_digest(tree)
-        file_count = len(sorted_files)
-        total_raw_bytes = sum(item.size_bytes for item in sorted_files)
-        created_at = _utc_now_iso()
-
-        conn.execute(
-            "INSERT INTO snapshots ("
-            "rev, parent_rev, host_epoch, host_id, actor, kind, note, tree_digest, "
-            "file_count, total_raw_bytes, raw_bytes_equivalent, uploaded_bytes, "
-            "changed_files, deleted_files, created_at"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                new_rev,
-                parent_rev,
-                host_epoch,
-                host_id,
-                actor,
-                kind,
-                note,
-                tree_digest,
-                file_count,
-                total_raw_bytes,
-                raw_bytes_equivalent,
-                uploaded_bytes,
-                changed_files,
-                deleted_files,
-                created_at,
-            ),
-        )
-
-        ref_counts: Counter[str] = Counter()
-        file_rows: list[tuple[Any, ...]] = []
-        chunk_rows: list[tuple[Any, ...]] = []
-
-        for spec in sorted_files:
-            file_rows.append(
-                (
-                    new_rev,
-                    spec.path,
-                    spec.mode,
-                    spec.size_bytes,
-                    spec.sha256_hex,
-                    spec.blake3_hex,
-                    spec.blob_hash,
-                    spec.mtime_ns,
-                )
-            )
-            if spec.blob_hash is not None:
-                ref_counts[spec.blob_hash] += 1
-            for chunk in spec.chunks:
-                chunk_rows.append(
-                    (
-                        new_rev,
-                        spec.path,
-                        chunk.slot_idx,
-                        chunk.compression_type,
-                        chunk.timestamp_sec,
-                        chunk.payload_size,
-                        chunk.blob_hash,
-                    )
-                )
-                ref_counts[chunk.blob_hash] += 1
-
-        if file_rows:
-            conn.executemany(
-                "INSERT INTO snapshot_files ("
-                "rev, path, mode, size_bytes, sha256_hex, blake3_hex, blob_hash, mtime_ns"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                file_rows,
-            )
-        if chunk_rows:
-            conn.executemany(
-                "INSERT INTO snapshot_chunks ("
-                "rev, path, slot_idx, compression_type, timestamp_sec, payload_size, blob_hash"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?)",
-                chunk_rows,
-            )
-        if ref_counts:
-            conn.executemany(
-                "UPDATE blobs SET ref_count = ref_count + ? WHERE hash = ?",
-                [(count, digest) for digest, count in ref_counts.items()],
-            )
-
-        etag = _format_snapshot_etag(new_rev, tree_digest)
-        summary = SnapshotSummary(
-            rev=new_rev,
-            parent_rev=parent_rev,
-            host_epoch=host_epoch,
-            host_id=host_id,
-            actor=actor,
-            kind=kind,
-            note=note,
-            tree_digest=tree_digest,
-            file_count=file_count,
-            total_raw_bytes=total_raw_bytes,
-            raw_bytes_equivalent=raw_bytes_equivalent,
-            uploaded_bytes=uploaded_bytes,
-            changed_files=changed_files,
-            deleted_files=deleted_files,
-            created_at=created_at,
-            etag=etag,
-        )
-        return SnapshotDetailResponse(summary=summary, files=sorted_files)
-
-    def commit_snapshot_sync(
+    def _prepare_commit_inputs(
         self,
         *,
         base_rev: int,
         host_epoch: int,
         host_id: str,
         files: Sequence[SnapshotFileSpec],
-        deleted: Sequence[str] = (),
-        actor: str = "",
-        kind: SnapshotKind = "commit",
-        note: str = "",
-        raw_bytes_equivalent: int = 0,
-        uploaded_bytes: int = 0,
-        bypass_host_policy: bool = False,
-    ) -> SnapshotDetailResponse:
-        """Atomically commit a new snapshot revision synchronously under ``_write_lock``.
-
-        Designed to be invoked directly inside
-        ``session_store.run_if_active_host(token, ..., expected_epoch=...)`` so
-        the global lock order holds strictly without epoch TOCTOU (Amendment #2).
-        """
+        deleted: Sequence[str],
+        actor: str,
+        kind: SnapshotKind,
+        note: str,
+        raw_bytes_equivalent: int,
+        uploaded_bytes: int,
+        bypass_host_policy: bool,
+    ) -> _PreparedCommitInputs:
+        """Phase-1 CPU-only validation and ``file_versions`` encoding outside all locks."""
         _validate_int_bound(base_rev, name="base_rev", minimum=0)
         _validate_int_bound(host_epoch, name="host_epoch", minimum=0)
         _validate_int_bound(raw_bytes_equivalent, name="raw_bytes_equivalent", minimum=0)
@@ -2113,9 +3368,10 @@ class SnapshotStore:
         if len(note) > 512:
             raise SnapshotValidationError("note must be at most 512 characters.")
 
-        normalized_files: list[SnapshotFileSpec] = []
+        prepared_files: list[_PreparedFileEntry] = []
         seen_file_folded: set[str] = set()
         referenced_sizes: dict[str, int] = {}
+        canonical_nbt_blobs: dict[str, int] = {}
 
         for raw_spec in files:
             spec = self._validate_and_normalize_file_spec(
@@ -2135,13 +3391,25 @@ class SnapshotStore:
                     )
                 referenced_sizes[spec.blob_hash] = spec.size_bytes
             for chunk in spec.chunks:
+                expected_blob_sz = (
+                    chunk.raw_size
+                    if chunk.codec == BLOB_CODEC_CANONICAL_NBT
+                    else chunk.payload_size
+                )
                 prev_sz = referenced_sizes.get(chunk.blob_hash)
-                if prev_sz is not None and prev_sz != chunk.payload_size:
+                if prev_sz is not None and prev_sz != expected_blob_sz:
                     raise SnapshotValidationError(
                         f"Conflicting size declarations for blob {chunk.blob_hash}."
                     )
-                referenced_sizes[chunk.blob_hash] = chunk.payload_size
-            normalized_files.append(spec)
+                referenced_sizes[chunk.blob_hash] = expected_blob_sz
+                if chunk.codec == BLOB_CODEC_CANONICAL_NBT:
+                    canonical_nbt_blobs[chunk.blob_hash] = chunk.raw_size
+
+            version_id = _compute_file_version_id(spec)
+            chunks_zstd = _encode_file_version_chunks(spec.chunks) if spec.chunks else b""
+            prepared_files.append(
+                _PreparedFileEntry(spec=spec, version_id=version_id, chunks_zstd=chunks_zstd)
+            )
 
         normalized_deleted: list[str] = []
         seen_del_folded: set[str] = set()
@@ -2170,25 +3438,55 @@ class SnapshotStore:
             seen_del_folded.add(folded)
             normalized_deleted.append(norm_del)
 
+        cleaned_host = host_id.strip()
+        cleaned_actor = actor.strip() if actor else cleaned_host
+        return _PreparedCommitInputs(
+            base_rev=base_rev,
+            host_epoch=host_epoch,
+            host_id=cleaned_host,
+            actor=cleaned_actor,
+            kind=kind,
+            note=note,
+            raw_bytes_equivalent=raw_bytes_equivalent,
+            uploaded_bytes=uploaded_bytes,
+            files=prepared_files,
+            deleted=normalized_deleted,
+            referenced_sizes=referenced_sizes,
+            canonical_nbt_blobs=canonical_nbt_blobs,
+        )
+
+    def _commit_prepared_sync(
+        self,
+        prepared: _PreparedCommitInputs,
+        *,
+        include_files: bool = True,
+    ) -> SnapshotDetailResponse:
+        """Phase-2 atomic SQLite commit in ``O(dirty_files)`` with monotonic epoch check."""
         pruned_revs: list[int] = []
         with self._write_lock:
             conn = self._ensure_open_locked()
             conn.execute("BEGIN IMMEDIATE")
             try:
                 head = self._head_rev_locked(conn)
-                if base_rev != head:
-                    raise BaseRevMismatchError(base_rev, head)
+                if prepared.base_rev != head:
+                    raise BaseRevMismatchError(prepared.base_rev, head)
 
-                if referenced_sizes:
+                max_ep = self._max_epoch_locked(conn)
+                if prepared.host_epoch < max_ep:
+                    raise EpochStaleError(prepared.host_epoch, max_ep)
+
+                if prepared.referenced_sizes:
                     existing_blobs = self._query_existing_blobs_locked(
-                        conn, referenced_sizes.keys()
+                        conn, prepared.referenced_sizes.keys()
                     )
                     missing = sorted(
-                        digest for digest in referenced_sizes if digest not in existing_blobs
+                        digest
+                        for digest in prepared.referenced_sizes
+                        if digest not in existing_blobs
                     )
                     if missing:
                         raise MissingBlobsError(missing)
-                    for digest, expected_size in referenced_sizes.items():
+                    for digest, expected_size in prepared.referenced_sizes.items():
                         actual_size, _ = existing_blobs[digest]
                         if actual_size != expected_size:
                             raise SnapshotValidationError(
@@ -2196,11 +3494,24 @@ class SnapshotStore:
                                 f"stored blob is {actual_size} bytes."
                             )
 
-                next_tree = self._load_tree_locked(conn, head)
-                folded_existing: dict[str, str] = {p.casefold(): p for p in next_tree}
+                # Load lightweight parent path/size/version map (zero chunk decoding!).
+                folded_existing: dict[str, str] = {}
+                existing_sizes: dict[str, int] = {}
+                legacy_parent_paths: list[str] = []
+                if head > 0:
+                    for prow in conn.execute(
+                        "SELECT path, size_bytes, version_id FROM snapshot_files WHERE rev = ?",
+                        (head,),
+                    ):
+                        p_str = str(prow["path"])
+                        folded_existing[p_str.casefold()] = p_str
+                        existing_sizes[p_str] = int(prow["size_bytes"])
+                        if prow["version_id"] is None:
+                            legacy_parent_paths.append(p_str)
 
                 deleted_count = 0
-                for del_path in normalized_deleted:
+                excluded_paths: set[str] = set()
+                for del_path in prepared.deleted:
                     folded = del_path.casefold()
                     existing_path = folded_existing.get(folded)
                     if existing_path is None:
@@ -2210,11 +3521,13 @@ class SnapshotStore:
                             f"Case-folded path mismatch on delete: {del_path!r} vs "
                             f"{existing_path!r}."
                         )
-                    del next_tree[existing_path]
                     del folded_existing[folded]
+                    del existing_sizes[existing_path]
+                    excluded_paths.add(existing_path)
                     deleted_count += 1
 
-                for spec in normalized_files:
+                for entry in prepared.files:
+                    spec = entry.spec
                     folded = spec.path.casefold()
                     existing_path = folded_existing.get(folded)
                     if existing_path is not None and existing_path != spec.path:
@@ -2222,13 +3535,14 @@ class SnapshotStore:
                             f"Case-folded path collision with existing file: "
                             f"{spec.path!r} vs {existing_path!r}."
                         )
-                    next_tree[spec.path] = spec
                     folded_existing[folded] = spec.path
+                    existing_sizes[spec.path] = spec.size_bytes
+                    excluded_paths.add(spec.path)
 
                 _validate_no_ancestor_collisions(folded_existing)
 
-                next_file_count = len(next_tree)
-                next_total_bytes = sum(item.size_bytes for item in next_tree.values())
+                next_file_count = len(existing_sizes)
+                next_total_bytes = sum(existing_sizes.values())
                 if next_total_bytes > MAX_SQLITE_INT64:
                     raise SnapshotValidationError(
                         "Snapshot total_raw_bytes exceeds maximum 64-bit integer limit."
@@ -2245,21 +3559,169 @@ class SnapshotStore:
                     )
 
                 new_rev = head + 1
-                detail = self._insert_snapshot_tree_locked(
-                    conn,
-                    new_rev=new_rev,
-                    parent_rev=head,
-                    host_epoch=host_epoch,
-                    host_id=host_id.strip(),
-                    actor=actor.strip() if actor else host_id.strip(),
-                    kind=kind,
-                    note=note,
-                    tree=next_tree,
-                    raw_bytes_equivalent=raw_bytes_equivalent,
-                    uploaded_bytes=uploaded_bytes,
-                    changed_files=len(normalized_files),
-                    deleted_files=deleted_count,
+                created_at = _utc_now_iso()
+                conn.execute(
+                    "INSERT INTO snapshots ("
+                    "rev, parent_rev, host_epoch, host_id, actor, kind, note, tree_digest, "
+                    "file_count, total_raw_bytes, raw_bytes_equivalent, uploaded_bytes, "
+                    "changed_files, deleted_files, created_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        new_rev,
+                        head,
+                        prepared.host_epoch,
+                        prepared.host_id,
+                        prepared.actor,
+                        prepared.kind,
+                        prepared.note,
+                        next_file_count,
+                        next_total_bytes,
+                        prepared.raw_bytes_equivalent,
+                        prepared.uploaded_bytes,
+                        len(prepared.files),
+                        deleted_count,
+                        created_at,
+                    ),
                 )
+
+                # Copy unchanged schema-v2 rows in SQL without touching chunks_zstd or blobs!
+                if head > 0:
+                    conn.execute(
+                        "INSERT INTO snapshot_files ("
+                        "rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "blob_hash, mtime_ns, version_id"
+                        ") SELECT ?, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "blob_hash, mtime_ns, version_id "
+                        "FROM snapshot_files WHERE rev = ? AND version_id IS NOT NULL",
+                        (new_rev, head),
+                    )
+                    if excluded_paths:
+                        conn.executemany(
+                            "DELETE FROM snapshot_files WHERE rev = ? AND path = ?",
+                            [(new_rev, p) for p in excluded_paths],
+                        )
+
+                created_versions: set[str] = set()
+                new_blob_refs: Counter[str] = Counter()
+
+                # Upgrade any inherited legacy v1 rows (only on first commit after v1->v2).
+                if head > 0 and legacy_parent_paths:
+                    legacy_to_keep = [p for p in legacy_parent_paths if p not in excluded_paths]
+                    if legacy_to_keep:
+                        legacy_tree = self._load_tree_locked(conn, head)
+                        legacy_rows: list[tuple[Any, ...]] = []
+                        for lp in legacy_to_keep:
+                            lspec = legacy_tree[lp]
+                            lvid = _compute_file_version_id(lspec)
+                            lzst = (
+                                _encode_file_version_chunks(lspec.chunks) if lspec.chunks else b""
+                            )
+                            self._ensure_file_version_locked(
+                                conn,
+                                spec=lspec,
+                                version_id=lvid,
+                                chunks_zstd=lzst,
+                                created_versions=created_versions,
+                                new_blob_refs=new_blob_refs,
+                            )
+                            legacy_rows.append(
+                                (
+                                    new_rev,
+                                    lspec.path,
+                                    lspec.mode,
+                                    lspec.size_bytes,
+                                    lspec.sha256_hex,
+                                    lspec.blake3_hex,
+                                    lspec.blob_hash,
+                                    lspec.mtime_ns,
+                                    lvid,
+                                )
+                            )
+                        conn.executemany(
+                            "INSERT INTO snapshot_files ("
+                            "rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                            "blob_hash, mtime_ns, version_id"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            legacy_rows,
+                        )
+
+                # Upsert dirty file_versions and insert dirty snapshot_files rows (O(dirty_files)).
+                dirty_rows: list[tuple[Any, ...]] = []
+                for entry in prepared.files:
+                    spec = entry.spec
+                    self._ensure_file_version_locked(
+                        conn,
+                        spec=spec,
+                        version_id=entry.version_id,
+                        chunks_zstd=entry.chunks_zstd,
+                        created_versions=created_versions,
+                        new_blob_refs=new_blob_refs,
+                    )
+                    dirty_rows.append(
+                        (
+                            new_rev,
+                            spec.path,
+                            spec.mode,
+                            spec.size_bytes,
+                            spec.sha256_hex,
+                            spec.blake3_hex,
+                            spec.blob_hash,
+                            spec.mtime_ns,
+                            entry.version_id,
+                        )
+                    )
+                if dirty_rows:
+                    conn.executemany(
+                        "INSERT INTO snapshot_files ("
+                        "rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "blob_hash, mtime_ns, version_id"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        dirty_rows,
+                    )
+
+                self._bump_rev_version_and_blob_refs_locked(conn, new_rev, new_blob_refs)
+
+                if prepared.canonical_nbt_blobs:
+                    conn.executemany(
+                        "UPDATE blobs SET codec = ?, raw_size = ? WHERE hash = ?",
+                        [
+                            (BLOB_CODEC_CANONICAL_NBT, rsz, digest)
+                            for digest, rsz in prepared.canonical_nbt_blobs.items()
+                        ],
+                    )
+
+                tree_digest = self._compute_rev_tree_digest_locked(conn, new_rev)
+                conn.execute(
+                    "UPDATE snapshots SET tree_digest = ? WHERE rev = ?",
+                    (tree_digest, new_rev),
+                )
+
+                etag = _format_snapshot_etag(new_rev, tree_digest)
+                summary = SnapshotSummary(
+                    rev=new_rev,
+                    parent_rev=head,
+                    host_epoch=prepared.host_epoch,
+                    host_id=prepared.host_id,
+                    actor=prepared.actor,
+                    kind=prepared.kind,
+                    note=prepared.note,
+                    tree_digest=tree_digest,
+                    file_count=next_file_count,
+                    total_raw_bytes=next_total_bytes,
+                    raw_bytes_equivalent=prepared.raw_bytes_equivalent,
+                    uploaded_bytes=prepared.uploaded_bytes,
+                    changed_files=len(prepared.files),
+                    deleted_files=deleted_count,
+                    created_at=created_at,
+                    etag=etag,
+                )
+                if include_files:
+                    loaded_tree = self._load_tree_locked(conn, new_rev)
+                    result_files = [loaded_tree[p] for p in sorted(loaded_tree)]
+                else:
+                    result_files = []
+                detail = SnapshotDetailResponse(summary=summary, files=result_files)
+
                 pruned_revs = self._prune_excess_snapshots_locked(conn, time.time())
                 conn.execute("COMMIT")
                 self._maybe_checkpoint_locked(conn)
@@ -2270,8 +3732,46 @@ class SnapshotStore:
 
         if pruned_revs:
             self._cache_evict(pruned_revs)
-        self._cache_put(detail, detail.summary.etag)
+        if include_files:
+            self._cache_put(detail, detail.summary.etag)
         return detail
+
+    def commit_snapshot_sync(
+        self,
+        *,
+        base_rev: int,
+        host_epoch: int,
+        host_id: str,
+        files: Sequence[SnapshotFileSpec],
+        deleted: Sequence[str] = (),
+        actor: str = "",
+        kind: SnapshotKind = "commit",
+        note: str = "",
+        raw_bytes_equivalent: int = 0,
+        uploaded_bytes: int = 0,
+        bypass_host_policy: bool = False,
+        include_files: bool = True,
+    ) -> SnapshotDetailResponse:
+        """Atomically commit a new snapshot revision synchronously under ``_write_lock``.
+
+        Designed to be invoked directly inside
+        ``session_store.run_if_active_host(token, ..., expected_epoch=...)`` so
+        the global lock order holds strictly without epoch TOCTOU (Amendment #2).
+        """
+        prepared = self._prepare_commit_inputs(
+            base_rev=base_rev,
+            host_epoch=host_epoch,
+            host_id=host_id,
+            files=files,
+            deleted=deleted,
+            actor=actor,
+            kind=kind,
+            note=note,
+            raw_bytes_equivalent=raw_bytes_equivalent,
+            uploaded_bytes=uploaded_bytes,
+            bypass_host_policy=bypass_host_policy,
+        )
+        return self._commit_prepared_sync(prepared, include_files=include_files)
 
     async def commit_snapshot(
         self,
@@ -2288,28 +3788,56 @@ class SnapshotStore:
         uploaded_bytes: int = 0,
         bypass_host_policy: bool = False,
         commit_guard: CommitGuard | None = None,
+        include_files: bool = True,
     ) -> SnapshotDetailResponse:
-        """Async wrapper around :meth:`commit_snapshot_sync`, optionally inside ``commit_guard``."""
-        fn = functools.partial(
-            self.commit_snapshot_sync,
-            base_rev=base_rev,
-            host_epoch=host_epoch,
-            host_id=host_id,
-            files=files,
-            deleted=deleted,
-            actor=actor,
-            kind=kind,
-            note=note,
-            raw_bytes_equivalent=raw_bytes_equivalent,
-            uploaded_bytes=uploaded_bytes,
-            bypass_host_policy=bypass_host_policy,
+        """2-phase async commit: validates/encodes outside ``commit_guard``, commits inside it."""
+        prepared = await anyio.to_thread.run_sync(
+            functools.partial(
+                self._prepare_commit_inputs,
+                base_rev=base_rev,
+                host_epoch=host_epoch,
+                host_id=host_id,
+                files=files,
+                deleted=deleted,
+                actor=actor,
+                kind=kind,
+                note=note,
+                raw_bytes_equivalent=raw_bytes_equivalent,
+                uploaded_bytes=uploaded_bytes,
+                bypass_host_policy=bypass_host_policy,
+            )
         )
+        fn = functools.partial(self._commit_prepared_sync, prepared, include_files=include_files)
         if commit_guard is not None:
             result = await commit_guard(fn)
             if not isinstance(result, SnapshotDetailResponse):
                 raise SnapshotStoreError("commit_guard returned unexpected snapshot result.")
             return result
         return await anyio.to_thread.run_sync(fn)
+
+    async def get_snapshot_summary(self, rev: int | None = None) -> SnapshotSummary:
+        """Return only the lightweight ``SnapshotSummary`` for ``rev`` (latest when ``None``)."""
+        if rev is not None:
+            _validate_int_bound(rev, name="rev", minimum=1)
+
+        def _fetch_summary() -> SnapshotSummary:
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                target_rev = self._head_rev_locked(conn) if rev is None else rev
+                if target_rev == 0:
+                    raise SnapshotNotFoundError("No snapshots have been committed yet.")
+                row = conn.execute(
+                    "SELECT rev, parent_rev, host_epoch, host_id, actor, kind, note, "
+                    "tree_digest, file_count, total_raw_bytes, raw_bytes_equivalent, "
+                    "uploaded_bytes, changed_files, deleted_files, created_at "
+                    "FROM snapshots WHERE rev = ?",
+                    (target_rev,),
+                ).fetchone()
+                if row is None:
+                    raise SnapshotNotFoundError(f"Snapshot rev {target_rev} not found.")
+                return self._row_to_summary(row)
+
+        return await anyio.to_thread.run_sync(_fetch_summary)
 
     async def get_snapshot(
         self,
@@ -2357,6 +3885,204 @@ class SnapshotStore:
         self._cache_put(detail, etag)
         return detail, etag
 
+    async def get_snapshot_delta(
+        self,
+        base_rev: int,
+        target_rev: int | None = None,
+    ) -> SnapshotDeltaResponse:
+        """Return added/modified files and deleted paths from ``base_rev`` to ``target_rev``."""
+        _validate_int_bound(base_rev, name="base_rev", minimum=0)
+        if target_rev is not None:
+            _validate_int_bound(target_rev, name="target_rev", minimum=1)
+
+        def _compute_delta() -> SnapshotDeltaResponse:
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                eff_target = self._head_rev_locked(conn) if target_rev is None else target_rev
+                if eff_target == 0:
+                    raise SnapshotNotFoundError("No snapshots have been committed yet.")
+                target_row = conn.execute(
+                    "SELECT rev, parent_rev, host_epoch, host_id, actor, kind, note, "
+                    "tree_digest, file_count, total_raw_bytes, raw_bytes_equivalent, "
+                    "uploaded_bytes, changed_files, deleted_files, created_at "
+                    "FROM snapshots WHERE rev = ?",
+                    (eff_target,),
+                ).fetchone()
+                if target_row is None:
+                    raise SnapshotNotFoundError(f"Snapshot rev {eff_target} not found.")
+                if base_rev > 0:
+                    base_exists = conn.execute(
+                        "SELECT 1 FROM snapshots WHERE rev = ?", (base_rev,)
+                    ).fetchone()
+                    if base_exists is None:
+                        raise SnapshotNotFoundError(f"Snapshot rev {base_rev} not found.")
+
+                summary = self._row_to_summary(target_row)
+                if base_rev == eff_target:
+                    return SnapshotDeltaResponse(
+                        base_rev=base_rev,
+                        summary=summary,
+                        files=[],
+                        deleted=[],
+                    )
+
+                base_rows: dict[str, sqlite3.Row] = {}
+                if base_rev > 0:
+                    for brow in conn.execute(
+                        "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
+                        "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
+                        "       fv.chunk_count, fv.chunks_zstd "
+                        "FROM snapshot_files sf "
+                        "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+                        "WHERE sf.rev = ?",
+                        (base_rev,),
+                    ).fetchall():
+                        base_rows[str(brow["path"])] = brow
+
+                target_rows = conn.execute(
+                    "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
+                    "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
+                    "       fv.chunk_count, fv.chunks_zstd "
+                    "FROM snapshot_files sf "
+                    "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+                    "WHERE sf.rev = ? ORDER BY sf.path ASC",
+                    (eff_target,),
+                ).fetchall()
+
+                target_paths: set[str] = set()
+                changed_specs: list[SnapshotFileSpec] = []
+                for trow in target_rows:
+                    path = str(trow["path"])
+                    target_paths.add(path)
+                    brow = base_rows.get(path)
+                    if brow is None:
+                        changed_specs.append(
+                            self._load_file_spec_from_row_locked(conn, eff_target, trow)
+                        )
+                        continue
+                    # Fast O(1) skip when both rows share the same deduplicated file_version!
+                    if (
+                        brow["version_id"] is not None
+                        and trow["version_id"] is not None
+                        and brow["version_id"] == trow["version_id"]
+                        and int(brow["mtime_ns"]) == int(trow["mtime_ns"])
+                    ):
+                        continue
+                    tspec = self._load_file_spec_from_row_locked(conn, eff_target, trow)
+                    if brow["version_id"] is not None and trow["version_id"] is not None:
+                        changed_specs.append(tspec)
+                    else:
+                        bspec = self._load_file_spec_from_row_locked(conn, base_rev, brow)
+                        if bspec != tspec:
+                            changed_specs.append(tspec)
+
+                deleted_paths = sorted(p for p in base_rows if p not in target_paths)
+                return SnapshotDeltaResponse(
+                    base_rev=base_rev,
+                    summary=summary,
+                    files=changed_specs,
+                    deleted=deleted_paths,
+                )
+
+        return await anyio.to_thread.run_sync(_compute_delta)
+
+    async def iter_snapshot_manifest_zstd(
+        self,
+        rev: int | None = None,
+        *,
+        chunk_size: int = DEFAULT_COLD_ARCHIVE_CHUNK_SIZE,
+        zstd_level: int = DEFAULT_ZSTD_LEVEL,
+    ) -> AsyncIterator[bytes]:
+        """Stream a ``zstd``-compressed ``SnapshotDetailResponse`` JSON manifest in bounded RAM."""
+        if rev is not None:
+            _validate_int_bound(rev, name="rev", minimum=1)
+        _validate_int_bound(chunk_size, name="chunk_size", minimum=1024)
+
+        def _pin_and_load_summary() -> tuple[int, SnapshotSummary]:
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                target_rev = self._head_rev_locked(conn) if rev is None else rev
+                if target_rev == 0:
+                    raise SnapshotNotFoundError("No snapshots have been committed yet.")
+                row = conn.execute(
+                    "SELECT rev, parent_rev, host_epoch, host_id, actor, kind, note, "
+                    "tree_digest, file_count, total_raw_bytes, raw_bytes_equivalent, "
+                    "uploaded_bytes, changed_files, deleted_files, created_at "
+                    "FROM snapshots WHERE rev = ?",
+                    (target_rev,),
+                ).fetchone()
+                if row is None:
+                    raise SnapshotNotFoundError(f"Snapshot rev {target_rev} not found.")
+                with self._pin_lock:
+                    self._pinned_revs[target_rev] = self._pinned_revs.get(target_rev, 0) + 1
+                return target_rev, self._row_to_summary(row)
+
+        pinned_rev, summary = await anyio.to_thread.run_sync(_pin_and_load_summary)
+        try:
+            zstd = _import_zstandard()
+            compressor = zstd.ZstdCompressor(level=zstd_level).compressobj()
+
+            def _compress(raw: bytes) -> bytes:
+                return bytes(compressor.compress(raw)) if raw else b""
+
+            prefix = b'{"summary":' + summary.model_dump_json().encode("utf-8") + b',"files":['
+            out = await anyio.to_thread.run_sync(_compress, prefix)
+            for pos in range(0, len(out), chunk_size):
+                yield out[pos : pos + chunk_size]
+
+            last_path: str | None = None
+            emitted_any = False
+
+            def _fetch_batch(after_path: str | None) -> list[SnapshotFileSpec]:
+                with self._write_lock:
+                    conn = self._ensure_open_locked()
+                    if after_path is None:
+                        rows = conn.execute(
+                            "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, "
+                            "       sf.blake3_hex, sf.blob_hash, sf.mtime_ns, sf.version_id, "
+                            "       fv.chunk_count, fv.chunks_zstd "
+                            "FROM snapshot_files sf "
+                            "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+                            "WHERE sf.rev = ? ORDER BY sf.path ASC LIMIT ?",
+                            (pinned_rev, _MANIFEST_STREAM_FILE_BATCH),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, "
+                            "       sf.blake3_hex, sf.blob_hash, sf.mtime_ns, sf.version_id, "
+                            "       fv.chunk_count, fv.chunks_zstd "
+                            "FROM snapshot_files sf "
+                            "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+                            "WHERE sf.rev = ? AND sf.path > ? ORDER BY sf.path ASC LIMIT ?",
+                            (pinned_rev, after_path, _MANIFEST_STREAM_FILE_BATCH),
+                        ).fetchall()
+                    return [
+                        self._load_file_spec_from_row_locked(conn, pinned_rev, r) for r in rows
+                    ]
+
+            while True:
+                batch = await anyio.to_thread.run_sync(_fetch_batch, last_path)
+                if not batch:
+                    break
+                last_path = batch[-1].path
+                for spec in batch:
+                    item_raw = (b"," if emitted_any else b"") + spec.model_dump_json().encode(
+                        "utf-8"
+                    )
+                    emitted_any = True
+                    comp = await anyio.to_thread.run_sync(_compress, item_raw)
+                    for pos in range(0, len(comp), chunk_size):
+                        yield comp[pos : pos + chunk_size]
+
+            def _finish() -> bytes:
+                return bytes(compressor.compress(b"]}")) + bytes(compressor.flush())
+
+            tail = await anyio.to_thread.run_sync(_finish)
+            for pos in range(0, len(tail), chunk_size):
+                yield tail[pos : pos + chunk_size]
+        finally:
+            self._unpin_rev(pinned_rev)
+
     async def list_snapshots(
         self,
         limit: int = 50,
@@ -2391,7 +4117,15 @@ class SnapshotStore:
         _validate_int_bound(rev_a, name="rev_a", minimum=0)
         _validate_int_bound(rev_b, name="rev_b", minimum=0)
 
+        def _chunk_blob_bytes(chunk: SnapshotChunkSpec) -> int:
+            return (
+                chunk.raw_size
+                if chunk.codec == BLOB_CODEC_CANONICAL_NBT
+                else chunk.payload_size
+            )
+
         def _diff() -> SnapshotDiffResponse:
+            chunked_modes = ("anvil_mca", "fixed_4k", "fixed_64k")
             with self._write_lock:
                 conn = self._ensure_open_locked()
                 for target_rev in (rev_a, rev_b):
@@ -2401,111 +4135,152 @@ class SnapshotStore:
                         ).fetchone()
                         if exists is None:
                             raise SnapshotNotFoundError(f"Snapshot rev {target_rev} not found.")
-                tree_a = self._load_tree_locked(conn, rev_a)
-                tree_b = self._load_tree_locked(conn, rev_b)
+                rows_a: dict[str, sqlite3.Row] = {}
+                if rev_a > 0:
+                    for r in conn.execute(
+                        "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
+                        "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
+                        "       fv.chunk_count, fv.chunks_zstd "
+                        "FROM snapshot_files sf "
+                        "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+                        "WHERE sf.rev = ?",
+                        (rev_a,),
+                    ).fetchall():
+                        rows_a[str(r["path"])] = r
 
-            added: list[SnapshotDiffEntry] = []
-            modified: list[SnapshotDiffEntry] = []
-            deleted: list[str] = sorted(path for path in tree_a if path not in tree_b)
+                rows_b_list = conn.execute(
+                    "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
+                    "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
+                    "       fv.chunk_count, fv.chunks_zstd "
+                    "FROM snapshot_files sf "
+                    "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
+                    "WHERE sf.rev = ? ORDER BY sf.path ASC",
+                    (rev_b,),
+                ).fetchall() if rev_b > 0 else []
 
-            for path in sorted(tree_b):
-                fb = tree_b[path]
-                fa = tree_a.get(path)
-                if fa is None:
-                    if fb.mode in ("anvil_mca", "fixed_4k"):
-                        unique_bytes: dict[str, int] = {}
-                        for chunk in fb.chunks:
-                            if chunk.blob_hash != EMPTY_BLAKE3:
-                                unique_bytes[chunk.blob_hash] = chunk.payload_size
-                        chunk_count = len(fb.chunks)
-                        delta = sum(unique_bytes.values())
-                    else:
-                        chunk_count = 1 if fb.size_bytes > 0 else 0
-                        delta = fb.size_bytes
-                    added.append(
-                        SnapshotDiffEntry(
-                            path=path,
-                            mode=fb.mode,
-                            old_size_bytes=None,
-                            new_size_bytes=fb.size_bytes,
-                            changed_chunks=chunk_count,
-                            delta_bytes=delta,
-                        )
-                    )
-                    continue
+                rows_b_paths = {str(r["path"]) for r in rows_b_list}
+                deleted = sorted(path for path in rows_a if path not in rows_b_paths)
+                added: list[SnapshotDiffEntry] = []
+                modified: list[SnapshotDiffEntry] = []
 
-                if fa.mode == fb.mode and fb.mode in ("anvil_mca", "fixed_4k"):
-                    slots_a = {
-                        c.slot_idx: (
-                            c.compression_type,
-                            c.timestamp_sec,
-                            c.payload_size,
-                            c.blob_hash,
-                        )
-                        for c in fa.chunks
-                    }
-                    slots_b = {
-                        c.slot_idx: (
-                            c.compression_type,
-                            c.timestamp_sec,
-                            c.payload_size,
-                            c.blob_hash,
-                        )
-                        for c in fb.chunks
-                    }
+                for rb in rows_b_list:
+                    path = str(rb["path"])
+                    ra = rows_a.get(path)
                     if (
-                        fa.size_bytes == fb.size_bytes
-                        and fa.blake3_hex == fb.blake3_hex
-                        and slots_a == slots_b
+                        ra is not None
+                        and ra["version_id"] is not None
+                        and rb["version_id"] is not None
+                        and ra["version_id"] == rb["version_id"]
                     ):
                         continue
-                    hashes_a = {c.blob_hash for c in fa.chunks}
-                    changed = 0
-                    new_blobs: dict[str, int] = {}
-                    for idx in set(slots_a) | set(slots_b):
-                        va = slots_a.get(idx)
-                        vb = slots_b.get(idx)
-                        if va != vb:
-                            changed += 1
-                            if vb is not None and vb[3] != EMPTY_BLAKE3 and vb[3] not in hashes_a:
-                                new_blobs[vb[3]] = vb[2]
-                    modified.append(
-                        SnapshotDiffEntry(
-                            path=path,
-                            mode=fb.mode,
-                            old_size_bytes=fa.size_bytes,
-                            new_size_bytes=fb.size_bytes,
-                            changed_chunks=changed,
-                            delta_bytes=sum(new_blobs.values()),
+
+                    fb = self._load_file_spec_from_row_locked(conn, rev_b, rb)
+                    if ra is None:
+                        if fb.mode in chunked_modes:
+                            unique_bytes: dict[str, int] = {}
+                            for chunk in fb.chunks:
+                                if chunk.blob_hash != EMPTY_BLAKE3:
+                                    unique_bytes[chunk.blob_hash] = _chunk_blob_bytes(chunk)
+                            chunk_count = len(fb.chunks)
+                            delta = sum(unique_bytes.values())
+                        else:
+                            chunk_count = 1 if fb.size_bytes > 0 else 0
+                            delta = fb.size_bytes
+                        added.append(
+                            SnapshotDiffEntry(
+                                path=path,
+                                mode=fb.mode,
+                                old_size_bytes=None,
+                                new_size_bytes=fb.size_bytes,
+                                changed_chunks=chunk_count,
+                                delta_bytes=delta,
+                            )
                         )
-                    )
-                elif (
-                    fa.mode != fb.mode
-                    or fa.size_bytes != fb.size_bytes
-                    or fa.blake3_hex != fb.blake3_hex
-                    or fa.blob_hash != fb.blob_hash
-                ):
-                    if fb.mode in ("anvil_mca", "fixed_4k"):
-                        unique_bytes = {
-                            c.blob_hash: c.payload_size
-                            for c in fb.chunks
-                            if c.blob_hash != EMPTY_BLAKE3
+                        continue
+
+                    fa = self._load_file_spec_from_row_locked(conn, rev_a, ra)
+                    if fa.mode == fb.mode and fb.mode in chunked_modes:
+                        slots_a = {
+                            c.slot_idx: (
+                                c.compression_type,
+                                c.timestamp_sec,
+                                c.payload_size,
+                                c.blob_hash,
+                                c.codec,
+                                c.raw_size,
+                            )
+                            for c in fa.chunks
                         }
-                        changed = len(fb.chunks)
-                        delta = sum(unique_bytes.values())
-                    else:
-                        changed = 1 if fb.size_bytes > 0 else 0
-                        delta = fb.size_bytes
-                    modified.append(
-                        SnapshotDiffEntry(
-                            path=path,
-                            mode=fb.mode,
-                            old_size_bytes=fa.size_bytes,
-                            new_size_bytes=fb.size_bytes,
-                            changed_chunks=changed,
-                            delta_bytes=delta,
+                        slots_b = {
+                            c.slot_idx: (
+                                c.compression_type,
+                                c.timestamp_sec,
+                                c.payload_size,
+                                c.blob_hash,
+                                c.codec,
+                                c.raw_size,
+                            )
+                            for c in fb.chunks
+                        }
+                        if (
+                            fa.size_bytes == fb.size_bytes
+                            and fa.blake3_hex == fb.blake3_hex
+                            and slots_a == slots_b
+                        ):
+                            continue
+                        hashes_a = {c.blob_hash for c in fa.chunks}
+                        changed = 0
+                        new_blobs: dict[str, int] = {}
+                        for idx in set(slots_a) | set(slots_b):
+                            va = slots_a.get(idx)
+                            vb = slots_b.get(idx)
+                            if va != vb:
+                                changed += 1
+                                if (
+                                    vb is not None
+                                    and vb[3] != EMPTY_BLAKE3
+                                    and vb[3] not in hashes_a
+                                ):
+                                    new_blobs[vb[3]] = (
+                                        vb[5] if vb[4] == BLOB_CODEC_CANONICAL_NBT else vb[2]
+                                    )
+                        modified.append(
+                            SnapshotDiffEntry(
+                                path=path,
+                                mode=fb.mode,
+                                old_size_bytes=fa.size_bytes,
+                                new_size_bytes=fb.size_bytes,
+                                changed_chunks=changed,
+                                delta_bytes=sum(new_blobs.values()),
+                            )
                         )
-                    )
+                    elif (
+                        fa.mode != fb.mode
+                        or fa.size_bytes != fb.size_bytes
+                        or fa.blake3_hex != fb.blake3_hex
+                        or fa.blob_hash != fb.blob_hash
+                    ):
+                        if fb.mode in chunked_modes:
+                            unique_bytes = {
+                                c.blob_hash: _chunk_blob_bytes(c)
+                                for c in fb.chunks
+                                if c.blob_hash != EMPTY_BLAKE3
+                            }
+                            changed = len(fb.chunks)
+                            delta = sum(unique_bytes.values())
+                        else:
+                            changed = 1 if fb.size_bytes > 0 else 0
+                            delta = fb.size_bytes
+                        modified.append(
+                            SnapshotDiffEntry(
+                                path=path,
+                                mode=fb.mode,
+                                old_size_bytes=fa.size_bytes,
+                                new_size_bytes=fb.size_bytes,
+                                changed_chunks=changed,
+                                delta_bytes=delta,
+                            )
+                        )
 
             total_changed_chunks = sum(e.changed_chunks for e in added) + sum(
                 e.changed_chunks for e in modified
@@ -2534,6 +4309,7 @@ class SnapshotStore:
         host_id: str | None = None,
         host_epoch: int | None = None,
         commit_guard: CommitGuard | None = None,
+        include_files: bool = True,
     ) -> SnapshotDetailResponse:
         """Non-destructively commit ``head_rev + 1`` mirroring ``target_rev``'s tree."""
         _validate_int_bound(target_rev, name="target_rev", minimum=1)
@@ -2553,19 +4329,27 @@ class SnapshotStore:
                 conn = self._ensure_open_locked()
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    exists = conn.execute(
-                        "SELECT 1 FROM snapshots WHERE rev = ?", (target_rev,)
+                    target_snap = conn.execute(
+                        "SELECT tree_digest FROM snapshots WHERE rev = ?", (target_rev,)
                     ).fetchone()
-                    if exists is None:
+                    if target_snap is None:
                         raise SnapshotNotFoundError(f"Snapshot rev {target_rev} not found.")
                     head = self._head_rev_locked(conn)
-                    effective_epoch = (
-                        host_epoch if host_epoch is not None else self._max_epoch_locked(conn)
+                    max_ep = self._max_epoch_locked(conn)
+                    if host_epoch is not None and host_epoch < max_ep:
+                        raise EpochStaleError(host_epoch, max_ep)
+                    effective_epoch = host_epoch if host_epoch is not None else max_ep
+
+                    target_rows = conn.execute(
+                        "SELECT path, size_bytes, mtime_ns, version_id "
+                        "FROM snapshot_files WHERE rev = ?",
+                        (target_rev,),
+                    ).fetchall()
+                    _validate_no_ancestor_collisions(
+                        {str(r["path"]).casefold(): str(r["path"]) for r in target_rows}
                     )
-                    target_tree = self._load_tree_locked(conn, target_rev)
-                    _validate_no_ancestor_collisions({p.casefold(): p for p in target_tree})
-                    target_file_count = len(target_tree)
-                    target_total_bytes = sum(item.size_bytes for item in target_tree.values())
+                    target_file_count = len(target_rows)
+                    target_total_bytes = sum(int(r["size_bytes"]) for r in target_rows)
                     if target_total_bytes > MAX_SQLITE_INT64:
                         raise SnapshotValidationError(
                             "Snapshot total_raw_bytes exceeds maximum 64-bit integer limit."
@@ -2586,30 +4370,154 @@ class SnapshotStore:
                             f"Snapshot aggregate size ({target_total_bytes} bytes) exceeds "
                             f"configured max_world_bytes quota ({self._max_world_bytes} bytes)."
                         )
-                    head_tree = self._load_tree_locked(conn, head)
 
-                    changed_files = sum(
-                        1
-                        for path, spec in target_tree.items()
-                        if path not in head_tree or head_tree[path] != spec
-                    )
-                    deleted_files = sum(1 for path in head_tree if path not in target_tree)
+                    head_meta: dict[str, tuple[str | None, int]] = {}
+                    if head > 0:
+                        for hr in conn.execute(
+                            "SELECT path, version_id, mtime_ns FROM snapshot_files WHERE rev = ?",
+                            (head,),
+                        ):
+                            head_meta[str(hr["path"])] = (
+                                str(hr["version_id"]) if hr["version_id"] is not None else None,
+                                int(hr["mtime_ns"]),
+                            )
+
+                    target_paths: set[str] = set()
+                    has_legacy_target = False
+                    changed_files = 0
+                    for tr in target_rows:
+                        tp = str(tr["path"])
+                        target_paths.add(tp)
+                        t_vid = str(tr["version_id"]) if tr["version_id"] is not None else None
+                        t_mtime = int(tr["mtime_ns"])
+                        if t_vid is None:
+                            has_legacy_target = True
+                        hm = head_meta.get(tp)
+                        if hm is None:
+                            changed_files += 1
+                        elif t_vid is not None and hm[0] is not None:
+                            if t_vid != hm[0] or t_mtime != hm[1]:
+                                changed_files += 1
+                        else:
+                            has_legacy_target = True
+                    deleted_files = sum(1 for p in head_meta if p not in target_paths)
+
+                    if has_legacy_target:
+                        target_tree_cmp = self._load_tree_locked(conn, target_rev)
+                        head_tree_cmp = self._load_tree_locked(conn, head)
+                        changed_files = sum(
+                            1
+                            for path, spec in target_tree_cmp.items()
+                            if path not in head_tree_cmp or head_tree_cmp[path] != spec
+                        )
+
                     new_rev = head + 1
-                    detail = self._insert_snapshot_tree_locked(
-                        conn,
-                        new_rev=new_rev,
+                    created_at = _utc_now_iso()
+                    tree_digest = str(target_snap["tree_digest"])
+                    conn.execute(
+                        "INSERT INTO snapshots ("
+                        "rev, parent_rev, host_epoch, host_id, actor, kind, note, tree_digest, "
+                        "file_count, total_raw_bytes, raw_bytes_equivalent, uploaded_bytes, "
+                        "changed_files, deleted_files, created_at"
+                        ") VALUES (?, ?, ?, ?, ?, 'rollback', ?, ?, ?, ?, 0, 0, ?, ?, ?)",
+                        (
+                            new_rev,
+                            head,
+                            effective_epoch,
+                            cleaned_host,
+                            cleaned_actor,
+                            resolved_note,
+                            tree_digest,
+                            target_file_count,
+                            target_total_bytes,
+                            changed_files,
+                            deleted_files,
+                            created_at,
+                        ),
+                    )
+
+                    # Copy all schema-v2 rows directly in SQL.
+                    conn.execute(
+                        "INSERT INTO snapshot_files ("
+                        "rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "blob_hash, mtime_ns, version_id"
+                        ") SELECT ?, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "blob_hash, mtime_ns, version_id "
+                        "FROM snapshot_files WHERE rev = ? AND version_id IS NOT NULL",
+                        (new_rev, target_rev),
+                    )
+
+                    created_versions: set[str] = set()
+                    new_blob_refs: Counter[str] = Counter()
+                    legacy_rows_to_convert = [
+                        str(r["path"]) for r in target_rows if r["version_id"] is None
+                    ]
+                    if legacy_rows_to_convert:
+                        legacy_tree = self._load_tree_locked(conn, target_rev)
+                        conv_rows: list[tuple[Any, ...]] = []
+                        for lp in legacy_rows_to_convert:
+                            lspec = legacy_tree[lp]
+                            lvid = _compute_file_version_id(lspec)
+                            lzst = (
+                                _encode_file_version_chunks(lspec.chunks) if lspec.chunks else b""
+                            )
+                            self._ensure_file_version_locked(
+                                conn,
+                                spec=lspec,
+                                version_id=lvid,
+                                chunks_zstd=lzst,
+                                created_versions=created_versions,
+                                new_blob_refs=new_blob_refs,
+                            )
+                            conv_rows.append(
+                                (
+                                    new_rev,
+                                    lspec.path,
+                                    lspec.mode,
+                                    lspec.size_bytes,
+                                    lspec.sha256_hex,
+                                    lspec.blake3_hex,
+                                    lspec.blob_hash,
+                                    lspec.mtime_ns,
+                                    lvid,
+                                )
+                            )
+                        conn.executemany(
+                            "INSERT INTO snapshot_files ("
+                            "rev, path, mode, size_bytes, sha256_hex, blake3_hex, "
+                            "blob_hash, mtime_ns, version_id"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            conv_rows,
+                        )
+
+                    self._bump_rev_version_and_blob_refs_locked(conn, new_rev, new_blob_refs)
+
+                    etag = _format_snapshot_etag(new_rev, tree_digest)
+                    summary = SnapshotSummary(
+                        rev=new_rev,
                         parent_rev=head,
                         host_epoch=effective_epoch,
                         host_id=cleaned_host,
                         actor=cleaned_actor,
                         kind="rollback",
                         note=resolved_note,
-                        tree=target_tree,
+                        tree_digest=tree_digest,
+                        file_count=target_file_count,
+                        total_raw_bytes=target_total_bytes,
                         raw_bytes_equivalent=0,
                         uploaded_bytes=0,
                         changed_files=changed_files,
                         deleted_files=deleted_files,
+                        created_at=created_at,
+                        etag=etag,
                     )
+                    if include_files:
+                        loaded_tree = self._load_tree_locked(conn, new_rev)
+                        result_files = [loaded_tree[p] for p in sorted(loaded_tree)]
+                    else:
+                        result_files = []
+                    detail = SnapshotDetailResponse(summary=summary, files=result_files)
+
                     pruned_revs = self._prune_excess_snapshots_locked(conn, time.time())
                     conn.execute("COMMIT")
                     self._maybe_checkpoint_locked(conn)
@@ -2620,7 +4528,8 @@ class SnapshotStore:
 
             if pruned_revs:
                 self._cache_evict(pruned_revs)
-            self._cache_put(detail, detail.summary.etag)
+            if include_files:
+                self._cache_put(detail, detail.summary.etag)
             return detail
 
         if commit_guard is not None:
@@ -2630,34 +4539,87 @@ class SnapshotStore:
             return result
         return await anyio.to_thread.run_sync(_rollback)
 
+    def _sweep_obsolete_packs_sync(
+        self,
+        *,
+        grace_seconds: float,
+        now_ts: float,
+    ) -> tuple[int, int]:
+        """Delete eligible obsolete packs outside ``_write_lock``, then remove ``packs`` rows."""
+        if self._pack_backend is None:
+            return 0, 0
+        pack_cutoff = now_ts - grace_seconds
+        with self._write_lock:
+            conn = self._ensure_open_locked()
+            _, pinned_packs = self._collect_pinned_hashes_and_packs_locked(
+                conn, self._pinned_rev_snapshot()
+            )
+            obsolete_rows = conn.execute(
+                "SELECT p.pack_id, p.total_bytes FROM packs p "
+                "WHERE p.obsolete_at IS NOT NULL "
+                "  AND p.obsolete_at <= ? "
+                "  AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.pack_id = p.pack_id)",
+                (pack_cutoff,),
+            ).fetchall()
+            eligible = [
+                (str(r["pack_id"]), int(r["total_bytes"]))
+                for r in obsolete_rows
+                if str(r["pack_id"]) not in pinned_packs
+            ]
+
+        if not eligible:
+            return 0, 0
+
+        deleted_ids: list[str] = []
+        deleted_bytes = 0
+        for pid, pbytes in eligible:
+            try:
+                self._pack_backend.delete_pack(pid)
+            except PackBackendError:
+                continue
+            deleted_ids.append(pid)
+            deleted_bytes += pbytes
+
+        if deleted_ids:
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for pid in deleted_ids:
+                        conn.execute(
+                            "DELETE FROM packs WHERE pack_id = ? "
+                            "AND obsolete_at IS NOT NULL "
+                            "AND NOT EXISTS (SELECT 1 FROM blobs WHERE pack_id = ?)",
+                            (pid, pid),
+                        )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                    raise
+        return len(deleted_ids), deleted_bytes
+
     async def gc_unreferenced_blobs(
         self,
         grace_seconds: float = 60.0,
         *,
         dry_run: bool = False,
     ) -> GcResult:
-        """Reclaim orphan blobs safely via ``blobs/.trash/`` move-then-commit-then-unlink.
+        """Reclaim loose & packed orphan blobs and sweep eligible obsolete packs.
 
-        Implements Amendment #3: while holding ``_write_lock``, moves expired
-        ``ref_count = 0`` shards into ``blobs/.trash/<hash>.<nonce>``, commits
-        the SQLite ``DELETE``, and unlinks trash files **after** releasing
-        ``_write_lock`` so concurrent uploads of the same hash can never lose
-        newly written blobs. Never deletes ``EMPTY_BLAKE3`` or blobs belonging
-        to pinned revisions.
+        Preserves Amendment #3 (``.trash/`` move-then-commit-then-unlink) for loose
+        shards, updates ``packs.live_bytes`` / ``packs.blob_count`` / ``packs.obsolete_at``
+        for packed orphans, protects all blobs in pinned revisions (including
+        ``file_versions``), and honors ``presign_ttl + 60s`` grace before deleting
+        obsolete S3/R2 packfiles.
         """
-        if (
-            isinstance(grace_seconds, bool)
-            or not isinstance(grace_seconds, (int, float))
-            or not math.isfinite(grace_seconds)
-            or grace_seconds < 0
-        ):
-            raise ValueError("grace_seconds must be a finite non-negative number.")
+        eff_grace = _validate_non_negative_float(grace_seconds, name="grace_seconds")
 
         def _run_gc() -> GcResult:
             trash_to_unlink: list[Path] = []
             pruned_revs: list[int] = []
             now_ts = time.time()
-            cutoff = now_ts - float(grace_seconds)
+            cutoff = now_ts - eff_grace
 
             with self._write_lock:
                 conn = self._ensure_open_locked()
@@ -2666,36 +4628,30 @@ class SnapshotStore:
                     if not dry_run:
                         pruned_revs = self._prune_excess_snapshots_locked(conn, now_ts)
 
-                    if grace_seconds == 0:
+                    if eff_grace == 0.0:
                         rows = conn.execute(
-                            "SELECT hash, size_bytes FROM blobs "
+                            "SELECT hash, size_bytes, pack_id, pack_wire_len FROM blobs "
                             "WHERE ref_count = 0 AND hash != ? AND created_at <= ?",
                             (EMPTY_BLAKE3, cutoff),
                         ).fetchall()
                     else:
                         rows = conn.execute(
-                            "SELECT hash, size_bytes FROM blobs "
+                            "SELECT hash, size_bytes, pack_id, pack_wire_len FROM blobs "
                             "WHERE ref_count = 0 AND hash != ? AND created_at < ?",
                             (EMPTY_BLAKE3, cutoff),
                         ).fetchall()
 
-                    pinned = self._pinned_rev_snapshot()
-                    pinned_hashes: set[str] = set()
-                    for pinned_rev in pinned:
-                        for frow in conn.execute(
-                            "SELECT blob_hash FROM snapshot_files "
-                            "WHERE rev = ? AND blob_hash IS NOT NULL",
-                            (pinned_rev,),
-                        ):
-                            pinned_hashes.add(str(frow["blob_hash"]))
-                        for crow in conn.execute(
-                            "SELECT blob_hash FROM snapshot_chunks WHERE rev = ?",
-                            (pinned_rev,),
-                        ):
-                            pinned_hashes.add(str(crow["blob_hash"]))
+                    pinned_hashes, _ = self._collect_pinned_hashes_and_packs_locked(
+                        conn, self._pinned_rev_snapshot()
+                    )
 
-                    candidates = [
-                        (str(r["hash"]), int(r["size_bytes"]))
+                    candidates: list[tuple[str, int, str | None, int]] = [
+                        (
+                            str(r["hash"]),
+                            int(r["size_bytes"]),
+                            str(r["pack_id"]) if r["pack_id"] is not None else None,
+                            int(r["pack_wire_len"]) if r["pack_wire_len"] is not None else 0,
+                        )
                         for r in rows
                         if str(r["hash"]) not in pinned_hashes
                     ]
@@ -2708,26 +4664,42 @@ class SnapshotStore:
                             conn.execute("ROLLBACK")
                         early_result = GcResult(
                             deleted_blobs=len(candidates),
-                            reclaimed_bytes=sum(sz for _, sz in candidates),
+                            reclaimed_bytes=sum(sz for _, sz, _, _ in candidates),
                             dry_run=dry_run,
-                            hashes=tuple(h for h, _ in candidates),
+                            hashes=tuple(h for h, _, _, _ in candidates),
                         )
                     else:
-                        trash_dir = self._trash_dir_path()
-                        trash_dir.mkdir(parents=True, exist_ok=True)
-                        nonce = secrets.token_hex(8)
+                        loose_candidates = [
+                            (h, sz) for h, sz, pid, _ in candidates if pid is None
+                        ]
+                        packed_deltas: dict[str, list[int]] = {}
+                        for _, _, pid, wlen in candidates:
+                            if pid is not None:
+                                acc = packed_deltas.setdefault(pid, [0, 0])
+                                acc[0] += 1
+                                acc[1] += wlen + _PACK_ENTRY_OVERHEAD_BYTES
+
                         moved: list[tuple[Path, Path]] = []
                         try:
-                            for digest, _ in candidates:
-                                _, blob_path = self._resolve_blob_path(digest)
-                                trash_path = trash_dir / f"{digest}.{nonce}"
-                                if blob_path.exists() and not blob_path.is_symlink():
-                                    os.replace(blob_path, trash_path)
-                                    moved.append((blob_path, trash_path))
+                            if loose_candidates:
+                                trash_dir = self._trash_dir_path()
+                                trash_dir.mkdir(parents=True, exist_ok=True)
+                                nonce = secrets.token_hex(8)
+                                for digest, _ in loose_candidates:
+                                    _, blob_path = self._resolve_blob_path(digest)
+                                    trash_path = trash_dir / f"{digest}.{nonce}"
+                                    if blob_path.exists() and not blob_path.is_symlink():
+                                        os.replace(blob_path, trash_path)
+                                        moved.append((blob_path, trash_path))
+
                             conn.executemany(
                                 "DELETE FROM blobs WHERE hash = ? AND ref_count = 0",
-                                [(digest,) for digest, _ in candidates],
+                                [(digest,) for digest, _, _, _ in candidates],
                             )
+
+                            for pid, (_del_cnt, del_bytes) in packed_deltas.items():
+                                _decrement_pack_live_bytes_locked(conn, pid, del_bytes, now_ts)
+
                             conn.execute("COMMIT")
                             self._maybe_checkpoint_locked(conn)
                         except BaseException:
@@ -2741,11 +4713,18 @@ class SnapshotStore:
                         trash_to_unlink = [tp for _, tp in moved]
                 except BaseException:
                     with contextlib.suppress(sqlite3.Error):
-                        conn.execute("ROLLBACK")
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
                     raise
 
             if pruned_revs:
                 self._cache_evict(pruned_revs)
+
+            if not dry_run and self._pack_backend is not None:
+                self._sweep_obsolete_packs_sync(
+                    grace_seconds=self._default_pack_obsolete_grace(),
+                    now_ts=now_ts,
+                )
 
             if early_result is not None:
                 return early_result
@@ -2756,12 +4735,328 @@ class SnapshotStore:
 
             return GcResult(
                 deleted_blobs=len(candidates),
-                reclaimed_bytes=sum(sz for _, sz in candidates),
+                reclaimed_bytes=sum(sz for _, sz, _, _ in candidates),
                 dry_run=False,
-                hashes=tuple(h for h, _ in candidates),
+                hashes=tuple(h for h, _, _, _ in candidates),
             )
 
         return await anyio.to_thread.run_sync(_run_gc)
+
+    async def compact_packs(
+        self,
+        *,
+        dead_ratio_threshold: float = 0.40,
+        min_small_packs: int = 64,
+        target_pack_bytes: int | None = None,
+        grace_seconds: float | None = None,
+        dry_run: bool = False,
+    ) -> PackCompactResult:
+        """Compact sparse or numerous small ``.phpack`` files in bounded RAM (<= 24 MiB).
+
+        Streams live blobs from candidate packs into new ``<= target_pack_bytes`` packs,
+        atomically updates ``blobs`` locations, marks superseded packs ``obsolete_at``,
+        skips packs referenced by currently pinned revisions, and deletes obsolete packs
+        only after ``grace_seconds`` (``0s`` local, ``presign_ttl + 60s`` S3 by default).
+        """
+        if (
+            isinstance(dead_ratio_threshold, bool)
+            or not isinstance(dead_ratio_threshold, (int, float))
+            or not math.isfinite(dead_ratio_threshold)
+            or not (0.0 < float(dead_ratio_threshold) <= 1.0)
+        ):
+            raise ValueError("dead_ratio_threshold must be a finite number in (0.0, 1.0].")
+        eff_threshold = float(dead_ratio_threshold)
+        eff_min_small = _validate_int_bound(min_small_packs, name="min_small_packs", minimum=2)
+        eff_target = (
+            self._pack_target_bytes
+            if target_pack_bytes is None
+            else _validate_int_bound(target_pack_bytes, name="target_pack_bytes", minimum=1)
+        )
+        eff_grace = (
+            self._default_pack_obsolete_grace()
+            if grace_seconds is None
+            else _validate_non_negative_float(grace_seconds, name="grace_seconds")
+        )
+
+        if self._pack_backend is None:
+            return PackCompactResult(
+                compacted_packs=0,
+                new_packs=0,
+                moved_blobs=0,
+                reclaimed_bytes=0,
+                deleted_obsolete_packs=0,
+                dry_run=dry_run,
+            )
+
+        pack_backend = self._pack_backend
+
+        def _compact_sync() -> PackCompactResult:
+            now_ts = time.time()
+            small_threshold = max(1, eff_target // 2)
+
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                _, pinned_packs = self._collect_pinned_hashes_and_packs_locked(
+                    conn, self._pinned_rev_snapshot()
+                )
+                pack_rows = conn.execute(
+                    "SELECT pack_id, total_bytes, live_bytes, blob_count "
+                    "FROM packs WHERE obsolete_at IS NULL AND sealed = 1 "
+                    "ORDER BY created_at ASC"
+                ).fetchall()
+
+                dead_candidates: list[tuple[str, int, int, int]] = []
+                small_candidates: list[tuple[str, int, int, int]] = []
+                for row in pack_rows:
+                    pid = str(row["pack_id"])
+                    if pid in pinned_packs:
+                        continue
+                    total_b = int(row["total_bytes"])
+                    live_b = int(row["live_bytes"])
+                    bcnt = int(row["blob_count"])
+                    dead_b = max(0, total_b - live_b)
+                    if bcnt == 0 or (
+                        total_b > 0 and dead_b > 0 and (dead_b / total_b) >= eff_threshold
+                    ):
+                        dead_candidates.append((pid, total_b, live_b, bcnt))
+                    elif total_b < small_threshold:
+                        small_candidates.append((pid, total_b, live_b, bcnt))
+
+                candidates = list(dead_candidates)
+                if len(small_candidates) >= eff_min_small:
+                    candidates.extend(small_candidates)
+
+                pack_cutoff = now_ts - eff_grace
+                already_obsolete = [
+                    (str(r["pack_id"]), int(r["total_bytes"]))
+                    for r in conn.execute(
+                        "SELECT p.pack_id, p.total_bytes FROM packs p "
+                        "WHERE p.obsolete_at IS NOT NULL "
+                        "  AND p.obsolete_at <= ? "
+                        "  AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.pack_id = p.pack_id)",
+                        (pack_cutoff,),
+                    ).fetchall()
+                    if str(r["pack_id"]) not in pinned_packs
+                ]
+
+                if dry_run:
+                    est_moved = sum(bcnt for _, _, _, bcnt in candidates)
+                    est_live = sum(live_b for _, _, live_b, _ in candidates)
+                    est_new = (
+                        max(1, (est_live + eff_target - 1) // eff_target)
+                        if est_moved > 0
+                        else 0
+                    )
+                    est_reclaimed = sum(
+                        max(0, tot - live_b) for _, tot, live_b, _ in candidates
+                    ) + sum(tb for _, tb in already_obsolete)
+                    est_del = len(already_obsolete) + (len(candidates) if eff_grace == 0.0 else 0)
+                    return PackCompactResult(
+                        compacted_packs=len(candidates),
+                        new_packs=est_new,
+                        moved_blobs=est_moved,
+                        reclaimed_bytes=est_reclaimed,
+                        deleted_obsolete_packs=est_del,
+                        dry_run=True,
+                    )
+
+            pending_items: list[tuple[str, bytes, bool]] = []
+            pending_sources: dict[str, tuple[str, int]] = {}
+            pending_raw_bytes = 0
+            empty_candidate_ids: list[str] = []
+            compacted_old_ids: set[str] = set()
+            old_total_by_id: dict[str, int] = {pid: tot for pid, tot, _, _ in candidates}
+            new_packs_created = 0
+            new_packs_bytes = 0
+            total_moved_blobs = 0
+
+            def _flush_compacted_pack() -> None:
+                nonlocal pending_items, pending_sources, pending_raw_bytes
+                nonlocal new_packs_created, new_packs_bytes, total_moved_blobs
+                if not pending_items:
+                    return
+                new_pack_id = secrets.token_hex(16)
+                try:
+                    pack_bytes, entries = build_pack_bytes(pending_items)
+                    pack_backend.put_pack(new_pack_id, pack_bytes)
+                except PackFormatError as exc:
+                    raise BlobFormatError(str(exc)) from exc
+                except PackBackendError as exc:
+                    raise SnapshotStoreError(str(exc)) from exc
+
+                batch_sources = pending_sources
+                pending_items = []
+                pending_sources = {}
+                pending_raw_bytes = 0
+
+                pack_total = len(pack_bytes)
+                moved_this_pack = 0
+                touched_old_packs: set[str] = set()
+                unused_new_pack = False
+
+                with self._write_lock:
+                    conn = self._ensure_open_locked()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        _, live_pinned_packs = self._collect_pinned_hashes_and_packs_locked(
+                            conn, self._pinned_rev_snapshot()
+                        )
+                        conn.execute(
+                            "INSERT INTO packs "
+                            "(pack_id, total_bytes, live_bytes, blob_count, "
+                            "created_at, sealed, obsolete_at) "
+                            "VALUES (?, ?, ?, ?, ?, 1, NULL)",
+                            (new_pack_id, pack_total, pack_total, len(entries), now_ts),
+                        )
+                        moved_hashes: set[str] = set()
+                        old_pack_deltas: dict[str, int] = {}
+                        for entry in entries:
+                            old_pid, old_wlen = batch_sources[entry.blob_hash]
+                            if old_pid in live_pinned_packs:
+                                continue
+                            cur = conn.execute(
+                                "UPDATE blobs "
+                                "SET pack_id = ?, pack_offset = ?, "
+                                "    pack_wire_len = ?, pack_flags = ? "
+                                "WHERE hash = ? AND pack_id = ?",
+                                (
+                                    new_pack_id,
+                                    entry.data_offset,
+                                    entry.wire_len,
+                                    entry.flags,
+                                    entry.blob_hash,
+                                    old_pid,
+                                ),
+                            )
+                            if cur.rowcount > 0:
+                                moved_this_pack += 1
+                                moved_hashes.add(entry.blob_hash)
+                                touched_old_packs.add(old_pid)
+                                old_pack_deltas[old_pid] = (
+                                    old_pack_deltas.get(old_pid, 0)
+                                    + old_wlen
+                                    + _PACK_ENTRY_OVERHEAD_BYTES
+                                )
+
+                        if moved_this_pack == 0:
+                            conn.execute("DELETE FROM packs WHERE pack_id = ?", (new_pack_id,))
+                            unused_new_pack = True
+                        elif moved_this_pack < len(entries):
+                            new_live = _compute_initial_pack_live_bytes(
+                                pack_total, entries, moved_hashes
+                            )
+                            conn.execute(
+                                "UPDATE packs SET blob_count = ?, live_bytes = ? "
+                                "WHERE pack_id = ?",
+                                (moved_this_pack, new_live, new_pack_id),
+                            )
+
+                        for old_pid, m_bytes in old_pack_deltas.items():
+                            rem_cnt = _decrement_pack_live_bytes_locked(
+                                conn, old_pid, m_bytes, now_ts
+                            )
+                            if rem_cnt == 0:
+                                compacted_old_ids.add(old_pid)
+
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                        with contextlib.suppress(Exception):
+                            pack_backend.delete_pack(new_pack_id)
+                        raise
+
+                if unused_new_pack:
+                    with contextlib.suppress(Exception):
+                        pack_backend.delete_pack(new_pack_id)
+                else:
+                    new_packs_created += 1
+                    new_packs_bytes += pack_total
+                    total_moved_blobs += moved_this_pack
+
+            for pid, _, _, _ in candidates:
+                with self._write_lock:
+                    conn = self._ensure_open_locked()
+                    blob_rows = conn.execute(
+                        "SELECT hash, size_bytes, pack_offset, pack_wire_len, pack_flags "
+                        "FROM blobs WHERE pack_id = ?",
+                        (pid,),
+                    ).fetchall()
+                if not blob_rows:
+                    empty_candidate_ids.append(pid)
+                    continue
+                for brow in blob_rows:
+                    bhash = str(brow["hash"])
+                    if bhash in pending_sources:
+                        continue
+                    bsize = int(brow["size_bytes"])
+                    boff = int(brow["pack_offset"])
+                    bwlen = int(brow["pack_wire_len"])
+                    bflags = int(brow["pack_flags"])
+                    loc = BlobLocation(
+                        blob_hash=bhash,
+                        size_bytes=bsize,
+                        codec=BLOB_CODEC_RAW,
+                        raw_size=0,
+                        pack_id=pid,
+                        pack_offset=boff,
+                        pack_wire_len=bwlen,
+                        pack_flags=bflags,
+                    )
+                    raw_blob = self._read_packed_blob_sync(loc)
+                    if pending_items and pending_raw_bytes + len(raw_blob) > eff_target:
+                        _flush_compacted_pack()
+                    pending_items.append((bhash, raw_blob, True))
+                    pending_sources[bhash] = (pid, bwlen)
+                    pending_raw_bytes += len(raw_blob)
+
+            _flush_compacted_pack()
+
+            if empty_candidate_ids:
+                with self._write_lock:
+                    conn = self._ensure_open_locked()
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        _, live_pinned_packs = self._collect_pinned_hashes_and_packs_locked(
+                            conn, self._pinned_rev_snapshot()
+                        )
+                        for pid in empty_candidate_ids:
+                            if pid in live_pinned_packs:
+                                continue
+                            cur = conn.execute(
+                                "UPDATE packs SET blob_count = 0, live_bytes = 0, "
+                                "obsolete_at = COALESCE(obsolete_at, ?) "
+                                "WHERE pack_id = ? "
+                                "AND NOT EXISTS (SELECT 1 FROM blobs WHERE pack_id = ?)",
+                                (now_ts, pid, pid),
+                            )
+                            if cur.rowcount > 0:
+                                compacted_old_ids.add(pid)
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                        raise
+
+            deleted_obsolete_count, deleted_obsolete_bytes = self._sweep_obsolete_packs_sync(
+                grace_seconds=eff_grace,
+                now_ts=now_ts,
+            )
+            compacted_old_bytes = sum(old_total_by_id.get(pid, 0) for pid in compacted_old_ids)
+            if eff_grace == 0.0:
+                reclaimed = max(0, deleted_obsolete_bytes - new_packs_bytes)
+            else:
+                reclaimed = max(0, compacted_old_bytes - new_packs_bytes) + deleted_obsolete_bytes
+            return PackCompactResult(
+                compacted_packs=len(compacted_old_ids),
+                new_packs=new_packs_created,
+                moved_blobs=total_moved_blobs,
+                reclaimed_bytes=reclaimed,
+                deleted_obsolete_packs=deleted_obsolete_count,
+                dry_run=False,
+            )
+
+        return await anyio.to_thread.run_sync(_compact_sync)
 
     def _assemble_file_bytes_sync(self, spec: SnapshotFileSpec) -> bytes:
         if spec.mode == "anvil_empty":
@@ -2785,6 +5080,9 @@ class SnapshotStore:
                 )
             return raw
         if spec.mode == "anvil_mca":
+            if any(c.codec == BLOB_CODEC_CANONICAL_NBT for c in spec.chunks):
+                _, chunk_iter = self._prepare_spec_chunk_stream_sync(spec)
+                return b"".join(chunk_iter)
             sparse = [
                 ChunkSlot(
                     slot_idx=c.slot_idx,
@@ -2802,7 +5100,7 @@ class SnapshotStore:
                 is_empty=False,
                 max_bytes=self._max_file_assembly_bytes,
             )
-        if spec.mode == "fixed_4k":
+        if spec.mode in ("fixed_4k", "fixed_64k"):
             block_hashes = [
                 c.blob_hash for c in sorted(spec.chunks, key=lambda item: item.slot_idx)
             ]
@@ -2839,6 +5137,36 @@ class SnapshotStore:
             validated, target = self._resolve_blob_path(spec.blob_hash)
             expected_size = spec.size_bytes
             expected_b3 = spec.blake3_hex
+
+            is_packed = False
+            if validated != EMPTY_BLAKE3:
+                with self._write_lock:
+                    conn = self._ensure_open_locked()
+                    prow = conn.execute(
+                        "SELECT pack_id FROM blobs WHERE hash = ?",
+                        (validated,),
+                    ).fetchone()
+                    is_packed = prow is not None and prow["pack_id"] is not None
+
+            if is_packed:
+
+                def _whole_packed_iter() -> Iterator[bytes]:
+                    raw = self._read_blob_bytes_sync(validated)
+                    if len(raw) != expected_size:
+                        raise BlobHashMismatchError(
+                            f"Blob size mismatch for {spec.path!r}: expected {expected_size}, "
+                            f"got {len(raw)}."
+                        )
+                    actual = blake3_bytes(raw)
+                    if not verify_blake3(actual, expected_b3):
+                        raise BlobHashMismatchError(
+                            f"Blob BLAKE3 mismatch for {spec.path!r}: expected {expected_b3}, "
+                            f"got {actual}."
+                        )
+                    for pos in range(0, len(raw), piece_size):
+                        yield raw[pos : pos + piece_size]
+
+                return expected_size, _whole_packed_iter()
 
             def _whole_iter() -> Iterator[bytes]:
                 from blake3 import blake3 as blake3_hasher
@@ -2903,10 +5231,11 @@ class SnapshotStore:
 
             return expected_size, _whole_iter()
 
-        if spec.mode == "fixed_4k":
+        if spec.mode in ("fixed_4k", "fixed_64k"):
+            block_limit = FIXED_BLOCK_BYTES if spec.mode == "fixed_4k" else FIXED_64K_BLOCK_BYTES
             if spec.size_bytes > self._max_file_assembly_bytes:
                 raise SnapshotValidationError(
-                    f"fixed_4k file {spec.path!r} exceeds max_file_assembly_bytes."
+                    f"{spec.mode} file {spec.path!r} exceeds max_file_assembly_bytes."
                 )
             ordered_chunks = sorted(spec.chunks, key=lambda item: item.slot_idx)
             expected_size = spec.size_bytes
@@ -2923,7 +5252,7 @@ class SnapshotStore:
                     if digest == EMPTY_BLAKE3:
                         continue
                     raw = self._read_blob_bytes_sync(digest)
-                    if len(raw) != chunk_spec.payload_size or len(raw) > FIXED_BLOCK_BYTES:
+                    if len(raw) != chunk_spec.payload_size or len(raw) > block_limit:
                         raise SnapshotValidationError(
                             f"Fixed block {idx} size mismatch in {spec.path!r}."
                         )
@@ -2935,7 +5264,7 @@ class SnapshotStore:
                     total += len(raw)
                     if total > expected_size:
                         raise SnapshotValidationError(
-                            f"Assembled fixed_4k size exceeds expected {expected_size} "
+                            f"Assembled {spec.mode} size exceeds expected {expected_size} "
                             f"for {spec.path!r}."
                         )
                     whole_hasher.update(raw)
@@ -2947,7 +5276,7 @@ class SnapshotStore:
                     yield bytes(buf)
                 if total != expected_size:
                     raise SnapshotValidationError(
-                        f"Assembled fixed_4k size mismatch for {spec.path!r}: "
+                        f"Assembled {spec.mode} size mismatch for {spec.path!r}: "
                         f"expected {expected_size}, got {total}."
                     )
                 actual_whole = whole_hasher.hexdigest()
@@ -2964,7 +5293,8 @@ class SnapshotStore:
             ordered_slots = sorted(spec.chunks, key=lambda item: item.slot_idx)
             locations = [0] * SLOT_COUNT
             timestamps = [0] * SLOT_COUNT
-            plan: list[tuple[SnapshotChunkSpec, int]] = []
+            # (slot, eff_comp_type, eff_payload_size, precomputed_zlib_or_none, sector_count)
+            plan: list[tuple[SnapshotChunkSpec, int, int, bytes | None, int]] = []
             next_sector = 2
             seen: set[int] = set()
             for slot in ordered_slots:
@@ -2977,11 +5307,44 @@ class SnapshotStore:
                     raise SnapshotValidationError(
                         f"Unsupported compression type {slot.compression_type} in {spec.path!r}."
                     )
-                if not (0 <= slot.payload_size <= MAX_INLINE_PAYLOAD_BYTES):
-                    raise SnapshotValidationError(
-                        f"Invalid anvil_mca payload_size {slot.payload_size} in {spec.path!r}."
-                    )
-                sector_count = (4 + 1 + slot.payload_size + SECTOR_BYTES - 1) // SECTOR_BYTES
+
+                precomputed: bytes | None = None
+                if slot.codec == BLOB_CODEC_CANONICAL_NBT:
+                    if slot.compression_type & EXTERNAL_CHUNK_FLAG:
+                        raise SnapshotValidationError(
+                            f"External anvil_mca slot {slot.slot_idx} in {spec.path!r} "
+                            "cannot use codec=1."
+                        )
+                    raw_nbt = self._read_blob_bytes_sync(slot.blob_hash)
+                    if len(raw_nbt) != slot.raw_size:
+                        raise BlobHashMismatchError(
+                            f"Canonical NBT blob size mismatch at slot {slot.slot_idx} "
+                            f"in {spec.path!r}: expected {slot.raw_size}, got {len(raw_nbt)}."
+                        )
+                    actual_nbt_hash = blake3_bytes(raw_nbt)
+                    if not verify_blake3(actual_nbt_hash, slot.blob_hash):
+                        raise BlobHashMismatchError(
+                            f"Canonical NBT BLAKE3 mismatch at slot {slot.slot_idx} "
+                            f"in {spec.path!r}."
+                        )
+                    # Outbound ZLIB compression only (bounded, zero server decompression!).
+                    precomputed = zlib.compress(raw_nbt, level=6)
+                    eff_comp_type = COMPRESSION_ZLIB
+                    eff_payload_size = len(precomputed)
+                    if eff_payload_size > MAX_INLINE_PAYLOAD_BYTES:
+                        raise SnapshotValidationError(
+                            f"Compressed codec=1 slot {slot.slot_idx} ({eff_payload_size} B) "
+                            f"exceeds MAX_INLINE_PAYLOAD_BYTES in {spec.path!r}."
+                        )
+                else:
+                    if not (0 <= slot.payload_size <= MAX_INLINE_PAYLOAD_BYTES):
+                        raise SnapshotValidationError(
+                            f"Invalid anvil_mca payload_size {slot.payload_size} in {spec.path!r}."
+                        )
+                    eff_comp_type = slot.compression_type
+                    eff_payload_size = slot.payload_size
+
+                sector_count = (4 + 1 + eff_payload_size + SECTOR_BYTES - 1) // SECTOR_BYTES
                 if sector_count < 1 or sector_count > MAX_SECTOR_COUNT:
                     raise SnapshotValidationError(
                         f"anvil_mca slot {slot.slot_idx} sector_count out of bounds "
@@ -2998,7 +5361,7 @@ class SnapshotStore:
                     )
                 locations[slot.slot_idx] = (next_sector << 8) | sector_count
                 timestamps[slot.slot_idx] = slot.timestamp_sec
-                plan.append((slot, sector_count))
+                plan.append((slot, eff_comp_type, eff_payload_size, precomputed, sector_count))
                 next_sector = end_sector
 
             compacted_size = next_sector * SECTOR_BYTES
@@ -3009,24 +5372,25 @@ class SnapshotStore:
 
             def _mca_iter() -> Iterator[bytes]:
                 yield header_bytes
-                for slot, sector_count in plan:
-                    prefix = _MCA_CHUNK_PREFIX_STRUCT.pack(
-                        1 + slot.payload_size, slot.compression_type
-                    )
-                    pad_len = (sector_count * SECTOR_BYTES) - (5 + slot.payload_size)
-                    if slot.payload_size == 0:
+                for slot, eff_comp_type, eff_payload_size, precomputed, sector_count in plan:
+                    prefix = _MCA_CHUNK_PREFIX_STRUCT.pack(1 + eff_payload_size, eff_comp_type)
+                    pad_len = (sector_count * SECTOR_BYTES) - (5 + eff_payload_size)
+                    if eff_payload_size == 0:
                         yield prefix + (b"\x00" * pad_len)
                         continue
-                    payload = self._read_blob_bytes_sync(slot.blob_hash)
-                    if len(payload) != slot.payload_size:
-                        raise BlobHashMismatchError(
-                            f"Blob size mismatch at slot {slot.slot_idx} in {spec.path!r}."
-                        )
-                    actual = blake3_bytes(payload)
-                    if not verify_blake3(actual, slot.blob_hash):
-                        raise BlobHashMismatchError(
-                            f"Blob BLAKE3 mismatch at slot {slot.slot_idx} in {spec.path!r}."
-                        )
+                    if precomputed is not None:
+                        payload = precomputed
+                    else:
+                        payload = self._read_blob_bytes_sync(slot.blob_hash)
+                        if len(payload) != eff_payload_size:
+                            raise BlobHashMismatchError(
+                                f"Blob size mismatch at slot {slot.slot_idx} in {spec.path!r}."
+                            )
+                        actual = blake3_bytes(payload)
+                        if not verify_blake3(actual, slot.blob_hash):
+                            raise BlobHashMismatchError(
+                                f"Blob BLAKE3 mismatch at slot {slot.slot_idx} in {spec.path!r}."
+                            )
                     # Emit prefix + payload + trailing sector padding in <= piece_size slices.
                     if 5 + len(payload) + pad_len <= piece_size:
                         yield prefix + payload + (b"\x00" * pad_len)
@@ -3529,6 +5893,7 @@ __all__ = [
     "BaseRevMismatchError",
     "BlobFormatError",
     "BlobHashMismatchError",
+    "BlobLocation",
     "BlobNotFoundError",
     "BlobQuotaExceededError",
     "BlobTooLargeError",
@@ -3538,7 +5903,11 @@ __all__ = [
     "DEFAULT_MAX_BATCH_RAW_BYTES",
     "DEFAULT_MAX_BATCH_WIRE_BYTES",
     "DEFAULT_MAX_BLOB_BYTES",
+    "DEFAULT_MAX_CACHED_SNAPSHOT_CHUNKS",
     "DEFAULT_MAX_ORPHAN_BLOB_BYTES",
+    "DEFAULT_MAX_STAGING_BLOB_BYTES",
+    "DEFAULT_ORPHAN_STAGING_GRACE_SECONDS",
+    "DEFAULT_PRESIGN_TTL_SECONDS",
     "DEFAULT_RETAIN_SNAPSHOTS",
     "DEFAULT_SNAPSHOT_CACHE_SIZE",
     "DEFAULT_ZSTD_LEVEL",
@@ -3546,6 +5915,7 @@ __all__ = [
     "InvalidBlobHashError",
     "MaterializeResult",
     "MissingBlobsError",
+    "PackCompactResult",
     "SnapshotNotFoundError",
     "SnapshotPolicyError",
     "SnapshotStats",

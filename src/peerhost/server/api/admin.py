@@ -1286,7 +1286,18 @@ async def _materialize_static_files_only(
     Preserves the Plane 1/2 split when ``world_data/`` holds static control files
     only (no existing ``.mca`` files) by skipping ``.mca`` / ``.mcc`` region files
     while still restoring and pruning policy-allowed static files atomically.
+    Pins ``rev`` for the full duration so concurrent auto-GC/compaction cannot
+    reclaim blobs mid-materialization.
     """
+    with snapshot_store.pin_rev(rev):
+        await _materialize_static_files_only_pinned(snapshot_store, rev, world_store)
+
+
+async def _materialize_static_files_only_pinned(
+    snapshot_store: SnapshotStore,
+    rev: int,
+    world_store: WorldStore,
+) -> None:
     detail, _ = await snapshot_store.get_snapshot(rev)
     if not any(_is_region_file_path(spec.path) for spec in detail.files):
         await snapshot_store.materialize_to_world_dir(rev, world_store)
@@ -2342,16 +2353,12 @@ async def admin_rollback_snapshot(
             else:
                 await _materialize_static_files_only(snapshot_store, summary.rev, world_store)
         except BlobQuotaExceededError as exc:
-            world_store.invalidate_manifest_cache()
-            admin_files.invalidate_usage_cache()
             raise AdminApiError(
                 status.HTTP_507_INSUFFICIENT_STORAGE,
                 str(exc),
                 code="STORAGE_QUOTA_EXCEEDED",
             ) from exc
         except BlobHashMismatchError as exc:
-            world_store.invalidate_manifest_cache()
-            admin_files.invalidate_usage_cache()
             raise AdminApiError(
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
                 "Snapshot blob integrity verification failed.",
@@ -2363,15 +2370,17 @@ async def admin_rollback_snapshot(
             BlobNotFoundError,
             AnvilFormatError,
         ) as exc:
-            world_store.invalidate_manifest_cache()
-            admin_files.invalidate_usage_cache()
             raise AdminApiError(
                 status.HTTP_400_BAD_REQUEST,
                 str(exc),
                 code="VALIDATION_ERROR",
             ) from exc
-    world_store.invalidate_manifest_cache()
-    admin_files.invalidate_usage_cache()
+        finally:
+            world_store.invalidate_manifest_cache()
+            admin_files.invalidate_usage_cache()
+    else:
+        world_store.invalidate_manifest_cache()
+        admin_files.invalidate_usage_cache()
 
     event_payload = {
         "rev": summary.rev,

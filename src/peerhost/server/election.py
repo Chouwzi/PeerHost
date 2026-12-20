@@ -502,7 +502,9 @@ class StandbyElection:
         current_now: float,
     ) -> set[str]:
         """Assign Top-K ``sync_lease`` permits with dwell and hysteresis without mutating scores."""
-        eligible_scores = {row[1]: row[0] for row in eligible_rows}
+        # Re-check membership under lock so a peer removed mid-rank is never resurrected.
+        live_rows = [row for row in eligible_rows if row[1] in self._peers]
+        eligible_scores = {row[1]: row[0] for row in live_rows}
         # Drop any incumbent no longer eligible (disconnected, active, or failed checks).
         active_incumbents: dict[str, float] = {
             hid: ts for hid, ts in self._sync_lease_holders.items() if hid in eligible_scores
@@ -524,7 +526,7 @@ class StandbyElection:
         remaining_slots = self._max_sync_standbys - len(selected)
         if remaining_slots > 0:
             retention_candidates: list[tuple[float, float, str]] = []
-            for row in eligible_rows:
+            for row in live_rows:
                 score = row[0]
                 hid = row[1]
                 if hid in selected:

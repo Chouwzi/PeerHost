@@ -901,6 +901,9 @@ async def _serve_manifest_zstd(
     if is_not_modified:
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
 
+    started_at = time.monotonic()
+    idle_timeout = snapshot_store.cold_archive_idle_timeout_seconds
+    max_duration = snapshot_store.cold_archive_max_duration_seconds
     iterator = snapshot_store.iter_snapshot_manifest_zstd(summary.rev).__aiter__()
     try:
         first_chunk = await iterator.__anext__()
@@ -912,15 +915,35 @@ async def _serve_manifest_zstd(
     except ValueError as exc:
         await _close_async_iter(iterator)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Snapshot manifest stream timed out; please retry.",
+            headers={"Retry-After": "5"},
+        ) from exc
     except BaseException:
         await _close_async_iter(iterator)
         raise
 
+    remaining_max: float | None = None
+    if max_duration is not None:
+        remaining_max = max_duration - (time.monotonic() - started_at)
+        if remaining_max <= 0:
+            await _close_async_iter(iterator)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Snapshot manifest stream timed out; please retry.",
+                headers={"Retry-After": "5"},
+            )
+
     headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
     if etag:
         headers["ETag"] = etag
-    return StreamingResponse(
+    return BoundedStreamingResponse(
         prepend_first_chunk(first_chunk, iterator),
+        idle_timeout_seconds=idle_timeout,
+        max_duration_seconds=remaining_max,
         media_type=_ZSTD_MEDIA_TYPE,
         headers=headers,
     )

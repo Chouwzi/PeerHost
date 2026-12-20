@@ -1299,3 +1299,424 @@ class TestParallelGateMove:
         assert 2 <= max_in_flight <= 20
         # 38 players at 30ms each sequentially would take >= 1.14s; 2 waves takes ~0.06-0.25s.
         assert elapsed < 0.7
+
+
+# ---------------------------------------------------------------------------
+# 7. Fix Round 1 regressions (bounded manifest.zst, rollback pin/finally, TOCTOU)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewFixRound1Hardening:
+    async def test_manifest_zstd_uses_bounded_streaming_response_and_unpins_on_stall(
+        self, tmp_path: Path
+    ) -> None:
+        from fastapi import HTTPException
+
+        from peerhost.server.api.world import BoundedStreamingResponse, _serve_manifest_zstd
+
+        settings = _make_settings(tmp_path)
+        app = create_app(settings)
+        app.state.snapshot_store.close_sync()
+        app.state.snapshot_store = SnapshotStore(
+            settings.resolved_meta_dir / "snapshots.db",
+            settings.resolved_blobs_dir,
+            policy=app.state.world_store.policy,
+            cold_archive_idle_timeout_seconds=0.05,
+            cold_archive_max_duration_seconds=0.3,
+        )
+
+        async with _open_client(app) as client:
+            _, epoch, bearer = await _claim_host(client)
+            raw = b"manifest-stream-file-" * 50
+            digest = blake3_bytes(raw)
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch([(digest, raw, False)]),
+                    headers={**bearer, "Content-Type": BLOB_BATCH_CONTENT_TYPE},
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": epoch,
+                        "base_rev": 0,
+                        "files": [
+                            {
+                                "path": "world/level.dat",
+                                "mode": "whole",
+                                "size_bytes": len(raw),
+                                "blake3_hex": digest,
+                                "sha256_hex": sha256_bytes(raw),
+                                "blob_hash": digest,
+                            }
+                        ],
+                    },
+                    headers=bearer,
+                )
+            ).status_code == 201
+
+            store = app.state.snapshot_store
+            resp = await _serve_manifest_zstd(
+                rev=1,
+                settings=settings,
+                session_store=app.state.session_store,
+                snapshot_store=store,
+                ws_hub=app.state.ws_hub,
+                if_none_match=None,
+                node_id=None,
+                x_api_key=TEST_API_KEY,
+                authorization=None,
+            )
+            assert isinstance(resp, BoundedStreamingResponse)
+            assert resp._idle_timeout_seconds == pytest.approx(0.05)
+            assert resp._max_duration_seconds is not None
+            assert 0.0 < resp._max_duration_seconds <= 0.3
+            assert 1 in (await store.get_stats()).pinned_revs
+
+            async def _stalled_send(message: Any) -> None:
+                if message.get("type") == "http.response.body":
+                    await asyncio.sleep(5.0)
+
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await resp.stream_response(_stalled_send)
+            assert (time.monotonic() - t0) < 0.5
+            assert 1 not in (await store.get_stats()).pinned_revs
+
+            # Pre-fetch elapsed exceeding max_duration returns 503 and unpins rev cleanly.
+            orig_iter = store.iter_snapshot_manifest_zstd
+
+            async def _slow_first_chunk(
+                rev: int | None = None, **kwargs: Any
+            ) -> AsyncIterator[bytes]:
+                gen = orig_iter(rev, **kwargs).__aiter__()
+                try:
+                    chunk = await gen.__anext__()
+                    await asyncio.sleep(0.06)
+                    yield chunk
+                    async for rest in gen:
+                        yield rest
+                finally:
+                    aclose = getattr(gen, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
+
+            with (
+                patch.object(store, "_cold_archive_max_duration_seconds", 0.03),
+                patch.object(store, "iter_snapshot_manifest_zstd", side_effect=_slow_first_chunk),
+            ):
+                with pytest.raises(HTTPException) as exc_info:
+                    await _serve_manifest_zstd(
+                        rev=1,
+                        settings=settings,
+                        session_store=app.state.session_store,
+                        snapshot_store=store,
+                        ws_hub=app.state.ws_hub,
+                        if_none_match=None,
+                        node_id=None,
+                        x_api_key=TEST_API_KEY,
+                        authorization=None,
+                    )
+                assert exc_info.value.status_code == 503
+                assert (exc_info.value.headers or {}).get("Retry-After") == "5"
+            assert 1 not in (await store.get_stats()).pinned_revs
+
+    async def test_materialize_static_files_only_pins_rev_and_unpins_on_success_and_error(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.api.admin import _materialize_static_files_only
+        from peerhost.server.snapshot_store import SnapshotStoreError
+
+        app = create_app(_make_settings(tmp_path))
+        async with _open_client(app) as client:
+            _, epoch, bearer = await _claim_host(client)
+            mca_v1, mca_blobs = _build_tiny_mca({0: b"chunk-pin-test"})
+            chunk_hash = next(iter(mca_blobs))
+            level_bytes = b"static-level-pin-test"
+            level_hash = blake3_bytes(level_bytes)
+
+            batch = [(h, b, False) for h, b in mca_blobs.items()]
+            batch.append((level_hash, level_bytes, False))
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch(batch),
+                    headers={**bearer, "Content-Type": BLOB_BATCH_CONTENT_TYPE},
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": epoch,
+                        "base_rev": 0,
+                        "files": [
+                            {
+                                "path": "world/region/r.0.0.mca",
+                                "mode": "anvil_mca",
+                                "size_bytes": len(mca_v1),
+                                "blake3_hex": blake3_bytes(mca_v1),
+                                "sha256_hex": sha256_bytes(mca_v1),
+                                "chunks": [
+                                    {
+                                        "slot_idx": 0,
+                                        "compression_type": COMPRESSION_ZLIB,
+                                        "timestamp_sec": 1_700_000_000,
+                                        "payload_size": len(mca_blobs[chunk_hash]),
+                                        "blob_hash": chunk_hash,
+                                    }
+                                ],
+                            },
+                            {
+                                "path": "world/level.dat",
+                                "mode": "whole",
+                                "size_bytes": len(level_bytes),
+                                "blake3_hex": level_hash,
+                                "sha256_hex": sha256_bytes(level_bytes),
+                                "blob_hash": level_hash,
+                            },
+                        ],
+                    },
+                    headers=bearer,
+                )
+            ).status_code == 201
+
+            store = app.state.snapshot_store
+            world_store = app.state.world_store
+            orig_read = store.read_blob_bytes
+            pinned_on_read: list[bool] = []
+
+            async def _spy_read(blob_hash: str) -> bytes:
+                pinned_on_read.append(1 in (await store.get_stats()).pinned_revs)
+                return await orig_read(blob_hash)
+
+            # Success path: rev 1 must be pinned during read_blob_bytes and unpinned on exit.
+            with patch.object(store, "read_blob_bytes", side_effect=_spy_read):
+                await _materialize_static_files_only(store, 1, world_store)
+            assert pinned_on_read == [True]
+            assert 1 not in (await store.get_stats()).pinned_revs
+            assert (world_store.world_dir / "world" / "level.dat").read_bytes() == level_bytes
+            assert not (world_store.world_dir / "world" / "region" / "r.0.0.mca").exists()
+
+            # Error path: remove static file so blob read runs, inject error, verify unpin.
+            (world_store.world_dir / "world" / "level.dat").unlink()
+            pinned_on_err: list[bool] = []
+
+            async def _failing_read(_blob_hash: str) -> bytes:
+                pinned_on_err.append(1 in (await store.get_stats()).pinned_revs)
+                raise SnapshotStoreError("simulated mid-materialize failure")
+
+            with (
+                patch.object(store, "read_blob_bytes", side_effect=_failing_read),
+                pytest.raises(SnapshotStoreError, match="simulated mid-materialize failure"),
+            ):
+                await _materialize_static_files_only(store, 1, world_store)
+            assert pinned_on_err == [True]
+            assert 1 not in (await store.get_stats()).pinned_revs
+
+    async def test_admin_rollback_invalidates_both_caches_on_mid_rollback_snapshot_store_error(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.snapshot_store import SnapshotStoreError
+
+        app = create_app(_make_settings(tmp_path))
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=transport, base_url="http://testserver") as client,
+        ):
+            csrf = (await _admin_login(client))["csrf_token"]
+            hdr = _origin_headers(csrf=csrf)
+            _, epoch, bearer = await _claim_host(client)
+
+            mca_v1, mca_blobs = _build_tiny_mca({0: b"chunk-rollback-cache"})
+            chunk_hash = next(iter(mca_blobs))
+            a_v1 = b"alpha-v1-longer-payload-bytes"
+            b_v1 = b"beta-v1-payload"
+            a_v2 = b"a2"
+            b_v2 = b"b2"
+            ha1, hb1, ha2, hb2 = (
+                blake3_bytes(a_v1),
+                blake3_bytes(b_v1),
+                blake3_bytes(a_v2),
+                blake3_bytes(b_v2),
+            )
+            batch = [(h, b, False) for h, b in mca_blobs.items()]
+            batch.extend(
+                [(ha1, a_v1, False), (hb1, b_v1, False), (ha2, a_v2, False), (hb2, b_v2, False)]
+            )
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch(batch),
+                    headers={**bearer, "Content-Type": BLOB_BATCH_CONTENT_TYPE},
+                )
+            ).status_code == 201
+
+            # Rev 1: .mca + a.txt (v1) + b.txt (v1).
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": epoch,
+                        "base_rev": 0,
+                        "files": [
+                            {
+                                "path": "world/region/r.0.0.mca",
+                                "mode": "anvil_mca",
+                                "size_bytes": len(mca_v1),
+                                "blake3_hex": blake3_bytes(mca_v1),
+                                "sha256_hex": sha256_bytes(mca_v1),
+                                "chunks": [
+                                    {
+                                        "slot_idx": 0,
+                                        "compression_type": COMPRESSION_ZLIB,
+                                        "timestamp_sec": 1_700_000_000,
+                                        "payload_size": len(mca_blobs[chunk_hash]),
+                                        "blob_hash": chunk_hash,
+                                    }
+                                ],
+                            },
+                            {
+                                "path": "world/a.txt",
+                                "mode": "whole",
+                                "size_bytes": len(a_v1),
+                                "blake3_hex": ha1,
+                                "sha256_hex": sha256_bytes(a_v1),
+                                "blob_hash": ha1,
+                            },
+                            {
+                                "path": "world/b.txt",
+                                "mode": "whole",
+                                "size_bytes": len(b_v1),
+                                "blake3_hex": hb1,
+                                "sha256_hex": sha256_bytes(b_v1),
+                                "blob_hash": hb1,
+                            },
+                        ],
+                    },
+                    headers=bearer,
+                )
+            ).status_code == 201
+
+            # Rev 2: update a.txt and b.txt to shorter v2 contents.
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": epoch,
+                        "base_rev": 1,
+                        "files": [
+                            {
+                                "path": "world/a.txt",
+                                "mode": "whole",
+                                "size_bytes": len(a_v2),
+                                "blake3_hex": ha2,
+                                "sha256_hex": sha256_bytes(a_v2),
+                                "blob_hash": ha2,
+                            },
+                            {
+                                "path": "world/b.txt",
+                                "mode": "whole",
+                                "size_bytes": len(b_v2),
+                                "blake3_hex": hb2,
+                                "sha256_hex": sha256_bytes(b_v2),
+                                "blob_hash": hb2,
+                            },
+                        ],
+                    },
+                    headers=bearer,
+                )
+            ).status_code == 201
+
+            # Release lock and populate static-only world_dir with v2 files.
+            assert (await client.delete(ROUTE_WORLD_SESSION, headers=bearer)).status_code == 204
+            world_dir = app.state.settings.resolved_world_dir
+            (world_dir / "world").mkdir(parents=True, exist_ok=True)
+            (world_dir / "world" / "a.txt").write_bytes(a_v2)
+            (world_dir / "world" / "b.txt").write_bytes(b_v2)
+
+            # Prime BOTH world_store manifest cache and admin_files usage cache.
+            manifest_before = await app.state.world_store.build_manifest()
+            assert {f.path: f.size for f in manifest_before.files}["world/a.txt"] == len(a_v2)
+            assert app.state.world_store._manifest_cache is not None
+            assert app.state.admin_files.compute_world_usage(use_cache=True) == (
+                len(a_v2) + len(b_v2),
+                2,
+            )
+
+            # Succeed on 1st blob (writes a.txt v1), fail with SnapshotStoreError on 2nd blob.
+            orig_read = app.state.snapshot_store.read_blob_bytes
+            read_calls = 0
+
+            async def _fail_second_blob(blob_hash: str) -> bytes:
+                nonlocal read_calls
+                read_calls += 1
+                if read_calls == 2:
+                    raise SnapshotStoreError("simulated mid-rollback I/O failure")
+                return await orig_read(blob_hash)
+
+            with patch.object(
+                app.state.snapshot_store, "read_blob_bytes", side_effect=_fail_second_blob
+            ):
+                rb = await client.post(
+                    f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                    json={"confirm_rev": 1},
+                    headers=hdr,
+                )
+            assert rb.status_code == 500
+            # Partial write of a.txt landed on disk; BOTH caches must be invalidated!
+            assert (world_dir / "world" / "a.txt").read_bytes() == a_v1
+            assert app.state.world_store._manifest_cache is None
+            assert app.state.admin_files.compute_world_usage(use_cache=True) == (
+                len(a_v1) + len(b_v2),
+                2,
+            )
+            manifest_after = await app.state.world_store.build_manifest()
+            assert {f.path: f.size for f in manifest_after.files}["world/a.txt"] == len(a_v1)
+
+    def test_election_rank_does_not_resurrect_peer_removed_mid_rank(self) -> None:
+        now = [1000.0]
+        election = StandbyElection(max_sync_standbys=2, clock=lambda: now[0])
+        for pid, up in [("peer-1", 100.0), ("peer-2", 80.0), ("peer-3", 60.0)]:
+            election.register_peer(pid, opt_in_host=True, java_ready=True)
+            election.update_peer_metrics(
+                pid,
+                PeerMetricsReport(
+                    opt_in_host=True,
+                    java_ready=True,
+                    ram_free_mb=6144,
+                    disk_free_mb=20_000,
+                    upload_mbps=up,
+                    uptime_seconds=3600.0,
+                ),
+            )
+            election.record_rtt(pid, 20.0)
+            election.record_synced_rev(pid, 10)
+
+        # Deterministically simulate remove_peer("peer-1") on another thread between
+        # the initial snapshot lock and _assign_sync_leases_locked().
+        orig_ineligible = election._ineligibility_reason
+        removed_once = False
+
+        def _remove_peer1_mid_rank(peer: Any, cooldown_rem: float, **kwargs: Any) -> str | None:
+            nonlocal removed_once
+            if not removed_once and peer.host_id == "peer-1":
+                removed_once = True
+                election.remove_peer("peer-1")
+            return orig_ineligible(peer, cooldown_rem, **kwargs)
+
+        with patch.object(election, "_ineligibility_reason", side_effect=_remove_peer1_mid_rank):
+            ranked = election.rank(None, head_rev=10)
+
+        assert removed_once is True
+        # Disconnected peer-1 MUST NOT be resurrected in _sync_lease_holders!
+        assert "peer-1" not in election._sync_lease_holders
+        assert set(election._sync_lease_holders.keys()) == {"peer-2", "peer-3"}
+
+        by_id = {entry.host_id: entry for entry in ranked}
+        assert by_id["peer-1"].sync_lease is False
+        assert by_id["peer-2"].sync_lease is True
+        assert by_id["peer-3"].sync_lease is True

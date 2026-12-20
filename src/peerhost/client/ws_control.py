@@ -29,6 +29,8 @@ from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+import anyio
+
 from peerhost.client.config import StandbyMode
 from peerhost.shared.paths import (
     sanitize_terminal_text,
@@ -590,8 +592,9 @@ class WsControlClient:
                 return False
 
     async def send_metrics(self) -> bool:
-        """Queue a :class:`WsMetricsMessage` telemetry update."""
-        msg = WsMetricsMessage(metrics=self.build_metrics_report())
+        """Queue a :class:`WsMetricsMessage` telemetry update without blocking the event loop."""
+        metrics = await anyio.to_thread.run_sync(self.build_metrics_report)
+        msg = WsMetricsMessage(metrics=metrics)
         return self._enqueue_frame(msg.model_dump_json())
 
     def send_console_log(

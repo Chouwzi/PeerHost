@@ -782,7 +782,20 @@ class ClientApp:
                         if detail is not None and self._snapshot_manager is not None:
                             self._snapshot_manager.seed_from_snapshot(detail)
                         if self._ws_client is not None:
-                            self._ws_client.update_state(last_synced_rev=self._last_synced_rev)
+                            ws_updates: dict[str, Any] = {
+                                "last_synced_rev": self._last_synced_rev,
+                            }
+                            if detail is not None and _supports_kwarg(
+                                self._ws_client.update_state, "local_world_mb"
+                            ):
+                                total_raw = getattr(detail.summary, "total_raw_bytes", None)
+                                if (
+                                    isinstance(total_raw, int)
+                                    and not isinstance(total_raw, bool)
+                                    and total_raw >= 0
+                                ):
+                                    ws_updates["local_world_mb"] = total_raw // (1024 * 1024)
+                            self._ws_client.update_state(**ws_updates)
                     if not getattr(self._sync_engine, "last_sync_used_v2_fallback", False):
                         static_fn = getattr(
                             self._sync_engine, "sync_static_files_from_server", None
@@ -1092,7 +1105,18 @@ class ClientApp:
             if result.committed and result.summary is not None:
                 self._last_synced_rev = max(self._last_synced_rev, result.summary.rev)
                 if self._ws_client is not None:
-                    self._ws_client.update_state(last_synced_rev=self._last_synced_rev)
+                    ws_updates: dict[str, Any] = {
+                        "last_synced_rev": self._last_synced_rev,
+                    }
+                    if _supports_kwarg(self._ws_client.update_state, "local_world_mb"):
+                        total_raw = getattr(result.summary, "total_raw_bytes", None)
+                        if (
+                            isinstance(total_raw, int)
+                            and not isinstance(total_raw, bool)
+                            and total_raw >= 0
+                        ):
+                            ws_updates["local_world_mb"] = total_raw // (1024 * 1024)
+                    self._ws_client.update_state(**ws_updates)
             return result
 
     async def _run_snapshot_loop(self, token: str, interval_seconds: float) -> None:

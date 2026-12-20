@@ -117,8 +117,11 @@ _DEFAULT_MAX_SSE_EVENT_BYTES = 1 * 1024 * 1024  # 1 MiB
 _MAX_SSE_LINE_BYTES = 256 * 1024  # 256 KiB
 _MAX_SESSION_TOKEN_BYTES = 16384  # 16 KiB
 _COMMIT_ZSTD_THRESHOLD_BYTES = 256 * 1024  # 256 KiB
+_COMMIT_ZSTD_MAX_RATIO = 20  # Matches Coordinator snapshot commit decompress_zstd_strict ratio cap
 DEFAULT_MAX_MANIFEST_ZSTD_RAW_BYTES = 256 * 1024 * 1024  # 256 MiB
 DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES = 64 * 1024 * 1024  # 64 MiB
+_MANIFEST_ZSTD_RATIO_FLOOR_BYTES = 4 * 1024 * 1024  # 4 MiB
+_MANIFEST_ZSTD_MAX_EXPANSION_RATIO = PHB1_ZSTD_MAX_RATIO  # 100x
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.ASCII)
@@ -564,6 +567,97 @@ async def _read_bounded_bytes(
     collected = 0
     chunk_size = min(HASH_CHUNK_SIZE, max(1, max_bytes))
     async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+        if not chunk:
+            continue
+        if collected + len(chunk) > max_bytes:
+            if truncate:
+                remaining = max_bytes - collected
+                if remaining > 0:
+                    chunks.append(chunk[:remaining])
+                break
+            raise PayloadTooLargeError(
+                f"{action} response body exceeded maximum allowed size ({max_bytes} bytes).",
+                status_code=response.status_code,
+            )
+        chunks.append(chunk)
+        collected += len(chunk)
+    return b"".join(chunks)
+
+
+def _require_identity_content_encoding(response: httpx.Response, *, action: str) -> None:
+    """Fail closed if a raw-wire endpoint returned a non-identity ``Content-Encoding`` header."""
+    raw_values = response.headers.get_list("content-encoding")
+    for raw_enc in raw_values:
+        for token in raw_enc.split(","):
+            cleaned = token.strip().lower()
+            if cleaned not in ("", "identity"):
+                raise IntegrityError(
+                    f"{action} rejected unexpected Content-Encoding {raw_enc!r} "
+                    "(expected identity).",
+                    status_code=response.status_code,
+                )
+
+
+def _check_declared_raw_content_length(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    action: str,
+) -> None:
+    """Enforce declared ``Content-Length`` on raw wire streams unconditionally."""
+    raw_length = response.headers.get("content-length")
+    if raw_length is None:
+        return
+    try:
+        declared = int(raw_length.strip())
+    except ValueError:
+        return
+    if declared > max_bytes:
+        raise PayloadTooLargeError(
+            f"{action} declared Content-Length {declared} exceeding limit ({max_bytes} bytes).",
+            status_code=response.status_code,
+        )
+
+
+async def _iter_raw_response_chunks(
+    response: httpx.Response,
+    *,
+    chunk_size: int = HASH_CHUNK_SIZE,
+) -> AsyncIterator[bytes]:
+    """Yield raw wire chunks without invoking ``httpx`` content decoders.
+
+    Live HTTP and streaming responses always iterate ``response.aiter_raw()``. Pre-buffered
+    in-memory responses (for example ``httpx.MockTransport`` returning ``Response(content=...)``,
+    where ``Response.__init__`` marks ``is_stream_consumed=True``) yield slices of
+    ``response.content`` after callers enforce ``_require_identity_content_encoding``.
+    """
+    if not response.is_stream_consumed:
+        async for chunk in response.aiter_raw(chunk_size=chunk_size):
+            yield chunk
+        return
+    try:
+        raw = response.content
+    except httpx.ResponseNotRead:
+        return
+    step = max(1, chunk_size)
+    for offset in range(0, len(raw), step):
+        yield raw[offset : offset + step]
+
+
+async def _read_bounded_raw_bytes(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    action: str,
+    truncate: bool,
+) -> bytes:
+    """Stream up to ``max_bytes`` raw wire bytes via ``aiter_raw`` (never auto-decompressing)."""
+    if not truncate:
+        _check_declared_raw_content_length(response, max_bytes=max_bytes, action=action)
+    chunks: list[bytes] = []
+    collected = 0
+    chunk_size = min(HASH_CHUNK_SIZE, max(1, max_bytes))
+    async for chunk in _iter_raw_response_chunks(response, chunk_size=chunk_size):
         if not chunk:
             continue
         if collected + len(chunk) > max_bytes:
@@ -1089,15 +1183,38 @@ def _decode_presigned_slice(
 class _StreamingSingleFrameZstdDecompressor:
     """Bounded streaming single-frame Zstd decoder safe for ``CONTENTSIZE_UNKNOWN`` streams."""
 
-    def __init__(self, *, max_raw_bytes: int, action: str) -> None:
+    def __init__(
+        self,
+        *,
+        max_raw_bytes: int,
+        action: str,
+        ratio_floor_bytes: int = _MANIFEST_ZSTD_RATIO_FLOOR_BYTES,
+        max_ratio: int = _MANIFEST_ZSTD_MAX_EXPANSION_RATIO,
+    ) -> None:
         self._zstd = _phb1._import_zstandard()
         self._max_raw_bytes = max_raw_bytes
+        self._ratio_floor_bytes = max(0, int(ratio_floor_bytes))
+        self._max_ratio = max(1, int(max_ratio))
         self._action = action
         self._head_buf = bytearray()
         self._header_checked = False
         self._dobj: Any = None
         self._out = bytearray()
+        self._wire_bytes = 0
         self._slice_size = 64
+
+    def _check_output_bounds(self, next_out_len: int) -> None:
+        if next_out_len > self._max_raw_bytes:
+            raise PayloadTooLargeError(
+                f"{self._action} decompressed stream exceeded maximum allowed size "
+                f"({self._max_raw_bytes} bytes)."
+            )
+        ratio_limit = max(self._ratio_floor_bytes, self._wire_bytes * self._max_ratio)
+        if next_out_len > ratio_limit:
+            raise IntegrityError(
+                f"{self._action} zstd expansion ({next_out_len} bytes from "
+                f"{self._wire_bytes} wire bytes) exceeds ratio limit ({ratio_limit} bytes)."
+            )
 
     def _init_header_and_feed_head(self) -> None:
         if len(self._head_buf) < 4:
@@ -1147,11 +1264,8 @@ class _StreamingSingleFrameZstdDecompressor:
                 step = min(self._slice_size, total - pos)
                 piece = dobj.decompress(view[pos : pos + step])
                 pos += step
-                if len(self._out) + len(piece) > self._max_raw_bytes:
-                    raise PayloadTooLargeError(
-                        f"{self._action} decompressed stream exceeded maximum allowed size "
-                        f"({self._max_raw_bytes} bytes)."
-                    )
+                self._wire_bytes += step
+                self._check_output_bounds(len(self._out) + len(piece))
                 if piece:
                     self._out.extend(piece)
                 if len(piece) > step * 4:
@@ -1187,11 +1301,7 @@ class _StreamingSingleFrameZstdDecompressor:
         except self._zstd.ZstdError as exc:
             raise IntegrityError(f"{self._action} invalid zstd trailer: {exc}") from exc
         if tail:
-            if len(self._out) + len(tail) > self._max_raw_bytes:
-                raise PayloadTooLargeError(
-                    f"{self._action} decompressed stream exceeded maximum allowed size "
-                    f"({self._max_raw_bytes} bytes)."
-                )
+            self._check_output_bounds(len(self._out) + len(tail))
             self._out.extend(tail)
         if not dobj.eof:
             raise IntegrityError(f"{self._action} zstd frame is truncated before EOF.")
@@ -1854,28 +1964,34 @@ class HttpxCoordinatorAdapter:
                 return bytes(zstd.ZstdCompressor(level=3).compress(raw_json))
 
             compressed = await anyio.to_thread.run_sync(_compress_commit)
-            zstd_headers = {
-                **base_headers,
-                "Content-Encoding": "zstd",
-                "Content-Length": str(len(compressed)),
-            }
-            try:
-                response = await self._request(
-                    "POST",
-                    ROUTE_WORLD_SNAPSHOTS,
-                    action="Commit snapshot",
-                    expected_statuses=(200, 201),
-                    headers=zstd_headers,
-                    content=compressed,
-                    timeout=self._transfer_timeout,
-                )
-            except CoordinatorError as exc:
-                if exc.status_code != 415:
-                    raise
-                self._commit_zstd_unsupported = True
-                logger.info(
-                    "[API] Coordinator returned HTTP 415 for zstd commit; retrying uncompressed."
-                )
+            ratio_limit = max(
+                PHB1_ZSTD_RATIO_FLOOR_BYTES,
+                len(compressed) * _COMMIT_ZSTD_MAX_RATIO,
+            )
+            if len(compressed) < len(raw_json) and len(raw_json) <= ratio_limit:
+                zstd_headers = {
+                    **base_headers,
+                    "Content-Encoding": "zstd",
+                    "Content-Length": str(len(compressed)),
+                }
+                try:
+                    response = await self._request(
+                        "POST",
+                        ROUTE_WORLD_SNAPSHOTS,
+                        action="Commit snapshot",
+                        expected_statuses=(200, 201),
+                        headers=zstd_headers,
+                        content=compressed,
+                        timeout=self._transfer_timeout,
+                    )
+                except CoordinatorError as exc:
+                    if exc.status_code != 415:
+                        raise
+                    self._commit_zstd_unsupported = True
+                    logger.info(
+                        "[API] Coordinator returned HTTP 415 for zstd commit; retrying "
+                        "uncompressed."
+                    )
 
         if response is None:
             plain_headers = {
@@ -1999,7 +2115,11 @@ class HttpxCoordinatorAdapter:
             if max_raw_bytes is not None
             else max(self._max_manifest_bytes, DEFAULT_MAX_MANIFEST_ZSTD_RAW_BYTES)
         )
-        max_wire_bytes = max(DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES, effective_max_raw)
+        max_wire_bytes = (
+            DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES
+            if effective_max_raw >= DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES
+            else min(DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES, effective_max_raw + 128)
+        )
         headers = {
             **self._snapshot_read_headers(if_none_match=if_none_match, token=token),
             "Accept": "application/zstd",
@@ -2019,7 +2139,7 @@ class HttpxCoordinatorAdapter:
             ) as response:
                 safe_headers = _copy_decoded_headers(response.headers)
                 if response.status_code not in (200, 304):
-                    err_body = await _read_bounded_bytes(
+                    err_body = await _read_bounded_raw_bytes(
                         response,
                         max_bytes=_MAX_ERROR_BODY_BYTES,
                         action=action,
@@ -2036,13 +2156,16 @@ class HttpxCoordinatorAdapter:
                 if response.status_code == 304:
                     return None, etag or headers.get("If-None-Match")
 
-                _check_declared_content_length(
+                _require_identity_content_encoding(response, action=action)
+                _check_declared_raw_content_length(
                     response,
                     max_bytes=max_wire_bytes,
                     action=action,
                 )
                 wire_total = 0
-                async for chunk in response.aiter_bytes(chunk_size=HASH_CHUNK_SIZE):
+                async for chunk in _iter_raw_response_chunks(
+                    response, chunk_size=HASH_CHUNK_SIZE
+                ):
                     if not chunk:
                         continue
                     wire_total += len(chunk)
@@ -2155,7 +2278,7 @@ class HttpxCoordinatorAdapter:
                         status_code=code,
                     )
                 if code != 206:
-                    err_body = await _read_bounded_bytes(
+                    err_body = await _read_bounded_raw_bytes(
                         response,
                         max_bytes=_MAX_ERROR_BODY_BYTES,
                         action=action,
@@ -2168,6 +2291,7 @@ class HttpxCoordinatorAdapter:
                     )
                     _raise_for_status(err_resp, action=action)
 
+                _require_identity_content_encoding(response, action=action)
                 raw_cr = response.headers.get("content-range")
                 if raw_cr is not None:
                     match = _CONTENT_RANGE_RE.fullmatch(raw_cr.strip())
@@ -2181,12 +2305,12 @@ class HttpxCoordinatorAdapter:
                             status_code=code,
                         )
 
-                _check_declared_content_length(
+                _check_declared_raw_content_length(
                     response,
                     max_bytes=expected_wire_len,
                     action=action,
                 )
-                wire_bytes = await _read_bounded_bytes(
+                wire_bytes = await _read_bounded_raw_bytes(
                     response,
                     max_bytes=expected_wire_len,
                     action=action,

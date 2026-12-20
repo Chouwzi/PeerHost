@@ -26,11 +26,14 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
 import io
 import json
 import os
 import socket
 import tarfile
+import threading
 import zlib
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from datetime import UTC, datetime
@@ -48,6 +51,7 @@ from peerhost.client import api_client as api_mod
 from peerhost.client import sync as sync_mod
 from peerhost.client import ws_control as ws_mod
 from peerhost.client.api_client import (
+    DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES,
     ConflictError,
     CoordinatorPort,
     DeltaCoordinatorPort,
@@ -78,7 +82,8 @@ from peerhost.shared.anvil import (
     split_mca_chunks,
 )
 from peerhost.shared.files import EMPTY_BLAKE3, blake3_bytes, sha256_bytes
-from peerhost.shared.nbt_codec import encode_anvil_chunk_zlib
+from peerhost.shared.nbt_codec import decode_anvil_chunk_nbt, encode_anvil_chunk_zlib
+from peerhost.shared.phb1 import decompress_zstd_strict
 from peerhost.shared.protocol import (
     API_KEY_HEADER,
     BLOB_FLAG_RAW,
@@ -221,6 +226,7 @@ class FakeScalingCoordinator:
         self.presign_error: Exception | None = None
         self.presigned_downloads: list[tuple[str, int, int, str | None, int, int | None]] = []
         self.presigned_payloads: dict[tuple[str, int, int], bytes] = {}
+        self.presigned_download_errors: dict[tuple[str, int, int], Exception] = {}
         self.cold_archive_bytes: bytes | None = None
         self.cold_archive_error: Exception | None = None
         self.cold_archive_calls = 0
@@ -536,6 +542,9 @@ class FakeScalingCoordinator:
         raw_len: int | None = None,
     ) -> bytes:
         self.presigned_downloads.append((url, start, end, expected_hash, flags, raw_len))
+        err = self.presigned_download_errors.get((url, start, end))
+        if err is not None:
+            raise err
         payload = self.presigned_payloads[(url, start, end)]
         if expected_hash is not None and blake3_bytes(payload) != expected_hash:
             raise IntegrityError("hash mismatch")
@@ -652,29 +661,36 @@ class TestScalingHttpxAdapter:
             if enc == "zstd" and reject_zstd_once["enabled"]:
                 return httpx.Response(415, json={"detail": "Unsupported Content-Encoding"})
             if enc == "zstd":
-                raw = zstandard.ZstdDecompressor().decompress(body)
+                # Verify against the real Coordinator max_ratio=20 rule!
+                raw = decompress_zstd_strict(
+                    body,
+                    max_raw_bytes=16 * 1024 * 1024,
+                    max_ratio=20,
+                )
                 parsed = json.loads(raw.decode("utf-8"))
             else:
                 parsed = json.loads(body.decode("utf-8"))
             assert parsed["expected_epoch"] == 1
             return httpx.Response(201, json=_make_summary(rev=2).model_dump(mode="json"))
 
-        # Build a SnapshotCommitRequest whose JSON exceeds 256 KiB.
-        dummy_hash = blake3_bytes(b"payload")
-        big_files = [
-            SnapshotFileSpec(
-                path=f"data/file_{i:04d}.dat",
-                mode="whole",
-                size_bytes=7,
-                blake3_hex=dummy_hash,
-                blob_hash=dummy_hash,
+        # Build a realistic >256 KiB SnapshotCommitRequest with unique BLAKE3 digests (<20x ratio).
+        big_files = []
+        for i in range(1600):
+            unique_h = blake3_bytes(f"unique-file-payload-{i:06d}".encode())
+            big_files.append(
+                SnapshotFileSpec(
+                    path=f"data/file_{i:04d}.dat",
+                    mode="whole",
+                    size_bytes=7,
+                    blake3_hex=unique_h,
+                    blob_hash=unique_h,
+                )
             )
-            for i in range(1600)
-        ]
         big_req = SnapshotCommitRequest(expected_epoch=1, base_rev=1, files=big_files)
-        assert len(big_req.model_dump_json().encode("utf-8")) > 256 * 1024
+        raw_bytes = big_req.model_dump_json().encode("utf-8")
+        assert len(raw_bytes) > 256 * 1024
 
-        # 1. Server supports zstd -> sends Content-Encoding: zstd on first try.
+        # 1. Server supports zstd -> sends Content-Encoding: zstd on first try (<20x ratio).
         reject_zstd_once["enabled"] = False
         async with HttpxCoordinatorAdapter(
             "https://coord.example.com",
@@ -684,7 +700,7 @@ class TestScalingHttpxAdapter:
             assert summary.rev == 2
             assert len(seen_requests) == 1
             assert seen_requests[0][0] == "zstd"
-            assert len(seen_requests[0][1]) < len(big_req.model_dump_json().encode("utf-8"))
+            assert len(seen_requests[0][1]) < len(raw_bytes)
 
         # 2. Older v3.0.0 server returns 415 -> retries uncompressed and remembers fallback.
         seen_requests.clear()
@@ -701,6 +717,46 @@ class TestScalingHttpxAdapter:
             s2 = await adapter.commit_snapshot(big_req, "tok-1")
             assert s2.rev == 2
             assert [enc for enc, _ in seen_requests] == [None]
+
+    async def test_commit_snapshot_skips_zstd_when_ratio_exceeds_20x(self) -> None:
+        seen_encodings: list[str | None] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            enc = request.headers.get("content-encoding")
+            seen_encodings.append(enc)
+            if enc == "zstd":
+                decompress_zstd_strict(
+                    request.content,
+                    max_raw_bytes=16 * 1024 * 1024,
+                    max_ratio=20,
+                )
+            return httpx.Response(201, json=_make_summary(rev=3).model_dump(mode="json"))
+
+        # Identical hashes across 1600 files compress >100x (>20x Coordinator ratio limit).
+        same_h = blake3_bytes(b"repeated")
+        sparse_files = [
+            SnapshotFileSpec(
+                path=f"data/dup_{i:04d}.dat",
+                mode="whole",
+                size_bytes=8,
+                blake3_hex=same_h,
+                blob_hash=same_h,
+            )
+            for i in range(1600)
+        ]
+        sparse_req = SnapshotCommitRequest(expected_epoch=1, base_rev=1, files=sparse_files)
+        raw_bytes = sparse_req.model_dump_json().encode("utf-8")
+        assert len(raw_bytes) > 256 * 1024
+        comp_bytes = bytes(zstandard.ZstdCompressor(level=3).compress(raw_bytes))
+        assert len(raw_bytes) > len(comp_bytes) * 20
+
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            transport=httpx.MockTransport(_handler),
+        ) as adapter:
+            summary = await adapter.commit_snapshot(sparse_req, "tok-1")
+            assert summary.rev == 3
+            assert seen_encodings == [None]
 
     async def test_get_snapshot_manifest_zstd_streaming_unknown_size_and_caps(self) -> None:
         h = blake3_bytes(b"ok")
@@ -760,6 +816,162 @@ class TestScalingHttpxAdapter:
             mode["kind"] = "truncated"
             with pytest.raises(IntegrityError):
                 await adapter.get_snapshot_manifest_zstd()
+
+    async def test_get_snapshot_manifest_zstd_ratio_bomb_and_wire_cap(self) -> None:
+        # 1. Tiny streaming Zstd RLE bomb (~100 B expanding to 10 MiB) must fail closed early
+        #    on expansion ratio (IntegrityError) even with default 256 MiB max_raw_bytes.
+        bco = zstandard.ZstdCompressor(level=3).compressobj()
+        tiny_bomb = bytes(bco.compress(b" " * (10 * 1024 * 1024)) + bco.flush())
+        assert len(tiny_bomb) < 1024
+
+        mode = {"kind": "ratio_bomb"}
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            del request
+            if mode["kind"] == "ratio_bomb":
+                return httpx.Response(
+                    200,
+                    content=tiny_bomb,
+                    headers={"Content-Type": "application/zstd"},
+                )
+            # 2. Declared Content-Length exceeding DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES (64 MiB)
+            #    must be rejected even though default max_raw_bytes is 256 MiB.
+            return httpx.Response(
+                200,
+                content=b"",
+                headers={
+                    "Content-Type": "application/zstd",
+                    "Content-Length": str(DEFAULT_MAX_MANIFEST_ZSTD_WIRE_BYTES + 1),
+                },
+            )
+
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            transport=httpx.MockTransport(_handler),
+        ) as adapter:
+            with pytest.raises(IntegrityError, match="ratio"):
+                await adapter.get_snapshot_manifest_zstd()
+
+            mode["kind"] = "oversized_wire"
+            with pytest.raises(PayloadTooLargeError):
+                await adapter.get_snapshot_manifest_zstd()
+
+    async def test_content_encoding_gzip_rejected_on_presigned_and_manifest_zstd(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Build a ~10 KiB gzip bomb that would expand to 10 MiB if httpx decoded it.
+        gzip_bomb = gzip.compress(b"A" * (10 * 1024 * 1024))
+        assert len(gzip_bomb) < 32 * 1024
+        chunks_pulled = {"manifest": 0, "presigned": 0, "ok_manifest": 0, "ok_presigned": 0}
+
+        async def _forbid_aiter_bytes(
+            self: httpx.Response, chunk_size: int | None = None
+        ) -> AsyncIterator[bytes]:
+            del self, chunk_size
+            raise AssertionError("aiter_bytes() must never be used on raw-wire streaming paths!")
+            yield b""  # pragma: no cover
+
+        monkeypatch.setattr(httpx.Response, "aiter_bytes", _forbid_aiter_bytes)
+
+        class _CountingStream(httpx.AsyncByteStream):
+            def __init__(self, payload: bytes, bucket: str) -> None:
+                self._payload = payload
+                self._bucket = bucket
+
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                chunks_pulled[self._bucket] += 1
+                yield self._payload
+
+            async def aclose(self) -> None:
+                return None
+
+        valid_detail = SnapshotDetailResponse(
+            summary=_make_summary(rev=3, file_count=0, total_bytes=0),
+            files=[],
+        )
+        co = zstandard.ZstdCompressor(level=3).compressobj()
+        valid_manifest_zst = bytes(
+            co.compress(valid_detail.model_dump_json().encode("utf-8")) + co.flush()
+        )
+        valid_blob = b"raw-streaming-pack-payload"
+        valid_blob_hash = blake3_bytes(valid_blob)
+        mode = {"gzip": True}
+
+        def _manifest_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            if mode["gzip"]:
+                return httpx.Response(
+                    200,
+                    stream=_CountingStream(gzip_bomb, "manifest"),
+                    headers={"Content-Type": "application/zstd", "Content-Encoding": "gzip"},
+                )
+            return httpx.Response(
+                200,
+                stream=_CountingStream(valid_manifest_zst, "ok_manifest"),
+                headers={"Content-Type": "application/zstd", "Content-Encoding": "identity"},
+            )
+
+        def _presigned_handler(request: httpx.Request) -> httpx.Response:
+            del request
+            if mode["gzip"]:
+                return httpx.Response(
+                    206,
+                    stream=_CountingStream(gzip_bomb, "presigned"),
+                    headers={
+                        "Content-Encoding": "gzip",
+                        "Content-Length": str(len(gzip_bomb)),
+                        "Content-Range": f"bytes 0-{len(gzip_bomb) - 1}/100000",
+                    },
+                )
+            return httpx.Response(
+                206,
+                stream=_CountingStream(valid_blob, "ok_presigned"),
+                headers={
+                    "Content-Encoding": "identity",
+                    "Content-Length": str(len(valid_blob)),
+                    "Content-Range": f"bytes 0-{len(valid_blob) - 1}/100000",
+                },
+            )
+
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            transport=httpx.MockTransport(_manifest_handler),
+            presigned_transport=httpx.MockTransport(_presigned_handler),
+        ) as adapter:
+            with pytest.raises(IntegrityError, match="Content-Encoding"):
+                await adapter.get_snapshot_manifest_zstd()
+
+            with pytest.raises(IntegrityError, match="Content-Encoding"):
+                await adapter.download_presigned_range(
+                    "https://93.184.216.34/packs/bomb.phpack",
+                    0,
+                    len(gzip_bomb) - 1,
+                    expected_hash=blake3_bytes(b"anything"),
+                    flags=BLOB_FLAG_RAW,
+                    raw_len=len(gzip_bomb),
+                )
+
+            # Must fail closed on headers before pulling or decompressing a single byte.
+            assert chunks_pulled["manifest"] == 0
+            assert chunks_pulled["presigned"] == 0
+
+            # Live AsyncByteStream responses with Content-Encoding: identity stream via aiter_raw.
+            mode["gzip"] = False
+            got_detail, _ = await adapter.get_snapshot_manifest_zstd()
+            assert got_detail is not None
+            assert got_detail.summary.rev == 3
+            got_blob = await adapter.download_presigned_range(
+                "https://93.184.216.34/packs/ok.phpack",
+                0,
+                len(valid_blob) - 1,
+                expected_hash=valid_blob_hash,
+                flags=BLOB_FLAG_RAW,
+                raw_len=len(valid_blob),
+            )
+            assert got_blob == valid_blob
+            assert chunks_pulled["ok_manifest"] == 1
+            assert chunks_pulled["ok_presigned"] == 1
 
     async def test_download_presigned_range_ssrf_no_auth_200_rejection_and_blake3(
         self,
@@ -1513,6 +1725,356 @@ class TestScalingSyncEngine:
         assert len(coord.presigned_downloads) == 1
         assert coord.fetch_requests == [([h2], [])]
 
+    async def test_presigned_range_403_falls_back_while_ssrf_and_redirect_fail_closed(
+        self, tmp_path: Path
+    ) -> None:
+        d1 = b"expired-presigned-blob" * 10
+        h1 = blake3_bytes(d1)
+        pack_url = "https://93.184.216.34/packs/" + ("b" * 32) + ".phpack"
+        spec = SnapshotFileSpec(
+            path="one.dat", mode="whole", size_bytes=len(d1), blake3_hex=h1, blob_hash=h1
+        )
+        detail = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=len(d1)),
+            files=[spec],
+        )
+
+        def _make_presign(hashes: Sequence[str]) -> BlobPresignResponse:
+            return BlobPresignResponse(
+                packs=[
+                    PresignedPackEntry(
+                        pack_id="b" * 32,
+                        url=pack_url,
+                        ranges=[
+                            PresignedPackRange(
+                                blob_hash=h1,
+                                offset=0,
+                                wire_len=len(d1),
+                                raw_len=len(d1),
+                                flags=BLOB_FLAG_RAW,
+                            )
+                        ],
+                    )
+                ],
+                fallback_hashes=[h for h in hashes if h != h1],
+                expires_in=300,
+            )
+
+        # 1. HTTP 403 from object storage (expired presigned URL) falls back cleanly.
+        coord_403 = FakeScalingCoordinator()
+        coord_403.blobs[h1] = d1
+        coord_403.presign_response_fn = _make_presign
+        coord_403.presigned_download_errors[(pack_url, 0, len(d1) - 1)] = ForbiddenError(
+            "Request has expired", status_code=403
+        )
+        w403 = tmp_path / "w403"
+        w403.mkdir()
+        eng_403 = SyncEngine(coord_403, w403, retry_base_delay_seconds=0.0)
+        rep_403 = await eng_403.sync_from_snapshot(detail, cold_clone_fallback=False)
+        assert rep_403.success is True
+        assert (w403 / "one.dat").read_bytes() == d1
+        assert coord_403.fetch_requests == [([h1], [])]
+
+        # 2. SSRF rejection (status_code=None) MUST stay fail-closed (never fall back).
+        coord_ssrf = FakeScalingCoordinator()
+        coord_ssrf.blobs[h1] = d1
+        coord_ssrf.presign_response_fn = _make_presign
+        coord_ssrf.presigned_download_errors[(pack_url, 0, len(d1) - 1)] = ForbiddenError(
+            "SSRF blocked", status_code=None
+        )
+        w_ssrf = tmp_path / "w_ssrf"
+        w_ssrf.mkdir()
+        eng_ssrf = SyncEngine(coord_ssrf, w_ssrf, retry_base_delay_seconds=0.0)
+        with pytest.raises(ForbiddenError):
+            await eng_ssrf.sync_from_snapshot(detail, cold_clone_fallback=False)
+        assert coord_ssrf.fetch_requests == []
+
+        # 3. Redirect rejection (status_code=302) MUST stay fail-closed (never fall back).
+        coord_redir = FakeScalingCoordinator()
+        coord_redir.blobs[h1] = d1
+        coord_redir.presign_response_fn = _make_presign
+        coord_redir.presigned_download_errors[(pack_url, 0, len(d1) - 1)] = ForbiddenError(
+            "Redirect rejected", status_code=302
+        )
+        w_redir = tmp_path / "w_redir"
+        w_redir.mkdir()
+        eng_redir = SyncEngine(coord_redir, w_redir, retry_base_delay_seconds=0.0)
+        with pytest.raises(ForbiddenError):
+            await eng_redir.sync_from_snapshot(detail, cold_clone_fallback=False)
+        assert coord_redir.fetch_requests == []
+
+    async def test_deduplicated_large_fixed_64k_streams_within_ram_budget(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        coord = FakeScalingCoordinator()
+
+        # 512 KiB file made of 8 identical 64 KiB blocks: unique blob size is only 64 KiB
+        # (<= 128 KiB budget), but total size_bytes is 512 KiB (> 128 KiB budget).
+        block = b"\x00" * FIXED_64K_BLOCK_BYTES
+        full_data = block * 8
+        fb = split_fixed_blocks(full_data, block_size=FIXED_64K_BLOCK_BYTES)
+        assert len(fb.blobs) == 1
+        coord.blobs.update(fb.blobs)
+        spec = SnapshotFileSpec(
+            path="data/sparse_512k.bin",
+            mode="fixed_64k",
+            size_bytes=len(full_data),
+            blake3_hex=fb.blake3_hex,
+            chunks=[
+                SnapshotChunkSpec(
+                    slot_idx=idx,
+                    compression_type=0,
+                    timestamp_sec=0,
+                    payload_size=len(block),
+                    blob_hash=h,
+                )
+                for idx, h in enumerate(fb.block_hashes)
+            ],
+        )
+        detail = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=len(full_data)),
+            files=[spec],
+        )
+
+        def _forbid_in_memory(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("Deduplicated large fixed_64k must stream, not buffer in RAM!")
+
+        monkeypatch.setattr(sync_mod, "assemble_fixed_blocks", _forbid_in_memory)
+        monkeypatch.setattr(sync_mod, "_read_regular_bytes_nofollow", _forbid_in_memory)
+
+        budget = 128 * 1024
+        engine = SyncEngine(
+            coord,
+            watch_dir,
+            retry_base_delay_seconds=0.0,
+            sync_ram_budget_bytes=budget,
+        )
+        rep = await engine.sync_from_snapshot(detail, cold_clone_fallback=False)
+        assert rep.success is True
+        assert rep.downloaded == 1
+        assert (watch_dir / "data" / "sparse_512k.bin").read_bytes() == full_data
+        # Unique block should only be fetched once over the network!
+        assert len(coord.fetch_requests) == 1
+        for req_hashes, _ in coord.fetch_requests:
+            assert sum(len(coord.blobs[h]) for h in req_hashes) <= budget
+
+        # Second sync skips in O(1) with zero reads and zero fetches.
+        coord.fetch_requests.clear()
+        rep2 = await engine.sync_from_snapshot(detail, cold_clone_fallback=False)
+        assert rep2.success is True
+        assert rep2.downloaded == 0
+        assert rep2.skipped == 1
+        assert coord.fetch_requests == []
+
+    async def test_large_anvil_mca_streams_within_ram_budget_with_codec1_and_local_reuse(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        (watch_dir / "region").mkdir(parents=True)
+        coord = FakeScalingCoordinator()
+
+        # Build 16 chunk slots (~12 KiB compressed each -> >200 KiB .mca), mixing codec=0 & codec=1.
+        # Pre-populate slots 0..3 on disk so streaming path reuses them via O(1) seek/read.
+        local_slot_payloads: dict[int, tuple[int, int, bytes]] = {}
+        expected_nbt_by_slot: dict[int, bytes] = {}
+        expected_raw_by_slot: dict[int, bytes] = {}
+        chunk_specs: list[SnapshotChunkSpec] = []
+        reused_hashes: set[str] = set()
+
+        for slot_idx in range(16):
+            # High-entropy deterministic payload so each compressed chunk is ~12 KiB (3-4 sectors).
+            seed_block = hashlib.shake_128(f"mca-slot-{slot_idx}".encode()).digest(12_000)
+            raw_nbt = b"\x0a\x00\x00" + seed_block + b"\x00"
+            z_payload = zlib.compress(raw_nbt, level=6)
+            assert len(z_payload) >= 10_000
+
+            if slot_idx % 2 == 0:
+                # codec=1 canonical NBT
+                raw_h = blake3_bytes(raw_nbt)
+                coord.blobs[raw_h] = raw_nbt
+                expected_nbt_by_slot[slot_idx] = raw_nbt
+                chunk_specs.append(
+                    SnapshotChunkSpec(
+                        slot_idx=slot_idx,
+                        compression_type=COMPRESSION_ZLIB,
+                        timestamp_sec=1000 + slot_idx,
+                        payload_size=len(z_payload),
+                        blob_hash=raw_h,
+                        codec=BLOB_CODEC_CANONICAL_NBT,
+                        raw_size=len(raw_nbt),
+                    )
+                )
+                if slot_idx < 4:
+                    # Local disk holds level-1 ZLIB encoding of the exact same NBT!
+                    local_slot_payloads[slot_idx] = (
+                        COMPRESSION_ZLIB,
+                        1000 + slot_idx,
+                        zlib.compress(raw_nbt, level=1),
+                    )
+                    reused_hashes.add(raw_h)
+            else:
+                # codec=0 raw ZLIB chunk
+                z_h = blake3_bytes(z_payload)
+                coord.blobs[z_h] = z_payload
+                expected_raw_by_slot[slot_idx] = z_payload
+                chunk_specs.append(
+                    SnapshotChunkSpec(
+                        slot_idx=slot_idx,
+                        compression_type=COMPRESSION_ZLIB,
+                        timestamp_sec=1000 + slot_idx,
+                        payload_size=len(z_payload),
+                        blob_hash=z_h,
+                        codec=BLOB_CODEC_RAW,
+                        raw_size=0,
+                    )
+                )
+                if slot_idx < 4:
+                    local_slot_payloads[slot_idx] = (
+                        COMPRESSION_ZLIB,
+                        1000 + slot_idx,
+                        z_payload,
+                    )
+                    reused_hashes.add(z_h)
+
+        # Write existing partial local .mca with slots 0..3.
+        local_mca = _make_mca(local_slot_payloads)
+        (watch_dir / "region" / "r.0.0.mca").write_bytes(local_mca)
+
+        # Compute realistic full size > budget (64 KiB).
+        full_ref_mca = _make_mca(
+            {
+                s.slot_idx: (
+                    COMPRESSION_ZLIB,
+                    s.timestamp_sec,
+                    expected_raw_by_slot[s.slot_idx]
+                    if s.slot_idx in expected_raw_by_slot
+                    else encode_anvil_chunk_zlib(expected_nbt_by_slot[s.slot_idx]),
+                )
+                for s in chunk_specs
+            }
+        )
+        budget = 64 * 1024
+        assert len(full_ref_mca) > budget * 3
+
+        mca_spec = SnapshotFileSpec(
+            path="region/r.0.0.mca",
+            mode="anvil_mca",
+            size_bytes=len(full_ref_mca),
+            blake3_hex=blake3_bytes(full_ref_mca),
+            chunks=chunk_specs,
+        )
+        detail = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=len(full_ref_mca)),
+            files=[mca_spec],
+        )
+
+        # Forbid in-memory full-file read or full assemble_mca allocation!
+        def _forbid_full_mca(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError("Large anvil_mca must stream, never buffer full .mca in RAM!")
+
+        monkeypatch.setattr(sync_mod, "assemble_mca", _forbid_full_mca)
+        monkeypatch.setattr(sync_mod, "_read_regular_bytes_nofollow", _forbid_full_mca)
+
+        engine = SyncEngine(
+            coord,
+            watch_dir,
+            retry_base_delay_seconds=0.0,
+            sync_ram_budget_bytes=budget,
+        )
+        rep = await engine.sync_from_snapshot(detail, cold_clone_fallback=False)
+        assert rep.success is True
+        assert rep.downloaded == 1
+
+        # Multiple bounded waves, every fetch batch <= budget, and 4 reused slots NOT fetched!
+        assert len(coord.fetch_requests) >= 3
+        fetched_all: set[str] = set()
+        for req_hashes, _ in coord.fetch_requests:
+            batch_bytes = sum(len(coord.blobs[h]) for h in req_hashes)
+            assert batch_bytes <= budget
+            fetched_all.update(req_hashes)
+        assert fetched_all.isdisjoint(reused_hashes)
+
+        # Verify streamed .mca is 100% valid Anvil with exact chunks & COMPRESSION_ZLIB!
+        restored_bytes = (watch_dir / "region" / "r.0.0.mca").read_bytes()
+        parsed = split_mca_chunks(restored_bytes)
+        assert len(parsed.occupied_slots) == 16
+        for slot in parsed.occupied_slots:
+            assert slot.compression_type == COMPRESSION_ZLIB
+            assert slot.timestamp == 1000 + slot.slot_idx
+            payload = parsed.blobs[slot.blob_hash]
+            if slot.slot_idx in expected_nbt_by_slot:
+                assert decode_anvil_chunk_nbt(slot.compression_type, payload) == (
+                    expected_nbt_by_slot[slot.slot_idx]
+                )
+            else:
+                assert payload == expected_raw_by_slot[slot.slot_idx]
+
+        # Metadata cache populated with header_blake3; re-sync skips in O(1) with 0 fetches.
+        meta = engine.get_snapshot_meta("region/r.0.0.mca")
+        assert meta is not None
+        assert meta.header_blake3 is not None
+        coord.fetch_requests.clear()
+        rep2 = await engine.sync_from_snapshot(detail, cold_clone_fallback=False)
+        assert rep2.success is True
+        assert rep2.downloaded == 0
+        assert rep2.skipped == 1
+        assert coord.fetch_requests == []
+
+    async def test_delta_manifest_rejects_duplicate_normalized_paths(
+        self, tmp_path: Path
+    ) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        coord = FakeScalingCoordinator()
+
+        d1 = b"base-file"
+        h1 = blake3_bytes(d1)
+        coord.blobs[h1] = d1
+        s1 = SnapshotFileSpec(
+            path="a.dat", mode="whole", size_bytes=len(d1), blake3_hex=h1, blob_hash=h1
+        )
+        coord.snapshots[1] = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=len(d1)),
+            files=[s1],
+        )
+        engine = SyncEngine(coord, watch_dir, retry_base_delay_seconds=0.0)
+        assert (await engine.sync_from_snapshot(cold_clone_fallback=False)).success is True
+        assert engine.last_snapshot_rev == 1
+
+        # Delta rev 1 -> rev 2 contains duplicate normalized paths: "level.dat" and "./level.dat".
+        da, db = b"copy-one", b"copy-two"
+        ha, hb = blake3_bytes(da), blake3_bytes(db)
+        coord.blobs[ha] = da
+        coord.blobs[hb] = db
+        coord.deltas[(1, None)] = SnapshotDeltaResponse(
+            base_rev=1,
+            summary=_make_summary(rev=2, file_count=2, total_bytes=len(d1) + len(da)),
+            files=[
+                SnapshotFileSpec(
+                    path="level.dat",
+                    mode="whole",
+                    size_bytes=len(da),
+                    blake3_hex=ha,
+                    blob_hash=ha,
+                ),
+                SnapshotFileSpec(
+                    path="./level.dat",
+                    mode="whole",
+                    size_bytes=len(db),
+                    blake3_hex=hb,
+                    blob_hash=hb,
+                ),
+            ],
+            deleted=[],
+        )
+        rep2 = await engine.sync_from_snapshot(cold_clone_fallback=False)
+        assert rep2.success is False
+        assert "level.dat" in rep2.failed
+        assert engine.last_snapshot_rev == 1
+        assert not (watch_dir / "level.dat").exists()
+
     async def test_static_file_sync_pulls_restricted_readonly_and_excludes_creds_logs_mca(
         self, tmp_path: Path
     ) -> None:
@@ -1594,6 +2156,32 @@ class TestScalingAppWsAndStateMachine:
         m3 = collect_local_metrics(watch_dir=world, clock=lambda: now["t"])
         assert m3.local_world_mb == 5
         assert scan_calls["n"] == 2
+
+    async def test_ws_control_send_metrics_offloads_off_event_loop_thread(
+        self, tmp_path: Path
+    ) -> None:
+        world = tmp_path / "world"
+        world.mkdir()
+        (world / "chunk.bin").write_bytes(b"\x00" * (2 * 1024 * 1024))
+        ws_mod.clear_local_world_size_cache()
+
+        loop_thread = threading.get_ident()
+        observed_threads: list[int] = []
+
+        def _provider() -> Any:
+            observed_threads.append(threading.get_ident())
+            return collect_local_metrics(watch_dir=world)
+
+        ws = WsControlClient(
+            "https://coord.example.com",
+            "peer-ws",
+            watch_dir=world,
+            metrics_provider=_provider,
+        )
+        ok = await ws.send_metrics()
+        assert ok is True
+        assert len(observed_threads) == 1
+        assert observed_threads[0] != loop_thread
 
     async def test_v3_hosting_skips_v2_upload_reverts_tampered_properties_and_flips_on_fallback(
         self, tmp_path: Path

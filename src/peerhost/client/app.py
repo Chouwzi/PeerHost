@@ -43,11 +43,16 @@ from peerhost.client.api_client import (
     SseEvent,
     UnauthorizedError,
 )
-from peerhost.client.config import ClientSettings
+from peerhost.client.config import ClientSettings, default_client_base_dir
 from peerhost.client.game_server import (
     CommandValidationError,
     GameServerManager,
     resolve_java_executable,
+)
+from peerhost.client.pruner import (
+    PruneOptions,
+    PrunerSafetyError,
+    prune_world_offline,
 )
 from peerhost.client.snapshot import SnapshotError, SnapshotManager, SnapshotResult
 from peerhost.client.standby import StandbyError, StandbyManager
@@ -2495,9 +2500,183 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_prune_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="peerhost-client prune-world",
+        description=(
+            "Offline safe Anvil chunk pruner and lossless .mca compactor "
+            "(dry-run by default; pass --apply to write changes)."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--world-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the offline Minecraft world directory "
+            "(default: PEERHOST_WATCH_DIR or client/world)."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("safe", "aggressive"),
+        default="safe",
+        help=(
+            "Pruning mode: 'safe' (InhabitedTime == 0) or "
+            "'aggressive' (protected <= max seconds)."
+        ),
+    )
+    parser.add_argument(
+        "--max-inhabited-seconds",
+        type=int,
+        default=None,
+        help=(
+            "Maximum InhabitedTime in seconds eligible for pruning "
+            "(default: 0 in safe mode, 60 in aggressive mode)."
+        ),
+    )
+    parser.add_argument(
+        "--buffer-radius",
+        type=int,
+        default=1,
+        help="Cross-region Chebyshev neighbor buffer radius in chunks (default: 1).",
+    )
+    parser.add_argument(
+        "--spawn-protect-radius",
+        type=int,
+        default=16,
+        help="Spawn chunk protection radius in chunks (default: 16; 0 disables).",
+    )
+    parser.add_argument(
+        "--max-delete-ratio",
+        type=float,
+        default=0.90,
+        help="Abort before mutating any file if deletion ratio exceeds this limit (default: 0.90).",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="Apply planned deletions and .mca compactions to disk (default is read-only dry-run).",
+    )
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Run in read-only dry-run mode without modifying any files (default).",
+    )
+    parser.add_argument(
+        "--allow-high-delete",
+        action="store_true",
+        default=False,
+        help="Override the max-delete-ratio safety abort limit.",
+    )
+    parser.add_argument(
+        "--ignore-stale-lock",
+        action="store_true",
+        default=False,
+        help=(
+            "Proceed if an unlocked stale session.lock file exists "
+            "(still refuses actively locked session.lock or running Java server)."
+        ),
+    )
+    return parser
+
+
+def _run_prune_world_cli(argv: Sequence[str]) -> None:
+    """Execute the ``peerhost-client prune-world`` offline maintenance subcommand."""
+    args = _build_prune_arg_parser().parse_args(argv)
+    if args.world_dir is not None:
+        world_dir: Path = args.world_dir
+    else:
+        env_watch = os.environ.get("PEERHOST_WATCH_DIR", "").strip()
+        world_dir = Path(env_watch) if env_watch else default_client_base_dir() / "world"
+
+    max_seconds = args.max_inhabited_seconds
+    if max_seconds is None:
+        max_seconds = 60 if args.mode == "aggressive" else 0
+    if max_seconds < 0:
+        print(
+            "[Pruner] Invalid --max-inhabited-seconds: must be a non-negative integer.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    try:
+        options = PruneOptions(
+            mode=args.mode,
+            max_inhabited_ticks=max_seconds * 20,
+            buffer_radius=args.buffer_radius,
+            spawn_protect_radius=args.spawn_protect_radius,
+            max_delete_ratio=args.max_delete_ratio,
+            allow_high_delete=bool(args.allow_high_delete),
+            dry_run=not bool(args.apply),
+            ignore_stale_session_lock=bool(args.ignore_stale_lock),
+        )
+    except ValueError as exc:
+        print(f"[Pruner] Invalid options: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
+    try:
+        report = prune_world_offline(world_dir, options)
+    except PrunerSafetyError as exc:
+        safe_msg = sanitize_terminal_text(str(exc), allow_newlines=False)
+        print(f"[Pruner] Safety error: {safe_msg}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    except (ValueError, OSError) as exc:
+        safe_msg = sanitize_terminal_text(str(exc), allow_newlines=False)
+        print(f"[Pruner] Error: {safe_msg}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+    mode_banner = "DRY-RUN" if report.dry_run else "APPLY"
+    safe_world = sanitize_terminal_text(str(report.world_dir), allow_newlines=False)
+    print(f"PeerHost Offline Anvil Chunk Pruner [{mode_banner}]")
+    print(f"World: {safe_world}")
+    print(
+        f"Mode: {report.mode} (max_inhabited_ticks={options.max_inhabited_ticks}, "
+        f"buffer_radius={options.buffer_radius}, "
+        f"spawn_protect_radius={options.spawn_protect_radius})"
+    )
+    for dim in report.dimensions:
+        safe_name = sanitize_terminal_text(dim.name, allow_newlines=False)
+        print(
+            f"Dimension {safe_name}: regions_scanned={dim.regions_scanned}, "
+            f"chunks={dim.chunks_total} (kept={dim.chunks_kept}, "
+            f"buffered={dim.chunks_buffered}, deleted={dim.chunks_deleted}), "
+            f"compacted={dim.regions_compacted}, deleted_regions={dim.regions_deleted}, "
+            f"corrupt_regions={dim.regions_corrupt}, mcc_deleted={dim.mcc_deleted}, "
+            f"bytes_saved={dim.bytes_saved}"
+        )
+    print(
+        f"Summary: dimensions={len(report.dimensions)}, chunks={report.chunks_total}, "
+        f"kept={report.chunks_kept}, buffered={report.chunks_buffered}, "
+        f"deleted={report.chunks_deleted} ({report.delete_ratio * 100.0:.1f}%), "
+        f"regions_compacted={report.regions_compacted}, "
+        f"regions_deleted={report.regions_deleted}, "
+        f"regions_corrupt={report.regions_corrupt}, mcc_deleted={report.mcc_deleted}, "
+        f"bytes_before={report.bytes_before}, bytes_after={report.bytes_after}, "
+        f"bytes_saved={report.bytes_saved}"
+    )
+    if report.dry_run and report.exceeds_max_delete_ratio:
+        print(
+            f"Warning: planned deletion ratio ({report.delete_ratio * 100.0:.1f}%) "
+            f"exceeds max_delete_ratio ({options.max_delete_ratio * 100.0:.1f}%); "
+            "--apply will abort unless --allow-high-delete is specified."
+        )
+    if report.dry_run:
+        print("Dry-run only: no files were modified. Re-run with --apply to write changes.")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Console script entrypoint for ``peerhost-client`` and ``client/client.py``."""
-    args = _build_arg_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "prune-world":
+        _run_prune_world_cli(raw_argv[1:])
+        return
+
+    args = _build_arg_parser().parse_args(raw_argv)
     overrides: dict[str, Any] = {}
     if args.server_url is not None:
         overrides["server_url"] = args.server_url

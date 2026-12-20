@@ -7,12 +7,20 @@ import re
 import urllib.parse
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 from peerhost.shared.files import is_valid_sha256, validate_blake3_hex
 from peerhost.shared.paths import normalize_rel_path, validate_safe_identifier
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_PACK_ID_RE = re.compile(r"^[0-9a-f]{32}$", re.ASCII)
 
 # --- Backward-compatible HTTP route constants (covers all 11 active endpoints) ---
 ROUTE_WORLD_SESSION: str = "/world/session"
@@ -29,6 +37,7 @@ ROUTE_WORLD_BLOBS: str = "/world/blobs"
 ROUTE_WORLD_BLOBS_MISSING: str = "/world/blobs/missing"
 ROUTE_WORLD_BLOBS_BATCH: str = "/world/blobs/batch"
 ROUTE_WORLD_BLOBS_FETCH: str = "/world/blobs/fetch"
+ROUTE_WORLD_BLOBS_PRESIGN: str = "/world/blobs/presign"
 ROUTE_WORLD_SNAPSHOTS: str = "/world/snapshots"
 ROUTE_WORLD_EVENTS: str = "/world/events"
 ROUTE_WORLD_WS_CONTROL: str = "/world/ws/control"
@@ -74,7 +83,7 @@ SSE_EVENT_NAMES: tuple[str, ...] = (
     "resync_required",
 )
 
-SnapshotFileMode = Literal["whole", "fixed_4k", "anvil_mca", "anvil_empty"]
+SnapshotFileMode = Literal["whole", "fixed_4k", "fixed_64k", "anvil_mca", "anvil_empty"]
 SnapshotKind = Literal["commit", "rollback", "import", "admin"]
 HandoffPhase = Literal[
     "IDLE",
@@ -305,7 +314,7 @@ class BlobBatchUploadResponse(BaseModel):
 
 
 class SnapshotChunkSpec(BaseModel):
-    """Single Anvil chunk slot or fixed 4 KiB block entry inside a snapshot file."""
+    """Single Anvil chunk slot or fixed-size block entry inside a snapshot file."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -314,11 +323,28 @@ class SnapshotChunkSpec(BaseModel):
     timestamp_sec: int = Field(default=0, ge=0, le=0xFFFFFFFF)
     payload_size: int = Field(..., ge=0, le=MAX_SQLITE_INT64)
     blob_hash: str
+    codec: int = Field(default=0, ge=0, le=1)
+    raw_size: int = Field(default=0, ge=0, le=MAX_SQLITE_INT64)
+
+    @field_validator("codec", "raw_size", mode="before")
+    @classmethod
+    def _reject_booleans(cls, value: Any) -> Any:
+        return _reject_bool_number(value)
 
     @field_validator("blob_hash")
     @classmethod
     def _validate_blob_hash(cls, value: str) -> str:
         return validate_blake3_hex(value, name="blob_hash")
+
+    @model_serializer(mode="wrap")
+    def _serialize_wire_compat(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = dict(handler(self))
+        if self.codec == 0 and self.raw_size == 0:
+            data.pop("codec", None)
+            data.pop("raw_size", None)
+        return data
 
 
 class SnapshotFileSpec(BaseModel):
@@ -459,6 +485,97 @@ class SnapshotDiffResponse(BaseModel):
     estimated_delta_bytes: int = Field(default=0, ge=0, le=MAX_SQLITE_INT64)
 
 
+class SnapshotDeltaResponse(BaseModel):
+    """Incremental snapshot delta between ``base_rev`` and ``summary.rev``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    base_rev: int = Field(..., ge=0, le=MAX_SQLITE_INT64)
+    summary: SnapshotSummary
+    files: list[SnapshotFileSpec] = Field(default_factory=list)
+    deleted: list[str] = Field(default_factory=list)
+
+    @field_validator("deleted")
+    @classmethod
+    def _validate_deleted(cls, values: list[str]) -> list[str]:
+        return [normalize_rel_path(item) for item in values]
+
+
+class PresignedPackRange(BaseModel):
+    """Byte range of a single blob stored inside an immutable ``.phpack`` object."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    blob_hash: str
+    offset: int = Field(..., ge=0, le=MAX_SQLITE_INT64)
+    wire_len: int = Field(..., ge=0, le=MAX_SQLITE_INT64)
+    raw_len: int = Field(..., ge=0, le=MAX_SQLITE_INT64)
+    flags: int = Field(default=BLOB_FLAG_RAW, ge=0, le=1)
+
+    @field_validator("offset", "wire_len", "raw_len", "flags", mode="before")
+    @classmethod
+    def _reject_booleans(cls, value: Any) -> Any:
+        return _reject_bool_number(value)
+
+    @field_validator("blob_hash")
+    @classmethod
+    def _validate_blob_hash(cls, value: str) -> str:
+        return validate_blake3_hex(value, name="blob_hash")
+
+
+class PresignedPackEntry(BaseModel):
+    """Presigned download URL and blob ranges for one ``.phpack`` packfile."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    pack_id: str
+    url: str = Field(..., min_length=1, max_length=4096)
+    ranges: list[PresignedPackRange] = Field(default_factory=list)
+
+    @field_validator("pack_id")
+    @classmethod
+    def _validate_pack_id(cls, value: str) -> str:
+        if not isinstance(value, str) or _PACK_ID_RE.fullmatch(value) is None:
+            raise ValueError(
+                "Invalid pack_id: expected bare lowercase 32-character hexadecimal identifier."
+            )
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        return _reject_control_chars_str(value, name="url")
+
+
+class BlobPresignRequest(BaseModel):
+    """Payload sent to ``POST /world/blobs/presign`` requesting presigned pack ranges."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    hashes: list[str] = Field(..., max_length=MAX_BLOBS_FETCH_REQUEST)
+
+    @field_validator("hashes")
+    @classmethod
+    def _validate_hashes(cls, values: list[str]) -> list[str]:
+        return [validate_blake3_hex(item, name="hash") for item in values]
+
+
+class BlobPresignResponse(BaseModel):
+    """Response returned by ``POST /world/blobs/presign`` with presigned pack URLs."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    packs: list[PresignedPackEntry] = Field(default_factory=list)
+    fallback_hashes: list[str] = Field(default_factory=list)
+    missing_hashes: list[str] = Field(default_factory=list)
+    expires_in: int = Field(default=0, ge=0, le=86_400)
+
+    @field_validator("fallback_hashes", "missing_hashes")
+    @classmethod
+    def _validate_hash_lists(cls, values: list[str]) -> list[str]:
+        return [validate_blake3_hex(item, name="hash") for item in values]
+
+
 # --- v3 Peer telemetry, election, handoff & WebSocket control models ---
 
 
@@ -477,6 +594,7 @@ class PeerMetricsReport(BaseModel):
     ram_free_mb: int = Field(default=0, ge=0, le=MAX_PEER_RAM_MB)
     ram_total_mb: int = Field(default=0, ge=0, le=MAX_PEER_RAM_MB)
     disk_free_mb: int = Field(default=0, ge=0, le=MAX_PEER_DISK_MB)
+    local_world_mb: int = Field(default=0, ge=0, le=MAX_PEER_DISK_MB)
     upload_mbps: float = Field(
         default=0.0, ge=0.0, le=MAX_PEER_UPLOAD_MBPS, allow_inf_nan=False
     )
@@ -490,6 +608,7 @@ class PeerMetricsReport(BaseModel):
         "ram_free_mb",
         "ram_total_mb",
         "disk_free_mb",
+        "local_world_mb",
         "upload_mbps",
         "uptime_seconds",
         "crash_count_recent",
@@ -503,6 +622,15 @@ class PeerMetricsReport(BaseModel):
     @classmethod
     def _check_finite_non_negative(cls, value: float) -> float:
         return _validate_finite_non_negative(value)
+
+    @model_serializer(mode="wrap")
+    def _serialize_wire_compat(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = dict(handler(self))
+        if self.local_world_mb == 0:
+            data.pop("local_world_mb", None)
+        return data
 
 
 class PeerRankEntry(BaseModel):
@@ -522,6 +650,7 @@ class PeerRankEntry(BaseModel):
     ram_free_mb: int = Field(default=0, ge=0, le=MAX_SQLITE_INT64)
     disk_free_mb: int = Field(default=0, ge=0, le=MAX_SQLITE_INT64)
     cooldown_remaining_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    sync_lease: bool = True
 
 
 class HandoffRequest(BaseModel):
@@ -665,6 +794,8 @@ __all__ = [
     "BLOB_FLAG_RAW",
     "BLOB_FLAG_ZSTD",
     "BlobBatchUploadResponse",
+    "BlobPresignRequest",
+    "BlobPresignResponse",
     "BlobsFetchRequest",
     "BlobsMissingRequest",
     "BlobsMissingResponse",
@@ -693,6 +824,8 @@ __all__ = [
     "PeerMetricsReport",
     "PeerRankEntry",
     "PeerRankRole",
+    "PresignedPackEntry",
+    "PresignedPackRange",
     "ROUTE_ADMIN_API_PREFIX",
     "ROUTE_ADMIN_PREFIX",
     "ROUTE_CLIENT_FILES",
@@ -702,6 +835,7 @@ __all__ = [
     "ROUTE_WORLD_BLOBS_BATCH",
     "ROUTE_WORLD_BLOBS_FETCH",
     "ROUTE_WORLD_BLOBS_MISSING",
+    "ROUTE_WORLD_BLOBS_PRESIGN",
     "ROUTE_WORLD_CONFIG",
     "ROUTE_WORLD_EVENTS",
     "ROUTE_WORLD_FILES",
@@ -718,6 +852,7 @@ __all__ = [
     "SessionTimestamps",
     "SnapshotChunkSpec",
     "SnapshotCommitRequest",
+    "SnapshotDeltaResponse",
     "SnapshotDetailResponse",
     "SnapshotDiffEntry",
     "SnapshotDiffResponse",

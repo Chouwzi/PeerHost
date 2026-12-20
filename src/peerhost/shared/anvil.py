@@ -43,8 +43,12 @@ COMPRESSION_LZ4: int = 4
 VALID_COMPRESSION_TYPES: frozenset[int] = frozenset({1, 2, 3, 4, 129, 130, 131, 132})
 
 FIXED_BLOCK_BYTES: int = 4096
+FIXED_64K_BLOCK_BYTES: int = 65_536  # 64 KiB
 FIXED_CHUNK_THRESHOLD_BYTES: int = 65_536  # 64 KiB
 DEFAULT_MAX_FIXED_BLOCKS: int = 131_072  # 512 MiB @ 4 KiB
+
+BLOB_CODEC_RAW: int = 0
+BLOB_CODEC_CANONICAL_NBT: int = 1
 
 LZ4_JAVA_MAGIC: bytes = b"LZ4Block"
 _LZ4_JAVA_HEADER_BYTES: int = 21
@@ -632,6 +636,8 @@ def assemble_fixed_blocks(
 
 __all__ = [
     "AnvilFormatError",
+    "BLOB_CODEC_CANONICAL_NBT",
+    "BLOB_CODEC_RAW",
     "COMPRESSION_GZIP",
     "COMPRESSION_LZ4",
     "COMPRESSION_UNCOMPRESSED",
@@ -642,6 +648,7 @@ __all__ = [
     "DEFAULT_MAX_MCA_BYTES",
     "EMPTY_BLAKE3",
     "EXTERNAL_CHUNK_FLAG",
+    "FIXED_64K_BLOCK_BYTES",
     "FIXED_BLOCK_BYTES",
     "FIXED_CHUNK_THRESHOLD_BYTES",
     "FixedBlockSplitResult",

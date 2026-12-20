@@ -10,6 +10,7 @@ import os
 import re
 import struct
 import urllib.parse
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import httpx
 import pytest
 import zstandard
 
+import peerhost.server.pack_store as pack_store_mod
 from peerhost.server.pack_store import (
     DEFAULT_PACK_TARGET_BYTES,
     PACK_FOOTER_MAGIC,
@@ -419,6 +421,79 @@ class TestPackConstantsAndWireFormat:
         for bad in invalid_entries:
             with pytest.raises(PackFormatError):
                 parse_pack_footer(_make_synthetic_pack([bad], body_bytes=b"\x00" * 100))
+
+    def test_parse_pack_footer_rejects_overlapping_entry_spans(self) -> None:
+        h1 = blake3_bytes(b"entry-one")
+        h2 = blake3_bytes(b"entry-two")
+
+        # 1. Identical offsets.
+        same_offset = [
+            {"h": h1, "o": 49, "wl": 10, "rl": 10, "f": 0},
+            {"h": h2, "o": 49, "wl": 10, "rl": 10, "f": 0},
+        ]
+        with pytest.raises(PackFormatError, match="overlap"):
+            parse_pack_footer(_make_synthetic_pack(same_offset, body_bytes=b"\x00" * 200))
+
+        # 2. Partial payload overlap.
+        partial_overlap = [
+            {"h": h1, "o": 49, "wl": 20, "rl": 20, "f": 0},
+            {"h": h2, "o": 60, "wl": 10, "rl": 10, "f": 0},
+        ]
+        with pytest.raises(PackFormatError, match="overlap"):
+            parse_pack_footer(_make_synthetic_pack(partial_overlap, body_bytes=b"\x00" * 200))
+
+        # 3. Zero-length entries sharing the same offset (both occupy 41B header [8, 49)).
+        zero_len_shared = [
+            {"h": h1, "o": 49, "wl": 0, "rl": 0, "f": 0},
+            {"h": h2, "o": 49, "wl": 0, "rl": 0, "f": 0},
+        ]
+        with pytest.raises(PackFormatError, match="overlap"):
+            parse_pack_footer(_make_synthetic_pack(zero_len_shared, body_bytes=b"\x00" * 200))
+
+        # 4. Payload overlapping a subsequent entry's 41-byte binary header:
+        # Entry 1 occupies [8, 59); entry 2 at o=99 occupies [58, 104) -> overlaps byte 58.
+        header_overlap = [
+            {"h": h1, "o": 49, "wl": 10, "rl": 10, "f": 0},
+            {"h": h2, "o": 99, "wl": 5, "rl": 5, "f": 0},
+        ]
+        with pytest.raises(PackFormatError, match="overlap"):
+            parse_pack_footer(_make_synthetic_pack(header_overlap, body_bytes=b"\x00" * 200))
+
+        # 5. Out-of-order entries in footer that still overlap header/payload.
+        reversed_overlap = [
+            {"h": h2, "o": 99, "wl": 5, "rl": 5, "f": 0},
+            {"h": h1, "o": 49, "wl": 10, "rl": 10, "f": 0},
+        ]
+        with pytest.raises(PackFormatError, match="overlap"):
+            parse_pack_footer(_make_synthetic_pack(reversed_overlap, body_bytes=b"\x00" * 200))
+
+        # 6. Exact non-overlapping boundary (entry 1 [8, 59), entry 2 [59, 105)) succeeds.
+        exact_adjacent = [
+            {"h": h1, "o": 49, "wl": 10, "rl": 10, "f": 0},
+            {"h": h2, "o": 100, "wl": 5, "rl": 5, "f": 0},
+        ]
+        parsed_adj = parse_pack_footer(
+            _make_synthetic_pack(exact_adjacent, body_bytes=b"\x00" * 200)
+        )
+        assert len(parsed_adj) == 2
+
+        # 7. Exact non-overlapping zero-length entries ([8, 49) and [49, 90)) succeed.
+        zero_len_adjacent = [
+            {"h": h1, "o": 49, "wl": 0, "rl": 0, "f": 0},
+            {"h": h2, "o": 90, "wl": 0, "rl": 0, "f": 0},
+        ]
+        parsed_zero = parse_pack_footer(
+            _make_synthetic_pack(zero_len_adjacent, body_bytes=b"\x00" * 200)
+        )
+        assert len(parsed_zero) == 2
+
+    def test_parse_pack_footer_rejects_deeply_nested_json_without_recursion_error(self) -> None:
+        # 40 KiB (< 64 KiB zstd ratio floor) of deeply nested brackets passes zstd decode
+        # and triggers RecursionError inside json.loads unless explicitly caught.
+        nested_json = (b"[" * 20_000) + (b"]" * 20_000)
+        nested_wire = zstandard.ZstdCompressor(level=3).compress(nested_json)
+        with pytest.raises(PackFormatError, match="nesting depth"):
+            parse_pack_footer(_make_synthetic_pack([], raw_footer_wire=nested_wire))
 
     def test_decode_pack_slice_rejects_corrupt_hash_length_flags_and_zstd_bomb(self) -> None:
         raw = b"anvil-chunk-data-" * 100
@@ -1180,3 +1255,170 @@ class TestS3PackBackend:
             with pytest.raises(PackFormatError):
                 backend.delete_pack("short")
             assert called is False
+
+    def test_s3_sends_identity_encoding_and_bounds_streaming_responses(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _CountingStream(httpx.SyncByteStream):
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = chunks
+                self.chunks_yielded = 0
+                self.closed = False
+
+            def __iter__(self) -> Iterator[bytes]:
+                for chunk in self._chunks:
+                    self.chunks_yielded += 1
+                    yield chunk
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1. Accept-Encoding: identity sent on PUT, GET, DELETE, LIST.
+        seen_encodings: list[tuple[str, str]] = []
+
+        def _identity_handler(request: httpx.Request) -> httpx.Response:
+            seen_encodings.append((request.method, request.headers.get("accept-encoding", "")))
+            if request.method == "PUT":
+                return httpx.Response(200)
+            if request.method == "DELETE":
+                return httpx.Response(204)
+            if request.url.query:
+                xml = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                return httpx.Response(200, text=xml)
+            return httpx.Response(206, content=b"1234")
+
+        with S3PackBackend(
+            "https://r2.example.com",
+            "packs",
+            "ak",
+            "sk",
+            transport=httpx.MockTransport(_identity_handler),
+        ) as backend:
+            backend.put_pack(VALID_PACK_ID, b"data")
+            assert backend.read_range(VALID_PACK_ID, 0, 4) == b"1234"
+            assert backend.list_packs() == []
+            backend.delete_pack(VALID_PACK_ID)
+
+        assert seen_encodings == [
+            ("PUT", "identity"),
+            ("GET", "identity"),
+            ("GET", "identity"),
+            ("DELETE", "identity"),
+        ]
+
+        # 2. HTTP 200 OK on read_range rejects BEFORE reading any body chunks.
+        stream_200 = _CountingStream([b"x" * 1024 for _ in range(50)])
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, stream=stream_200)
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="206"),
+        ):
+            backend.read_range(VALID_PACK_ID, 0, 16)
+        assert stream_200.chunks_yielded == 0
+        assert stream_200.closed is True
+
+        # 3. Oversized streaming 206 Partial Content aborts without consuming excess chunks.
+        stream_206 = _CountingStream([b"a" * 10 for _ in range(50)])
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(206, stream=stream_206)
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="exceeded"),
+        ):
+            backend.read_range(VALID_PACK_ID, 0, 15)
+        assert stream_206.chunks_yielded == 2
+        assert stream_206.closed is True
+
+        # 4. Oversized streaming ListObjectsV2 page aborts without buffering past cap.
+        monkeypatch.setattr(pack_store_mod, "_MAX_LIST_PAGE_BYTES", 256)
+        stream_list = _CountingStream([b"<Key>" + (b"x" * 95) for _ in range(50)])
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, stream=stream_list)
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="exceeded"),
+        ):
+            backend.list_packs()
+        assert stream_list.chunks_yielded == 3
+        assert stream_list.closed is True
+
+        # 5. Huge error body stops reading at bounded error sample cap and still detects code.
+        err_chunks = [b"<Error><Code>RequestTimeTooSkewed</Code>"] + [
+            b"z" * 4096 for _ in range(100)
+        ]
+        stream_err = _CountingStream(err_chunks)
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(403, stream=stream_err)
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="RequestTimeTooSkewed"),
+        ):
+            backend.put_pack(VALID_PACK_ID, b"data")
+        assert stream_err.chunks_yielded <= 6
+        assert stream_err.closed is True
+
+    def test_s3_list_packs_rejects_truncated_or_incomplete_xml(self) -> None:
+        # 1. Missing </ListBucketResult> (truncated mid-stream after valid keys + IsTruncated).
+        missing_close_xml = (
+            "<ListBucketResult>"
+            "<IsTruncated>false</IsTruncated>"
+            f"<Contents><Key>peerhost/packs/{VALID_PACK_ID}.phpack</Key></Contents>"
+        )
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, text=missing_close_xml)
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="ListBucketResult"),
+        ):
+            backend.list_packs()
+
+        # 2. Missing <IsTruncated> element must fail closed rather than silently stop.
+        missing_trunc_xml = (
+            "<ListBucketResult>"
+            f"<Contents><Key>peerhost/packs/{VALID_PACK_ID}.phpack</Key></Contents>"
+            "</ListBucketResult>"
+        )
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(200, text=missing_trunc_xml)
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="IsTruncated"),
+        ):
+            backend.list_packs()

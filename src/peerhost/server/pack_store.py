@@ -16,6 +16,7 @@ event loop in worker threads without introducing nested loops or new dependencie
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -29,7 +30,7 @@ import struct
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -78,6 +79,7 @@ _MAX_PRESIGN_EXPIRES_SECONDS: int = 3600
 _MAX_LIST_PAGE_BYTES: int = 16 * 1024 * 1024
 _MAX_LIST_PAGES: int = 10_000
 _MAX_ERROR_BODY_SCAN_CHARS: int = 4096
+_MAX_ERROR_BODY_BYTES: int = _MAX_ERROR_BODY_SCAN_CHARS * 4
 
 _CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_OR_SPACE_RE: re.Pattern[str] = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
@@ -339,6 +341,8 @@ def parse_pack_footer(pack_bytes: bytes | bytearray | memoryview) -> tuple[PackE
     try:
         footer_text = footer_raw.decode("utf-8")
         decoded_json = json.loads(footer_text, parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        raise PackFormatError("Invalid .phpack footer JSON: excessive nesting depth.") from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise PackFormatError(f"Invalid .phpack footer JSON: {exc}") from exc
 
@@ -346,6 +350,7 @@ def parse_pack_footer(pack_bytes: bytes | bytearray | memoryview) -> tuple[PackE
         raise PackFormatError(".phpack footer JSON must be a list of entry objects.")
 
     entries: list[PackEntryMeta] = []
+    occupied_spans: list[tuple[int, int, str]] = []
     seen_hashes: set[str] = set()
 
     for idx, item in enumerate(decoded_json):
@@ -403,6 +408,9 @@ def parse_pack_footer(pack_bytes: bytes | bytearray | memoryview) -> tuple[PackE
                 f".phpack zstd entry '{blob_hash}' must have non-zero wire_len."
             )
 
+        occupied_spans.append(
+            (data_offset - _PACK_ENTRY_HEADER_BYTES, data_offset + wire_len, blob_hash)
+        )
         entries.append(
             PackEntryMeta(
                 blob_hash=blob_hash,
@@ -412,6 +420,17 @@ def parse_pack_footer(pack_bytes: bytes | bytearray | memoryview) -> tuple[PackE
                 flags=flags,
             )
         )
+
+    if len(occupied_spans) > 1:
+        occupied_spans.sort(key=lambda span: (span[0], span[1]))
+        prev_start, prev_end, prev_hash = occupied_spans[0]
+        for curr_start, curr_end, curr_hash in occupied_spans[1:]:
+            if curr_start < prev_end:
+                raise PackFormatError(
+                    f".phpack entries '{prev_hash}' [{prev_start}, {prev_end}) and "
+                    f"'{curr_hash}' [{curr_start}, {curr_end}) overlap."
+                )
+            prev_start, prev_end, prev_hash = curr_start, curr_end, curr_hash
 
     return tuple(entries)
 
@@ -852,11 +871,56 @@ def _derive_sigv4_signing_key(
     return _hmac_sha256(k_service, "aws4_request")
 
 
-def _extract_s3_error_code(response: httpx.Response) -> str:
+def _read_bounded_bytes(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    error_context: str,
+) -> bytes:
+    """Stream response bytes with a hard memory cap before buffering past ``max_bytes``."""
+    content_length = response.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError:
+            declared = -1
+        if declared > max_bytes:
+            raise PackBackendError(
+                f"{error_context} exceeded maximum allowed size ({max_bytes} bytes)."
+            )
+
+    buf = bytearray()
+    for chunk in response.iter_bytes():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise PackBackendError(
+                f"{error_context} exceeded maximum allowed size ({max_bytes} bytes)."
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_error_body_sample(response: httpx.Response) -> str:
+    """Read at most ``_MAX_ERROR_BODY_BYTES`` from an S3 error stream for diagnostics."""
+    buf = bytearray()
+    for chunk in response.iter_bytes():
+        if not chunk:
+            continue
+        remaining = _MAX_ERROR_BODY_BYTES - len(buf)
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            buf.extend(chunk[:remaining])
+            break
+        buf.extend(chunk)
+    return buf.decode("utf-8", errors="replace")[:_MAX_ERROR_BODY_SCAN_CHARS]
+
+
+def _extract_s3_error_code(response: httpx.Response, body_sample: str) -> str:
     header_code = response.headers.get("x-amz-err-code", "").strip()
     if header_code:
         return _CONTROL_CHAR_RE.sub("", header_code)[:128]
-    body_sample = response.text[:_MAX_ERROR_BODY_SCAN_CHARS]
     match = _S3_ERROR_CODE_RE.search(body_sample)
     if match is None:
         return ""
@@ -866,8 +930,9 @@ def _extract_s3_error_code(response: httpx.Response) -> str:
 class S3PackBackend:
     """Zero-dependency synchronous S3/R2/B2 packfile backend using AWS SigV4.
 
-    Uses a dedicated synchronous :class:`httpx.Client` with ``trust_env=False`` and
-    ``follow_redirects=False``, path-style RFC 3986 SigV4 signing, ``UNSIGNED-PAYLOAD``
+    Uses a dedicated synchronous :class:`httpx.Client` with ``trust_env=False``,
+    ``follow_redirects=False``, and ``Accept-Encoding: identity``, streaming responses
+    with hard byte caps, path-style RFC 3986 SigV4 signing, ``UNSIGNED-PAYLOAD``
     presigned ``GET`` URLs (``1..3600s``), and regex + :func:`html.unescape` paginated
     ``ListObjectsV2`` parsing (zero stdlib XML parser / XXE surface).
     """
@@ -920,6 +985,7 @@ class S3PackBackend:
             timeout=httpx.Timeout(float(timeout_seconds)),
             follow_redirects=False,
             trust_env=False,
+            headers={"Accept-Encoding": "identity"},
             transport=transport,
         )
 
@@ -1001,7 +1067,8 @@ class S3PackBackend:
         )
         return headers_to_send
 
-    def _send_signed(
+    @contextlib.contextmanager
+    def _stream_signed(
         self,
         *,
         method: str,
@@ -1009,7 +1076,7 @@ class S3PackBackend:
         query_params: Sequence[tuple[str, str]] = (),
         body: bytes = b"",
         extra_headers: dict[str, str] | None = None,
-    ) -> httpx.Response:
+    ) -> Iterator[httpx.Response]:
         canonical_query = _canonical_query_string(query_params)
         payload_hash = hashlib.sha256(body).hexdigest()
         headers = self._build_signed_headers(
@@ -1025,23 +1092,29 @@ class S3PackBackend:
 
         content: bytes | None = body if method == "PUT" else None
         try:
-            response = self._client.request(method, url, content=content, headers=headers)
+            with self._client.stream(method, url, content=content, headers=headers) as response:
+                if 300 <= response.status_code < 400:
+                    raise PackBackendError(
+                        f"S3 endpoint returned disallowed redirect HTTP {response.status_code} "
+                        f"for {method}."
+                    )
+                yield response
         except httpx.HTTPError as exc:
             raise PackBackendError(
                 f"S3 transport error during {method}: {type(exc).__name__}."
             ) from exc
 
-        if 300 <= response.status_code < 400:
-            raise PackBackendError(
-                f"S3 endpoint returned disallowed redirect HTTP {response.status_code} "
-                f"for {method}."
-            )
-        return response
-
     @staticmethod
     def _raise_http_error(method: str, response: httpx.Response, *, context: str) -> None:
-        err_code = _extract_s3_error_code(response)
-        body_sample = response.text[:_MAX_ERROR_BODY_SCAN_CHARS]
+        header_code = _CONTROL_CHAR_RE.sub(
+            "", response.headers.get("x-amz-err-code", "").strip()
+        )[:128]
+        if header_code == "RequestTimeTooSkewed":
+            raise PackBackendError(
+                "S3 request rejected with RequestTimeTooSkewed: check server clock / NTP sync."
+            )
+        body_sample = _read_error_body_sample(response)
+        err_code = header_code or _extract_s3_error_code(response, body_sample)
         if err_code == "RequestTimeTooSkewed" or "RequestTimeTooSkewed" in body_sample:
             raise PackBackendError(
                 "S3 request rejected with RequestTimeTooSkewed: check server clock / NTP sync."
@@ -1058,14 +1131,14 @@ class S3PackBackend:
         """Upload an immutable ``.phpack`` object to S3/R2/B2 via signed ``PUT``."""
         validated = _validate_pack_id(pack_id)
         payload = _as_bytes(data, name="data")
-        response = self._send_signed(
+        with self._stream_signed(
             method="PUT",
             canonical_uri=self._object_uri(validated),
             body=payload,
             extra_headers={"Content-Type": "application/octet-stream"},
-        )
-        if response.status_code not in (200, 201, 204):
-            self._raise_http_error("PUT", response, context=f"pack '{validated}'")
+        ) as response:
+            if response.status_code not in (200, 201, 204):
+                self._raise_http_error("PUT", response, context=f"pack '{validated}'")
 
     def read_range(self, pack_id: str, offset: int, length: int) -> bytes:
         """Download ``length`` bytes at ``offset`` via signed ``GET`` with ``Range``."""
@@ -1076,42 +1149,47 @@ class S3PackBackend:
             return b""
 
         end = start + size - 1
-        response = self._send_signed(
+        with self._stream_signed(
             method="GET",
             canonical_uri=self._object_uri(validated),
             extra_headers={"Range": f"bytes={start}-{end}"},
-        )
-        if response.status_code == 404:
-            raise PackNotFoundError(f"Pack not found in S3: {validated}")
-        if response.status_code == 200:
-            raise PackBackendError(
-                f"S3 endpoint returned HTTP 200 instead of 206 Partial Content for range request "
-                f"on pack '{validated}'."
-            )
-        if response.status_code == 416:
-            raise PackBackendError(
-                f"Requested range [{start}, {start + size}) out of bounds for pack '{validated}'."
-            )
-        if response.status_code != 206:
-            self._raise_http_error("GET", response, context=f"pack '{validated}'")
+        ) as response:
+            if response.status_code == 404:
+                raise PackNotFoundError(f"Pack not found in S3: {validated}")
+            if response.status_code == 200:
+                raise PackBackendError(
+                    f"S3 endpoint returned HTTP 200 instead of 206 Partial Content for range "
+                    f"request on pack '{validated}'."
+                )
+            if response.status_code == 416:
+                raise PackBackendError(
+                    f"Requested range [{start}, {start + size}) out of bounds for pack "
+                    f"'{validated}'."
+                )
+            if response.status_code != 206:
+                self._raise_http_error("GET", response, context=f"pack '{validated}'")
 
-        content = response.content
-        if len(content) != size:
-            raise PackBackendError(
-                f"S3 range response length mismatch for pack '{validated}': "
-                f"expected {size} bytes, got {len(content)}."
+            content = _read_bounded_bytes(
+                response,
+                max_bytes=size,
+                error_context=f"S3 range response for pack '{validated}'",
             )
-        return content
+            if len(content) != size:
+                raise PackBackendError(
+                    f"S3 range response length mismatch for pack '{validated}': "
+                    f"expected {size} bytes, got {len(content)}."
+                )
+            return content
 
     def delete_pack(self, pack_id: str) -> None:
         """Delete ``pack_id`` via signed ``DELETE`` (idempotent on 200/204/404)."""
         validated = _validate_pack_id(pack_id)
-        response = self._send_signed(
+        with self._stream_signed(
             method="DELETE",
             canonical_uri=self._object_uri(validated),
-        )
-        if response.status_code not in (200, 204, 404):
-            self._raise_http_error("DELETE", response, context=f"pack '{validated}'")
+        ) as response:
+            if response.status_code not in (200, 204, 404):
+                self._raise_http_error("DELETE", response, context=f"pack '{validated}'")
 
     def list_packs(self) -> list[str]:
         """List all 32-hex pack IDs via paginated ``ListObjectsV2`` without an XML parser."""
@@ -1127,23 +1205,30 @@ class S3PackBackend:
             if continuation_token is not None:
                 params.append(("continuation-token", continuation_token))
 
-            response = self._send_signed(
+            with self._stream_signed(
                 method="GET",
                 canonical_uri=bucket_uri,
                 query_params=params,
-            )
-            if response.status_code != 200:
-                self._raise_http_error("GET", response, context="ListObjectsV2")
-            if len(response.content) > _MAX_LIST_PAGE_BYTES:
-                raise PackBackendError(
-                    f"S3 ListObjectsV2 page ({len(response.content)} bytes) exceeds maximum "
-                    f"({_MAX_LIST_PAGE_BYTES} bytes)."
+            ) as response:
+                if response.status_code != 200:
+                    self._raise_http_error("GET", response, context="ListObjectsV2")
+                page_bytes = _read_bounded_bytes(
+                    response,
+                    max_bytes=_MAX_LIST_PAGE_BYTES,
+                    error_context="S3 ListObjectsV2 page",
                 )
 
-            body_text = response.text
-            if "<ListBucketResult" not in body_text:
+            body_text = page_bytes.decode("utf-8", errors="replace")
+            if "<ListBucketResult" not in body_text or "</ListBucketResult>" not in body_text:
                 raise PackBackendError(
-                    "S3 ListObjectsV2 response did not contain ListBucketResult."
+                    "S3 ListObjectsV2 response is incomplete or malformed "
+                    "(missing ListBucketResult envelope)."
+                )
+
+            trunc_match = _XML_IS_TRUNCATED_RE.search(body_text)
+            if trunc_match is None:
+                raise PackBackendError(
+                    "S3 ListObjectsV2 response is malformed (missing IsTruncated element)."
                 )
 
             for key_match in _XML_KEY_RE.finditer(body_text):
@@ -1155,8 +1240,7 @@ class S3PackBackend:
                 if _PACK_ID_PATTERN.fullmatch(stem) is not None:
                     pack_ids.add(stem)
 
-            trunc_match = _XML_IS_TRUNCATED_RE.search(body_text)
-            is_truncated = trunc_match is not None and trunc_match.group(1).lower() == "true"
+            is_truncated = trunc_match.group(1).lower() == "true"
             if not is_truncated:
                 return sorted(pack_ids)
 

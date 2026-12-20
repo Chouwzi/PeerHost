@@ -329,7 +329,6 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                   <th>{t("colRevision")}</th>
                   <th>{t("colTime")}</th>
                   <th>{t("colHost")}</th>
-                  <th class="col-num">{t("colEpoch")}</th>
                   <th>{t("colKind")}</th>
                   <th class="col-num">{t("colChanges")}</th>
                   <th class="col-num">{t("colUploaded")}</th>
@@ -368,8 +367,12 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                         <td class="tnum text-secondary nowrap">
                           {formatDateTime(snap.created_at)}
                         </td>
-                        <td class="mono nowrap">{snap.host_id || snap.actor || "-"}</td>
-                        <td class="col-num tnum nowrap">#{snap.host_epoch}</td>
+                        <td
+                          class="mono nowrap"
+                          title={`${t("epoch")} #${snap.host_epoch}`}
+                        >
+                          {snap.host_id || snap.actor || "-"}
+                        </td>
                         <td class="nowrap">
                           <StatusBadge
                             tone={
@@ -410,11 +413,12 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                             </button>
                             <a
                               href={api.snapshotArchiveUrl(snap.rev)}
-                              class="btn btn-ghost btn-sm"
+                              class="btn btn-ghost btn-icon-sm"
+                              title={t("downloadArchive")}
+                              aria-label={t("downloadArchive")}
                               download
                             >
-                              <IconDownload size={13} />
-                              <span>{t("downloadArchive")}</span>
+                              <IconDownload size={14} />
                             </a>
                             <button
                               type="button"
@@ -434,10 +438,11 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                       </tr>
                       {isExpanded ? (
                         <tr class="row-detail">
-                          <td colSpan={9}>
-                            {snap.note ? (
-                              <p class="field-hint">{snap.note}</p>
-                            ) : null}
+                          <td colSpan={8}>
+                            <p class="field-hint">
+                              {t("epoch")} #{snap.host_epoch}
+                              {snap.note ? ` - ${snap.note}` : ""}
+                            </p>
                             {diffLoading === snap.rev ? (
                               <div class="text-muted">{t("diffLoading")}</div>
                             ) : diffError ? (

@@ -384,6 +384,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                     id="ban-ip-reason"
                     type="text"
                     class="input input-sm"
+                    placeholder={t("kickReason")}
                     value={reasonInput}
                     onInput={(e) => setReasonInput((e.target as HTMLInputElement).value)}
                   />
@@ -472,6 +473,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                         id="ban-pl-reason"
                         type="text"
                         class="input input-sm"
+                        placeholder={t("kickReason")}
                         value={reasonInput}
                         onInput={(e) =>
                           setReasonInput((e.target as HTMLInputElement).value)

@@ -27,8 +27,6 @@ import {
   formatBytes,
   formatClock,
   formatDuration,
-  formatMb,
-  formatMbps,
   formatMs,
   formatPercent,
   formatRatio,
@@ -89,7 +87,7 @@ export function OverviewView({
   const standby = telemetry?.standby ?? [];
   const topEvents = (
     liveEvents.length > 0 ? liveEvents : telemetry?.recent_events ?? []
-  ).slice(0, 6);
+  ).slice(0, 4);
 
   const handoffInProgress =
     handoff !== null &&
@@ -571,8 +569,6 @@ export function OverviewView({
                       <th>{t("colBreakdown")}</th>
                       <th class="col-num">{t("colRev")}</th>
                       <th class="col-num">{t("colRtt")}</th>
-                      <th class="col-num">{t("colUpload")}</th>
-                      <th class="col-num">{t("colRamFree")}</th>
                       <th>{t("colStatus")}</th>
                     </tr>
                   </thead>
@@ -592,8 +588,6 @@ export function OverviewView({
                           </td>
                           <td class="col-num tnum">rev {peer.acked_rev}</td>
                           <td class="col-num tnum">{formatMs(peer.rtt_ms)}</td>
-                          <td class="col-num tnum">{formatMbps(peer.upload_mbps)}</td>
-                          <td class="col-num tnum">{formatMb(peer.ram_free_mb)}</td>
                           <td>
                             {peer.is_active ? (
                               <StatusBadge tone="ok" dot>
@@ -661,7 +655,7 @@ export function OverviewView({
               <p class="empty-desc">{t("noEventsDesc")}</p>
             </div>
           ) : (
-            <div class="event-list">
+            <div class="event-list event-list-overview">
               {topEvents.map((ev) => {
                 const labelKey = eventLabelKey(ev.event);
                 return (

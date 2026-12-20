@@ -115,10 +115,10 @@
 
 .sidebar-status {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 7px 9px;
   border-radius: var(--radius-control);
   background-color: var(--bg-surface);
   border: 1px solid var(--border-divider);
@@ -127,7 +127,7 @@
 }
 
 .sidebar-status-host {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -139,7 +139,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  flex-shrink: 0;
+  font-size: 11px;
   color: var(--fg-muted);
 }
 
@@ -395,7 +395,16 @@
   display: grid;
   grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr);
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
+}
+
+.split-overview > .panel {
+  display: flex;
+  flex-direction: column;
+}
+
+.split-overview .legend-row {
+  margin-top: auto;
 }
 
 .split-infra {

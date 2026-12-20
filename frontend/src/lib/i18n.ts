@@ -34,7 +34,7 @@ const EN = {
   paletteAction: "Action",
   paletteTheme: "Appearance",
   paletteLanguage: "Language",
-  jumpEvents: "Sync & failover events",
+  jumpEvents: "System events",
   jumpAudit: "Admin audit log",
   navPrimaryLabel: "Primary navigation",
   langToggleLabel: "Switch language",
@@ -56,7 +56,7 @@ const EN = {
   disabledDesc:
     "Set PEERHOST_ADMIN_KEY (24+ characters, distinct from API and secret keys) in the Coordinator Server environment, then restart.",
 
-  // Common actions & states
+  // Common actions and states
   retry: "Retry",
   refresh: "Refresh",
   cancel: "Cancel",
@@ -93,18 +93,18 @@ const EN = {
   selectAll: "Select all",
   allItems: "All",
 
-  // Navigation groups & routes
+  // Navigation groups and routes
   navGroupOps: "Operations",
   navGroupWorld: "World",
   navGroupSystem: "System",
   navOverview: "Overview",
-  navFailover: "Host & failover",
+  navFailover: "Failover",
   navSnapshots: "Snapshots",
   navFiles: "Files",
-  navAddons: "Mods & plugins",
+  navAddons: "Add-ons",
   navPlayers: "Players",
   navSettings: "Settings",
-  navConsole: "Console & logs",
+  navConsole: "Console",
 
   // Overview
   overviewTitle: "Overview",
@@ -120,7 +120,7 @@ const EN = {
   onlinePlayers: "Players",
   latestRev: "Latest snapshot",
   handOffHost: "Hand off host",
-  openFailover: "Open failover",
+  openFailover: "Manage host",
   handoffActiveBanner: "Handoff in progress",
   handoffAbortedBanner: "Last handoff aborted",
   cpuUsage: "VPS CPU",
@@ -139,7 +139,7 @@ const EN = {
   chartSamples: "samples",
   chartWaiting: "Collecting telemetry samples...",
   chartScrubHint: "Hover or use arrow keys to inspect a sample",
-  networkPanelTitle: "Access & proxy",
+  networkPanelTitle: "Connection",
   gameAddress: "Game address",
   storagePanelTitle: "Storage breakdown",
   storageWorld: "World files",
@@ -194,7 +194,7 @@ const EN = {
   evtConsoleLine: "Console",
 
   // Failover
-  failoverTitle: "Host & failover",
+  failoverTitle: "Failover",
   failoverSub: "Transfer the active host, release stuck locks, and check proxy and tunnel health.",
   leaseCardTitle: "Active lease lock",
   claimedAt: "Claimed",
@@ -227,7 +227,7 @@ const EN = {
   handoffAutoTarget: "Top ready standby (#2)",
   handoffStarted: "Handoff started.",
   handoffCompleted: "Handoff completed.",
-  proxyCardTitle: "Game Proxy & Limbo",
+  proxyCardTitle: "Game Proxy",
   tunnelCardTitle: "Tunnel",
   proxyHealthy: "Healthy",
   proxyDegraded: "Unavailable",
@@ -353,7 +353,7 @@ const EN = {
   uploadCanceled: "Upload canceled.",
 
   // Addons
-  addonsTitle: "Mods & plugins",
+  addonsTitle: "Add-ons",
   addonsSub: "Upload, toggle, and inspect server JAR packages.",
   tabPlugins: "plugins/",
   tabMods: "mods/",
@@ -427,9 +427,9 @@ const EN = {
   // Settings
   settingsTitle: "Settings",
   settingsSub: "Runtime server, sync, and network settings. Secrets stay in .env.",
-  secWorldJvm: "World & JVM",
-  secSyncQuotas: "Sync & quotas",
-  secTunnelProxy: "Tunnel & proxy",
+  secWorldJvm: "Runtime",
+  secSyncQuotas: "Sync",
+  secTunnelProxy: "Networking",
   secEnvMatrix: "Environment keys (read-only)",
   secEnvSub: "Secret values never leave the server. Edit .env and restart to change them.",
   fieldServerJar: "Server JAR",
@@ -463,11 +463,11 @@ const EN = {
   envColNote: "Purpose",
   badgeLatest: "Latest",
 
-  // Console & logs
-  consoleTitle: "Console & logs",
-  consoleSub: "Live server console, sync events, and admin audit log.",
+  // Console
+  consoleTitle: "Console",
+  consoleSub: "Live server console, system events, and admin audit log.",
   tabLiveConsole: "Live console",
-  tabEvents: "Sync & failover events",
+  tabEvents: "Events",
   tabAudit: "Audit log",
   followTail: "Following",
   paused: "Paused",
@@ -509,7 +509,7 @@ const VI: Record<I18nKey, string> = {
   paletteAction: "Thao tác",
   paletteTheme: "Giao diện",
   paletteLanguage: "Ngôn ngữ",
-  jumpEvents: "Sự kiện đồng bộ & chuyển quyền",
+  jumpEvents: "Sự kiện hệ thống",
   jumpAudit: "Nhật ký quản trị",
   navPrimaryLabel: "Điều hướng chính",
   langToggleLabel: "Đổi ngôn ngữ",
@@ -531,7 +531,7 @@ const VI: Record<I18nKey, string> = {
   disabledDesc:
     "Cấu hình PEERHOST_ADMIN_KEY (tối thiểu 24 ký tự, khác API key và Secret key) trên Coordinator Server rồi khởi động lại.",
 
-  // Common actions & states
+  // Common actions and states
   retry: "Thử lại",
   refresh: "Làm mới",
   cancel: "Hủy",
@@ -568,18 +568,18 @@ const VI: Record<I18nKey, string> = {
   selectAll: "Chọn tất cả",
   allItems: "Tất cả",
 
-  // Navigation groups & routes
+  // Navigation groups and routes
   navGroupOps: "Vận hành",
   navGroupWorld: "Thế giới",
   navGroupSystem: "Hệ thống",
   navOverview: "Tổng quan",
-  navFailover: "Host & chuyển quyền",
+  navFailover: "Chuyển quyền",
   navSnapshots: "Bản chụp",
   navFiles: "Tệp tin",
-  navAddons: "Mod & plugin",
+  navAddons: "Gói mở rộng",
   navPlayers: "Người chơi",
   navSettings: "Cài đặt",
-  navConsole: "Console & nhật ký",
+  navConsole: "Console",
 
   // Overview
   overviewTitle: "Tổng quan",
@@ -614,7 +614,7 @@ const VI: Record<I18nKey, string> = {
   chartSamples: "mẫu",
   chartWaiting: "Đang thu thập mẫu đo tài nguyên...",
   chartScrubHint: "Di chuột hoặc dùng phím mũi tên để xem từng mốc",
-  networkPanelTitle: "Kết nối & Game Proxy",
+  networkPanelTitle: "Kết nối",
   gameAddress: "Địa chỉ vào game",
   storagePanelTitle: "Phân bổ lưu trữ",
   storageWorld: "Thế giới",
@@ -669,7 +669,7 @@ const VI: Record<I18nKey, string> = {
   evtConsoleLine: "Console",
 
   // Failover
-  failoverTitle: "Host & chuyển quyền",
+  failoverTitle: "Chuyển quyền",
   failoverSub: "Chuyển quyền Host liền mạch, gỡ khóa khi treo và kiểm tra Proxy, Tunnel.",
   leaseCardTitle: "Khóa Host hiện tại",
   claimedAt: "Nhận quyền lúc",
@@ -702,7 +702,7 @@ const VI: Record<I18nKey, string> = {
   handoffAutoTarget: "Máy Standby hạng cao nhất (#2)",
   handoffStarted: "Đã bắt đầu chuyển quyền.",
   handoffCompleted: "Đã hoàn tất chuyển quyền.",
-  proxyCardTitle: "Game Proxy & Limbo",
+  proxyCardTitle: "Game Proxy",
   tunnelCardTitle: "Tunnel",
   proxyHealthy: "Ổn định",
   proxyDegraded: "Không phản hồi",
@@ -828,7 +828,7 @@ const VI: Record<I18nKey, string> = {
   uploadCanceled: "Đã hủy tải lên.",
 
   // Addons
-  addonsTitle: "Mod & plugin",
+  addonsTitle: "Gói mở rộng",
   addonsSub: "Tải lên, bật tắt và xem thông tin các gói JAR trên máy chủ.",
   tabPlugins: "plugins/",
   tabMods: "mods/",
@@ -902,9 +902,9 @@ const VI: Record<I18nKey, string> = {
   // Settings
   settingsTitle: "Cài đặt",
   settingsSub: "Cấu hình máy chủ, đồng bộ và mạng. Khóa bí mật giữ trong tệp .env.",
-  secWorldJvm: "Thế giới & JVM",
-  secSyncQuotas: "Đồng bộ & hạn mức",
-  secTunnelProxy: "Tunnel & proxy",
+  secWorldJvm: "Môi trường chạy",
+  secSyncQuotas: "Đồng bộ",
+  secTunnelProxy: "Mạng",
   secEnvMatrix: "Biến môi trường chỉ đọc",
   secEnvSub: "Giá trị bí mật không gửi về trình duyệt. Sửa trong .env rồi khởi động lại.",
   fieldServerJar: "Tệp server JAR",
@@ -938,11 +938,11 @@ const VI: Record<I18nKey, string> = {
   envColNote: "Mục đích",
   badgeLatest: "Mới nhất",
 
-  // Console & logs
-  consoleTitle: "Console & nhật ký",
-  consoleSub: "Console trực tiếp, sự kiện đồng bộ và nhật ký quản trị.",
+  // Console
+  consoleTitle: "Console",
+  consoleSub: "Console trực tiếp, sự kiện hệ thống và nhật ký quản trị.",
   tabLiveConsole: "Console trực tiếp",
-  tabEvents: "Sự kiện đồng bộ",
+  tabEvents: "Sự kiện",
   tabAudit: "Nhật ký quản trị",
   followTail: "Đang theo dõi",
   paused: "Đã tạm dừng",

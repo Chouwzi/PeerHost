@@ -152,11 +152,12 @@ def _decompress_zstd_tar(payload: bytes) -> dict[str, bytes]:
 
 
 class _FakeProxy:
-    """In-memory ProxyPort stub recording Gate ConnectRPC calls."""
+    """In-memory ProxyPort stub enforcing Gate v0.84.17 409 already_exists on duplicates."""
 
     def __init__(self, *, limbo_server: str = "limbo") -> None:
         self.limbo_server = limbo_server
         self.registered: list[tuple[str, str]] = []
+        self.active_servers: dict[str, str] = {}
         self.unregistered: list[str] = []
         self.connected: list[tuple[str, str]] = []
         self.disconnected: list[tuple[str, str]] = []
@@ -167,9 +168,18 @@ class _FakeProxy:
         self.closed = False
 
     async def register_server(self, name: str, address: str) -> None:
+        if name in self.active_servers:
+            from peerhost.server.proxy import ProxyUnavailableError
+
+            raise ProxyUnavailableError(
+                "Gate API RegisterServer failed: HTTP 409 - already_exists - "
+                f'server "{name}" already exists'
+            )
+        self.active_servers[name] = address
         self.registered.append((name, address))
 
     async def unregister_server(self, name: str) -> None:
+        self.active_servers.pop(name, None)
         self.unregistered.append(name)
 
     async def connect_player(self, player_id: str, server_name: str) -> None:
@@ -3135,4 +3145,199 @@ class TestDifferentialReviewServerApiRegressions:
                 assert bad.status_code == 422, (
                     f"Expected 422 for {bad_val!r}, got {bad.status_code}"
                 )
+
+    def test_bug_v3_13_14_qa05_strict_gate_handoff_live_players_and_target_console(
+        self, tmp_path: Path
+    ) -> None:
+        """Integration: strict Gate v0.84.17 + /players/live + /handoff + target console."""
+        import concurrent.futures
+
+        from peerhost.server.proxy import GateConnectRpcAdapter
+
+        gate_servers: dict[str, str] = {"limbo": "127.0.0.1:25570"}
+        player_locations: dict[str, str] = {"uuid-alice": "limbo", "uuid-bob": "limbo"}
+        player_names: dict[str, str] = {"uuid-alice": "Alice", "uuid-bob": "Bob"}
+        register_calls: list[tuple[str, str]] = []
+
+        def strict_v084_gate(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8"))
+            if method == "RegisterServer":
+                name, addr = body["name"], body["address"]
+                register_calls.append((name, addr))
+                if name in gate_servers:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "code": "already_exists",
+                            "message": f'server "{name}" already exists',
+                        },
+                    )
+                gate_servers[name] = addr
+                return httpx.Response(200, json={})
+            if method == "UnregisterServer":
+                name = body["name"]
+                if name not in gate_servers:
+                    return httpx.Response(
+                        404, json={"code": "not_found", "message": "server not found by name"}
+                    )
+                del gate_servers[name]
+                return httpx.Response(200, json={})
+            if method == "ListServers":
+                counts: dict[str, int] = {}
+                for srv in player_locations.values():
+                    counts[srv] = counts.get(srv, 0) + 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "servers": [
+                            {"name": n, "address": a, "players": counts.get(n, 0)}
+                            for n, a in gate_servers.items()
+                        ]
+                    },
+                )
+            if method == "ListPlayers":
+                # Mimic real Gate v0.84.17: omit server and ping fields!
+                filter_srvs = body.get("servers") or []
+                out = []
+                for pid, srv in player_locations.items():
+                    if not filter_srvs or srv in filter_srvs:
+                        out.append({"id": pid, "username": player_names[pid]})
+                return httpx.Response(200, json={"players": out})
+            if method == "ConnectPlayer":
+                pid, srv = body["player"], body["server"]
+                if pid not in player_locations or srv not in gate_servers:
+                    return httpx.Response(404, json={"code": "not_found"})
+                player_locations[pid] = srv
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={})
+
+        settings = _make_settings(
+            tmp_path,
+            proxy_enabled=True,
+            gate_api_url="http://127.0.0.1:8080",
+            ws_heartbeat_interval=5.0,
+            ws_lease_timeout=20.0,
+        )
+        app = create_app(settings)
+        gate_adapter = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(strict_v084_gate),
+        )
+        app.state.proxy = gate_adapter
+        app.state.ws_hub._proxy = gate_adapter
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+
+        with TestClient(app) as tc:
+            claim_a = tc.post(ROUTE_WORLD_SESSION, json={"host_id": "host-a"}, headers=api_hdr)
+            assert claim_a.status_code == 201
+            tok_a = claim_a.json()["token"]
+            slot_a = claim_a.json()["slot_name"]
+            assert slot_a == "host-host-a-e1"
+            player_locations["uuid-alice"] = slot_a
+
+            login = tc.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
+                json={"admin_key": TEST_ADMIN_KEY},
+                headers=_origin_headers(str(tc.base_url)),
+            )
+            assert login.status_code == 200
+            csrf = login.json()["csrf_token"]
+
+            # BUG-V3-14: /admin/api/players/live populates accurate server & in_limbo!
+            live = tc.get(f"{ROUTE_ADMIN_API_PREFIX}/players/live")
+            assert live.status_code == 200
+            by_name = {p["name"]: p for p in live.json()["players"]}
+            assert by_name["Alice"]["server"] == slot_a
+            assert by_name["Alice"]["in_limbo"] is False
+            assert by_name["Bob"]["server"] == "limbo"
+            assert by_name["Bob"]["in_limbo"] is True
+
+            with (
+                tc.websocket_connect(ROUTE_WORLD_WS_CONTROL) as ws_a,
+                tc.websocket_connect(ROUTE_WORLD_WS_CONTROL) as ws_b,
+            ):
+                ws_a.send_json(
+                    {
+                        "type": "auth",
+                        "host_id": "host-a",
+                        "api_key": TEST_API_KEY,
+                        "session_token": tok_a,
+                        "opt_in_host": True,
+                        "java_ready": True,
+                    }
+                )
+                assert ws_a.receive_json()["role"] == "host"
+
+                ws_b.send_json(
+                    {
+                        "type": "auth",
+                        "host_id": "host-b",
+                        "api_key": TEST_API_KEY,
+                        "opt_in_host": True,
+                        "java_ready": True,
+                    }
+                )
+                assert ws_b.receive_json()["role"] == "participant"
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_ho = pool.submit(
+                        lambda: tc.post(
+                            f"{ROUTE_ADMIN_API_PREFIX}/failover/handoff",
+                            json={"target_host_id": "host-b", "reason": "bug13-live"},
+                            headers=_origin_headers(str(tc.base_url), csrf),
+                        )
+                    )
+                    assert ws_a.receive_json()["type"] == "handoff_drain"
+                    ws_a.send_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+                    assert ws_a.receive_json()["type"] == "handoff_flush"
+                    ws_a.send_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
+
+                    promote = ws_b.receive_json()
+                    assert promote["type"] == "promote"
+                    # Real POST /world/session claims epoch 2 and registers host-host-b-e2 on Gate!
+                    claim_b = tc.post(
+                        ROUTE_WORLD_SESSION, json={"host_id": "host-b"}, headers=api_hdr
+                    )
+                    assert claim_b.status_code == 201
+                    tok_b = claim_b.json()["token"]
+                    ws_b.send_json({"type": "reauth", "session_token": tok_b})
+                    assert ws_b.receive_json() == {"type": "reauth_ok", "epoch": 2}
+                    ws_b.send_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
+
+                    ho_resp = fut_ho.result(timeout=5)
+                    assert ho_resp.status_code == 200, ho_resp.text
+                    assert ho_resp.json()["state"] == "COMPLETE", ho_resp.json()
+                    expected_b_addr = f"127.0.0.1:{promote['slot_port']}"
+                    assert register_calls.count(("host-host-b-e2", expected_b_addr)) == 1
+                    assert len([n for n, _ in register_calls if n == "host-host-b-e2"]) == 1
+                    assert player_locations == {
+                        "uuid-alice": "host-host-b-e2",
+                        "uuid-bob": "host-host-b-e2",
+                    }
+                    assert ws_b.receive_json()["type"] == "handoff_complete"
+
+                    # QA-05: Immediate /admin/api/console/command succeeds on promoted Host B!
+                    fut_cmd = pool.submit(
+                        lambda: tc.post(
+                            f"{ROUTE_ADMIN_API_PREFIX}/console/command",
+                            json={"command": "list"},
+                            headers=_origin_headers(str(tc.base_url), csrf),
+                        )
+                    )
+                    exec_frame = ws_b.receive_json()
+                    assert exec_frame["type"] == "console_exec"
+                    assert exec_frame["epoch"] == 2
+                    ws_b.send_json(
+                        {
+                            "type": "console_result",
+                            "req_id": exec_frame["req_id"],
+                            "ok": True,
+                            "output": "2 players online",
+                        }
+                    )
+                    cmd_resp = fut_cmd.result(timeout=5)
+                    assert cmd_resp.status_code == 200, cmd_resp.text
+                    assert cmd_resp.json()["host_id"] == "host-b"
+                    assert cmd_resp.json()["output"] == "2 players online"
 

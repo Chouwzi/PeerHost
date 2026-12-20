@@ -384,6 +384,7 @@ class WsHub:
         self._failover_lock = asyncio.Lock()
         self._handoff_state = HandoffStateResponse(phase="IDLE")
         self._monitor_task: asyncio.Task[None] | None = None
+        self._registered_slots: dict[str, str] = {}
 
     @property
     def is_running(self) -> bool:
@@ -550,13 +551,16 @@ class WsHub:
         return self._election.rank(active_host_id, resolved_head, now=self._clock())
 
     async def register_host_slot(self, host_id: str, epoch: int) -> AllocatedSlot:
-        """Allocate and register a loopback proxy slot for ``(host_id, epoch)``."""
+        """Allocate and register a loopback proxy slot for ``(host_id, epoch)`` idempotently."""
         slot = self._slot_allocator.allocate(host_id, epoch)
+        if self._registered_slots.get(slot.slot_name) == slot.address:
+            return slot
         try:
             await self._proxy.register_server(slot.slot_name, slot.address)
         except Exception:
             self._slot_allocator.release(slot.slot_name)
             raise
+        self._registered_slots[slot.slot_name] = slot.address
         return slot
 
     async def release_host_slot(self, host_id: str, epoch: int) -> None:
@@ -569,7 +573,8 @@ class WsHub:
         try:
             await self._proxy.unregister_server(slot_name)
         except ProxyError as exc:
-            logger.warning("Proxy unregister_server(%r) failed: %s", slot_name, exc)
+            logger.warning("Proxy unregister_server(%r) failed: %r", slot_name, exc)
+        self._registered_slots.pop(slot_name, None)
         self._slot_allocator.release(slot_name)
 
     async def reconcile_stale_slots(
@@ -1859,7 +1864,7 @@ class WsHub:
                     await self._proxy.move_all_to_server(self._limbo_server)
             except (ProxyError, TimeoutError) as exc:
                 logger.warning(
-                    "Proxy move_all_to_server(%r) failed during failover: %s",
+                    "Proxy move_all_to_server(%r) failed during failover: %r",
                     self._limbo_server,
                     exc,
                 )
@@ -2052,10 +2057,11 @@ class WsHub:
                 await self._proxy.unregister_server(target_slot_name)
             except ProxyError as exc:
                 logger.warning(
-                    "Proxy unregister_server(%r) failed during handoff abort: %s",
+                    "Proxy unregister_server(%r) failed during handoff abort: %r",
                     target_slot_name,
                     exc,
                 )
+            self._registered_slots.pop(target_slot_name, None)
             self._slot_allocator.release(target_slot_name)
 
         slots_to_release: list[tuple[str, int]] = []
@@ -2283,7 +2289,7 @@ class WsHub:
             try:
                 await self._proxy.move_all_to_server(self._limbo_server)
             except ProxyError as exc:
-                logger.warning("Proxy drain to limbo failed during handoff: %s", exc)
+                logger.warning("Proxy drain to limbo failed during handoff: %r", exc)
 
             if not self.send_to_peer(
                 source_host_id,
@@ -2517,18 +2523,20 @@ class WsHub:
                     target_epoch=next_epoch_hint,
                 )
 
-            try:
-                await self._proxy.register_server(target_slot.slot_name, target_slot.address)
-            except ProxyError as exc:
-                return await self._abort_handoff_and_fence(
-                    f"Failed to register target backend slot: {exc}",
-                    source_host_id=source_host_id,
-                    target_host_id=resolved_target,
-                    target_slot_name=target_slot.slot_name,
-                    cooldown_target=False,
-                    source_epoch=source_epoch,
-                    target_epoch=actual_epoch,
-                )
+            if self._registered_slots.get(target_slot.slot_name) != target_slot.address:
+                try:
+                    await self._proxy.register_server(target_slot.slot_name, target_slot.address)
+                except ProxyError as exc:
+                    return await self._abort_handoff_and_fence(
+                        f"Failed to register target backend slot: {exc}",
+                        source_host_id=source_host_id,
+                        target_host_id=resolved_target,
+                        target_slot_name=target_slot.slot_name,
+                        cooldown_target=False,
+                        source_epoch=source_epoch,
+                        target_epoch=actual_epoch,
+                    )
+                self._registered_slots[target_slot.slot_name] = target_slot.address
 
             # Phase 4: TRANSFERRING
             self._set_handoff_phase("TRANSFERRING", target_epoch=actual_epoch)
@@ -2542,7 +2550,7 @@ class WsHub:
                     with anyio.fail_after(WS_DEAD_HOST_LIMBO_MOVE_TIMEOUT_SECONDS):
                         await self._proxy.move_all_to_server(self._limbo_server)
                 return await self._abort_handoff_and_fence(
-                    f"Player transfer to target Host failed: {exc}",
+                    f"Player transfer to target Host failed: {exc or type(exc).__name__}",
                     source_host_id=source_host_id,
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
@@ -2636,7 +2644,7 @@ class WsHub:
                         await self._proxy.move_all_to_server(self._limbo_server)
                 except (ProxyError, TimeoutError) as exc:
                     logger.warning(
-                        "Proxy move_all_to_server(%r) failed during Phase 5 handoff abort: %s",
+                        "Proxy move_all_to_server(%r) failed during Phase 5 handoff abort: %r",
                         self._limbo_server,
                         exc,
                     )

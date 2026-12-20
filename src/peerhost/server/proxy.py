@@ -36,6 +36,8 @@ DEFAULT_LIMBO_SERVER: str = "limbo"
 DEFAULT_CONNECT_TIMEOUT_SECONDS: float = 2.0
 DEFAULT_READ_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_MOVE_CONCURRENCY: int = 20
+DEFAULT_MOVE_ALL_CONCURRENCY: int = DEFAULT_MOVE_CONCURRENCY
+DEFAULT_SERVER_ENRICH_CONCURRENCY: int = 8
 MAX_GATE_RESPONSE_BYTES: int = 1024 * 1024
 MAX_DISCONNECT_REASON_CHARS: int = 256
 
@@ -61,8 +63,26 @@ class ProxyUnavailableError(ProxyError):
     """Raised when the Gate API is unreachable, times out, redirects, or returns an error."""
 
 
+class GateRpcStatusError(ProxyUnavailableError):
+    """Raised when Gate ConnectRPC responds with a non-200 HTTP status and Connect code."""
+
+    def __init__(self, message: str, *, status_code: int, code: str = "") -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+
+
 class SlotExhaustedError(ProxyError):
     """Raised when all dedicated loopback proxy backend ports are currently allocated."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProxyServer:
+    """Registered backend server reported by Minekube Gate ``ListServers``."""
+
+    name: str
+    address: str
+    players: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,8 +433,12 @@ class GateConnectRpcAdapter:
             raise ProxyUnavailableError(f"Gate API {method} request failed: {exc}") from exc
 
         if status_code != 200:
-            err_detail = self._extract_error_detail(body_bytes, status_code)
-            raise ProxyUnavailableError(f"Gate API {method} failed: {err_detail}")
+            err_detail, err_code = self._extract_error_info(body_bytes, status_code)
+            raise GateRpcStatusError(
+                f"Gate API {method} failed: {err_detail}",
+                status_code=status_code,
+                code=err_code,
+            )
 
         if not body_bytes.strip():
             return {}
@@ -432,35 +456,111 @@ class GateConnectRpcAdapter:
         return decoded
 
     @staticmethod
-    def _extract_error_detail(body_bytes: bytes, status_code: int) -> str:
+    def _extract_error_info(body_bytes: bytes, status_code: int) -> tuple[str, str]:
         try:
             parsed = json.loads(body_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return f"HTTP {status_code}"
+            return f"HTTP {status_code}", ""
         if isinstance(parsed, dict):
-            code = parsed.get("code")
+            raw_code = parsed.get("code")
             message = parsed.get("message")
             parts: list[str] = [f"HTTP {status_code}"]
-            if isinstance(code, str) and code:
-                parts.append(sanitize_terminal_text(code, allow_newlines=False)[:64])
+            err_code = ""
+            if isinstance(raw_code, str) and raw_code:
+                err_code = sanitize_terminal_text(raw_code, allow_newlines=False)[:64]
+                parts.append(err_code)
             if isinstance(message, str) and message:
                 parts.append(sanitize_terminal_text(message, allow_newlines=False)[:200])
-            return " - ".join(parts)
-        return f"HTTP {status_code}"
+            return " - ".join(parts), err_code
+        return f"HTTP {status_code}", ""
+
+    @classmethod
+    def _extract_error_detail(cls, body_bytes: bytes, status_code: int) -> str:
+        detail, _ = cls._extract_error_info(body_bytes, status_code)
+        return detail
+
+    @staticmethod
+    def _parse_server_count(raw: Any) -> int:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return 0
+        return max(0, raw)
+
+    @staticmethod
+    def _canonicalize_loopback_or_none(address: str) -> str | None:
+        try:
+            host, port = validate_loopback_address(address)
+        except ValueError:
+            return None
+        return f"[{host}]:{port}" if host == "::1" else f"{host}:{port}"
+
+    async def list_servers(self) -> list[ProxyServer]:
+        """Fetch registered backend servers and per-server player counts from Minekube Gate."""
+        data = await self._rpc("ListServers", {})
+        raw_servers = data.get("servers")
+        if raw_servers is None:
+            return []
+        if not isinstance(raw_servers, list):
+            raise ProxyError("Gate API ListServers returned non-list 'servers' field.")
+
+        servers: list[ProxyServer] = []
+        for item in raw_servers:
+            if not isinstance(item, dict):
+                continue
+            raw_name = item.get("name")
+            raw_addr = item.get("address")
+            if not isinstance(raw_name, str) or not raw_name:
+                continue
+            addr = raw_addr if isinstance(raw_addr, str) else ""
+            servers.append(
+                ProxyServer(
+                    name=sanitize_terminal_text(raw_name, allow_newlines=False)[:128],
+                    address=sanitize_terminal_text(addr, allow_newlines=False)[:256],
+                    players=self._parse_server_count(item.get("players")),
+                )
+            )
+        return servers
 
     async def register_server(self, name: str, address: str) -> None:
-        """Register a validated loopback backend slot, evicting any prior slot on that address."""
+        """Register a validated loopback backend slot idempotently, evicting conflicting slots."""
         safe_name = validate_safe_identifier(name, name="server_name")
         host, port = validate_loopback_address(address)
         canonical_addr = f"[{host}]:{port}" if host == "::1" else f"{host}:{port}"
+
+        # Fast-path idempotency: identical (name, address) already tracked in local cache.
+        if self._registered_backends.get(safe_name) == canonical_addr:
+            if safe_name != self._limbo_server:
+                self._active_slot = safe_name
+            return
+
+        # If the same slot name was previously tracked at a different address, unregister first.
+        old_addr = self._registered_backends.get(safe_name)
+        if old_addr is not None and old_addr != canonical_addr:
+            await self.unregister_server(safe_name)
 
         prior_name = self._address_to_name.get(canonical_addr)
         if prior_name is not None and prior_name != safe_name:
             await self.unregister_server(prior_name)
 
-        await self._rpc("RegisterServer", {"name": safe_name, "address": canonical_addr})
+        try:
+            await self._rpc("RegisterServer", {"name": safe_name, "address": canonical_addr})
+        except GateRpcStatusError as exc:
+            if exc.status_code != 409 and exc.code != "already_exists":
+                raise
+            # Cold-cache / concurrent registration reconciliation against real Gate v0.84.17.
+            matched_same_addr = False
+            try:
+                existing_servers = await self.list_servers()
+            except ProxyError:
+                existing_servers = []
+            for srv in existing_servers:
+                if srv.name.casefold() == safe_name.casefold():
+                    if self._canonicalize_loopback_or_none(srv.address) == canonical_addr:
+                        matched_same_addr = True
+                    break
+            if not matched_same_addr:
+                await self.unregister_server(safe_name)
+                await self._rpc("RegisterServer", {"name": safe_name, "address": canonical_addr})
 
-        old_addr = self._registered_backends.get(safe_name)
         if (
             old_addr is not None
             and old_addr != canonical_addr
@@ -473,9 +573,18 @@ class GateConnectRpcAdapter:
             self._active_slot = safe_name
 
     async def unregister_server(self, name: str) -> None:
-        """Unregister a backend server by validated identifier."""
+        """Unregister a backend server by validated identifier (``404 not_found`` is idempotent)."""
         safe_name = validate_safe_identifier(name, name="server_name")
-        await self._rpc("UnregisterServer", {"name": safe_name})
+        try:
+            await self._rpc("UnregisterServer", {"name": safe_name})
+        except GateRpcStatusError as exc:
+            if exc.status_code == 404 or exc.code == "not_found":
+                logger.debug(
+                    "Gate backend %r already absent during UnregisterServer (not_found).",
+                    safe_name,
+                )
+            else:
+                raise
         old_addr = self._registered_backends.pop(safe_name, None)
         if old_addr is not None and self._address_to_name.get(old_addr) == safe_name:
             self._address_to_name.pop(old_addr, None)
@@ -498,9 +607,8 @@ class GateConnectRpcAdapter:
         ]
         await self._rpc("DisconnectPlayer", {"player": safe_player, "reason": safe_reason})
 
-    async def list_players(self) -> list[ProxyPlayer]:
-        """Fetch live players connected to Minekube Gate."""
-        data = await self._rpc("ListPlayers", {})
+    @staticmethod
+    def _parse_players_payload(data: dict[str, Any]) -> list[ProxyPlayer]:
         raw_players = data.get("players")
         if raw_players is None:
             return []
@@ -534,32 +642,105 @@ class GateConnectRpcAdapter:
             )
         return players
 
+    async def _resolve_player_servers(self) -> dict[str, str]:
+        """Reconcile player -> server assignment via ``ListServers`` + ``ListPlayers(servers)``."""
+        try:
+            servers = await self.list_servers()
+        except ProxyError:
+            return {}
+        occupied = [srv for srv in servers if srv.players > 0]
+        if not occupied:
+            return {}
+
+        sem = asyncio.Semaphore(DEFAULT_SERVER_ENRICH_CONCURRENCY)
+
+        async def _query_server(srv_name: str) -> tuple[str, list[str]]:
+            async with sem:
+                resp = await self._rpc("ListPlayers", {"servers": [srv_name]})
+                return srv_name, [p.id for p in self._parse_players_payload(resp)]
+
+        results = await asyncio.gather(
+            *(_query_server(srv.name) for srv in occupied),
+            return_exceptions=True,
+        )
+        mapping: dict[str, str] = {}
+        ambiguous: set[str] = set()
+        for item in results:
+            if isinstance(item, BaseException):
+                if not isinstance(item, Exception):
+                    raise item
+                continue
+            srv_name, player_ids = item
+            for pid in player_ids:
+                prev = mapping.get(pid)
+                if prev is not None and prev != srv_name:
+                    ambiguous.add(pid)
+                else:
+                    mapping[pid] = srv_name
+        for pid in ambiguous:
+            mapping.pop(pid, None)
+        return mapping
+
+    async def list_players(self) -> list[ProxyPlayer]:
+        """Fetch live players connected to Minekube Gate, enriching missing server names."""
+        data = await self._rpc("ListPlayers", {})
+        players = self._parse_players_payload(data)
+        if players and any(not p.server for p in players):
+            server_map = await self._resolve_player_servers()
+            if server_map:
+                players = [
+                    ProxyPlayer(
+                        id=p.id,
+                        username=p.username,
+                        server=p.server or server_map.get(p.id, ""),
+                        ping_ms=p.ping_ms,
+                    )
+                    for p in players
+                ]
+        return players
+
     async def move_all_to_server(self, server_name: str) -> int:
-        """Move every live player not already on ``server_name`` concurrently (max 20 in flight)."""
+        """Move all live players not already on ``server_name`` concurrently."""
         safe_server = validate_safe_identifier(server_name, name="server_name")
         players = await self.list_players()
-        targets = [player for player in players if player.server != safe_server]
+        targets = [p for p in players if not p.server or p.server != safe_server]
         if not targets:
             return 0
 
         semaphore = asyncio.Semaphore(DEFAULT_MOVE_CONCURRENCY)
 
-        async def _move_one(player: ProxyPlayer) -> int:
+        async def _move_one(player: ProxyPlayer) -> bool:
             async with semaphore:
                 try:
                     await self.connect_player(player.id, safe_server)
-                    return 1
+                    return True
                 except (ProxyError, ValueError) as exc:
                     logger.warning(
-                        "Failed to move player %r to server %r: %s",
+                        "Failed to move player %r to server %r: %r",
                         player.id,
                         safe_server,
                         exc,
                     )
-                    return 0
+                    return False
 
-        results = await asyncio.gather(*(_move_one(player) for player in targets))
-        return sum(results)
+        results = await asyncio.gather(
+            *(_move_one(player) for player in targets),
+            return_exceptions=True,
+        )
+        moved = 0
+        for player, outcome in zip(targets, results, strict=True):
+            if outcome is True:
+                moved += 1
+            elif isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                raise outcome
+            elif isinstance(outcome, Exception):
+                logger.warning(
+                    "Unexpected error moving player %r to server %r: %r",
+                    player.id,
+                    safe_server,
+                    outcome,
+                )
+        return moved
 
     async def status(self) -> ProxyStatus:
         """Probe Gate API health and return current topology metrics."""
@@ -638,17 +819,21 @@ __all__ = [
     "AllocatedSlot",
     "DEFAULT_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_LIMBO_SERVER",
+    "DEFAULT_MOVE_ALL_CONCURRENCY",
     "DEFAULT_MOVE_CONCURRENCY",
     "DEFAULT_READ_TIMEOUT_SECONDS",
+    "DEFAULT_SERVER_ENRICH_CONCURRENCY",
     "DEFAULT_SLOT_BASE_PORT",
     "DEFAULT_SLOT_POOL_SIZE",
     "GateConnectRpcAdapter",
+    "GateRpcStatusError",
     "MAX_DISCONNECT_REASON_CHARS",
     "MAX_GATE_RESPONSE_BYTES",
     "NullProxyAdapter",
     "ProxyError",
     "ProxyPlayer",
     "ProxyPort",
+    "ProxyServer",
     "ProxyStatus",
     "ProxyUnavailableError",
     "SlotAllocator",

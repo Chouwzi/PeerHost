@@ -3741,7 +3741,9 @@ async def admin_list_live_players(
                     "uuid": p.id,
                     "name": p.username,
                     "server": p.server,
-                    "in_limbo": p.server == ps.limbo_server,
+                    "in_limbo": (
+                        bool(p.server) and p.server.casefold() == ps.limbo_server.casefold()
+                    ),
                     "ping_ms": p.ping_ms,
                     "connected_at": None,
                 }

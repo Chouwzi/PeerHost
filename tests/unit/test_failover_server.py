@@ -133,6 +133,11 @@ class RecordingProxy:
 
     async def register_server(self, name: str, address: str) -> None:
         self.calls.append(("register_server", (name, address)))
+        if name in self.servers:
+            raise ProxyUnavailableError(
+                "Gate API RegisterServer failed: HTTP 409 - already_exists - "
+                f'server "{name}" already exists'
+            )
         self.servers[name] = address
 
     async def unregister_server(self, name: str) -> None:
@@ -950,6 +955,224 @@ class TestProxyAdaptersAndSlots:
             await slow.list_players()
         assert (await slow.status()).healthy is False
         await slow.close()
+
+    async def test_gate_adapter_register_server_idempotent_and_409_recovery(self) -> None:
+        """BUG-V3-13: Same (name, addr) is idempotent; cold-cache 409 reconciles via ListServers."""
+        servers: dict[str, str] = {}
+        rpc_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def strict_gate(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8"))
+            rpc_calls.append((method, body))
+            if method == "RegisterServer":
+                name, addr = body["name"], body["address"]
+                if name in servers:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "code": "already_exists",
+                            "message": f'server "{name}" already exists',
+                        },
+                    )
+                servers[name] = addr
+                return httpx.Response(200, json={})
+            if method == "UnregisterServer":
+                name = body["name"]
+                if name not in servers:
+                    return httpx.Response(
+                        404,
+                        json={"code": "not_found", "message": "server not found by name"},
+                    )
+                del servers[name]
+                return httpx.Response(200, json={})
+            if method == "ListServers":
+                return httpx.Response(
+                    200,
+                    json={
+                        "servers": [
+                            {"name": n, "address": a, "players": 0} for n, a in servers.items()
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={})
+
+        adapter = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(strict_gate),
+        )
+        # 1) Warm-cache duplicate (same name & addr) skips redundant RegisterServer RPC.
+        await adapter.register_server("host-b-e2", "127.0.0.1:25602")
+        await adapter.register_server("host-b-e2", "127.0.0.1:25602")
+        reg_calls = [c for c in rpc_calls if c[0] == "RegisterServer"]
+        assert len(reg_calls) == 1
+
+        # 2) Cold-cache adapter hitting Gate 409 already_exists with matching address succeeds!
+        rpc_calls.clear()
+        cold = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(strict_gate),
+        )
+        await cold.register_server("host-b-e2", "127.0.0.1:25602")
+        assert servers["host-b-e2"] == "127.0.0.1:25602"
+        assert (await cold.status()).active_slot == "host-b-e2"
+
+        # 3) Cold-cache adapter hitting 409 with DIFFERENT stale address unregisters + re-registers!
+        rpc_calls.clear()
+        cold2 = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(strict_gate),
+        )
+        await cold2.register_server("host-b-e2", "127.0.0.1:25609")
+        assert servers["host-b-e2"] == "127.0.0.1:25609"
+
+        # 4) WS-05: UnregisterServer 404 not_found is idempotent success; 500 still raises!
+        await cold2.unregister_server("host-missing-e99")
+        await adapter.close()
+        await cold.close()
+        await cold2.close()
+
+        err_adapter = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    500, json={"code": "internal", "message": "boom"}
+                )
+            ),
+        )
+        with pytest.raises(ProxyUnavailableError, match="HTTP 500"):
+            await err_adapter.unregister_server("host-x-e1")
+        await err_adapter.close()
+
+    async def test_gate_adapter_v084_list_players_enriches_server_via_list_servers(self) -> None:
+        """BUG-V3-14: Reconcile player servers via ListServers + ListPlayers(servers=...)."""
+        connect_calls: list[tuple[str, str]] = []
+
+        def v084_gate(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8"))
+            if method == "ListServers":
+                return httpx.Response(
+                    200,
+                    json={
+                        "servers": [
+                            {"name": "limbo", "address": "127.0.0.1:25570", "players": 1},
+                            {"name": "host-a-e1", "address": "127.0.0.1:25601", "players": 1},
+                            {"name": "host-idle-e0", "address": "127.0.0.1:25600"},
+                        ]
+                    },
+                )
+            if method == "ListPlayers":
+                filter_srvs = body.get("servers") or []
+                if not filter_srvs:
+                    return httpx.Response(
+                        200,
+                        json={
+                            "players": [
+                                {"id": "uuid-1", "username": "Alice"},
+                                {"id": "uuid-2", "username": "Bob"},
+                            ]
+                        },
+                    )
+                out = []
+                if "host-a-e1" in filter_srvs:
+                    out.append({"id": "uuid-1", "username": "Alice"})
+                if "limbo" in filter_srvs:
+                    out.append({"id": "uuid-2", "username": "Bob"})
+                return httpx.Response(200, json={"players": out})
+            if method == "ConnectPlayer":
+                connect_calls.append((body["player"], body["server"]))
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={})
+
+        adapter = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(v084_gate),
+        )
+        players = await adapter.list_players()
+        by_id = {p.id: p for p in players}
+        assert by_id["uuid-1"].server == "host-a-e1"
+        assert by_id["uuid-2"].server == "limbo"
+
+        # move_all_to_server skips uuid-1 (already on host-a-e1) and moves only uuid-2!
+        moved = await adapter.move_all_to_server("host-a-e1")
+        assert moved == 1
+        assert connect_calls == [("uuid-2", "host-a-e1")]
+        await adapter.close()
+
+        # Graceful fallback when ListServers fails: returns server="" and still moves safely.
+        fallback_connects: list[tuple[str, str]] = []
+
+        def no_list_servers(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8"))
+            if method == "ListServers":
+                return httpx.Response(404, json={"code": "unimplemented"})
+            if method == "ListPlayers":
+                return httpx.Response(200, json={"players": [{"id": "uuid-9", "username": "Zed"}]})
+            if method == "ConnectPlayer":
+                fallback_connects.append((body["player"], body["server"]))
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={})
+
+        fb = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(no_list_servers),
+        )
+        fb_players = await fb.list_players()
+        assert fb_players == [ProxyPlayer(id="uuid-9", username="Zed", server="", ping_ms=0)]
+        assert await fb.move_all_to_server("host-a-e1") == 1
+        assert fallback_connects == [("uuid-9", "host-a-e1")]
+        await fb.close()
+
+    async def test_gate_adapter_move_all_to_server_concurrent_fanout_25_players(self) -> None:
+        """BUG-V3-17: Concurrent Semaphore(16) fan-out moves 25 players in ~2 waves (<0.5s)."""
+        import time
+
+        in_flight = 0
+        max_in_flight = 0
+        player_ids = [f"player-{i:02d}" for i in range(25)]
+
+        async def slow_connect_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, max_in_flight
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8"))
+            if method == "ListPlayers":
+                return httpx.Response(
+                    200,
+                    json={
+                        "players": [
+                            {"id": pid, "username": pid, "server": "limbo"} for pid in player_ids
+                        ]
+                    },
+                )
+            if method == "ConnectPlayer":
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    await asyncio.sleep(0.06)
+                    if body["player"] == "player-13":
+                        return httpx.Response(
+                            412,
+                            json={"code": "failed_precondition", "message": "player busy"},
+                        )
+                    return httpx.Response(200, json={})
+                finally:
+                    in_flight -= 1
+            return httpx.Response(200, json={})
+
+        adapter = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(slow_connect_handler),
+        )
+        t0 = time.monotonic()
+        moved = await adapter.move_all_to_server("host-b-e2")
+        elapsed = time.monotonic() - t0
+        await adapter.close()
+
+        assert moved == 24  # 1 failed player skipped, 24 succeeded
+        assert 8 <= max_in_flight <= 20
+        assert elapsed < 0.6  # Sequential would take >= 1.5s!
 
 
 # ---------------------------------------------------------------------------
@@ -2330,3 +2553,89 @@ class TestDifferentialReviewFailoverRegressions:
 
         ws_b.push_disconnect()
         await asyncio.gather(ta, tb)
+
+    async def test_bug_v3_13_and_qa_05_handoff_no_duplicate_register_and_keeps_is_host(
+        self, tmp_path: Path
+    ) -> None:
+        """BUG-V3-13 + QA-05: Handoff succeeds with pre-registered slot & keeps is_host."""
+        proxy = RecordingProxy(
+            players=[ProxyPlayer(id="p1", username="Alex", server="host-host-a-e1", ping_ms=10)]
+        )
+        hub, store, election, proxy, _ = _make_hub(tmp_path, proxy=proxy, head_rev=[7])
+        claim_a = await store.claim("host-a", "127.0.0.1")
+        await hub.register_host_slot("host-a", claim_a.host_epoch)
+
+        ws_a, task_a, _ = await _connect_peer(hub, "host-a", session_token=claim_a.token)
+        ws_b, task_b, _ = await _connect_peer(hub, "host-b")
+        election.update_peer_metrics(
+            "host-b", opt_in_host=True, java_ready=True, free_ram_mb=4096, free_disk_mb=4096
+        )
+
+        ho_task = asyncio.create_task(
+            hub.initiate_handoff(caller_token=claim_a.token, expected_epoch=1, reason="bug13")
+        )
+        await ws_a.wait_sent_type("handoff_drain")
+        ws_a.push_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+        await ws_a.wait_sent_type("handoff_flush")
+        ws_a.push_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
+        await ws_b.wait_sent_type("promote")
+
+        # Simulate real POST /world/session (api/session.py:98) registering target slot BEFORE ack!
+        claim_b = await store.claim("host-b", "127.0.0.2")
+        assert claim_b.host_epoch == 2
+        await hub.register_host_slot("host-b", claim_b.host_epoch)
+        ws_b.push_json({"type": "reauth", "session_token": claim_b.token})
+        assert await ws_b.wait_sent_type("reauth_ok") == {"type": "reauth_ok", "epoch": 2}
+        ws_b.push_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
+
+        res = await asyncio.wait_for(ho_task, timeout=2.0)
+        assert res.phase == "COMPLETE", res
+        reg_b_calls = [
+            args
+            for fn, args in proxy.calls
+            if fn == "register_server" and args[0] == "host-host-b-e2"
+        ]
+        assert len(reg_b_calls) == 1
+        assert proxy.players[0].server == "host-host-b-e2"
+
+        # QA-05: Target Host B remains is_host=True and immediately accepts console commands!
+        assert hub._connections["host-b"].is_host is True
+        assert hub._connections["host-b"].host_epoch == 2
+        cmd_task = asyncio.create_task(hub.send_console_command("list"))
+        exec_frame = await ws_b.wait_sent_type("console_exec")
+        ws_b.push_json(
+            {"type": "console_result", "req_id": exec_frame["req_id"], "ok": True, "output": "ok"}
+        )
+        assert await asyncio.wait_for(cmd_task, timeout=2.0) == "ok"
+
+        ws_a.push_disconnect()
+        ws_b.push_disconnect()
+        await asyncio.gather(task_a, task_b)
+
+    async def test_bug_v3_17_dead_host_limbo_timeout_logs_repr_not_blank(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """BUG-V3-17: Empty-message TimeoutError in _handle_host_dead logs repr, not blank %s."""
+        import logging
+
+        hub, store, _, proxy, _ = _make_hub(tmp_path)
+        claim_a = await store.claim("host-a", "127.0.0.1")
+        await hub.register_host_slot("host-a", claim_a.host_epoch)
+
+        async def _timeout_move(_srv: str) -> int:
+            raise TimeoutError()
+
+        with (
+            patch.object(proxy, "move_all_to_server", side_effect=_timeout_move),
+            caplog.at_level(logging.WARNING, logger="peerhost.server.ws_hub"),
+        ):
+            ok = await hub._handle_host_dead("host-a", claim_a.host_epoch, reason="ws_timeout")
+
+        assert ok is True
+        failover_logs = [
+            rec.getMessage()
+            for rec in caplog.records
+            if "failed during failover:" in rec.getMessage()
+        ]
+        assert len(failover_logs) == 1
+        assert "TimeoutError" in failover_logs[0]

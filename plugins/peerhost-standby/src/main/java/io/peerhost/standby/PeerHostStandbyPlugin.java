@@ -13,6 +13,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerLoginEvent;
 import org.bukkit.event.player.PlayerPortalEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
@@ -463,8 +464,18 @@ public final class PeerHostStandbyPlugin extends JavaPlugin implements Listener,
     }
 
     // -------------------------------------------------------------------------
-    // Portal / Respawn / Join redirect hooks for hot-loaded survival worlds
+    // Portal / Respawn / Login / Join redirect hooks for hot-loaded survival worlds
     // -------------------------------------------------------------------------
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onPlayerLogin(PlayerLoginEvent event) {
+        if (this.activeWorldName == null) {
+            event.disallow(
+                    PlayerLoginEvent.Result.KICK_OTHER,
+                    "PeerHost standby is idle and not accepting players."
+            );
+        }
+    }
 
     @EventHandler(priority = EventPriority.HIGHEST)
     public void onPlayerJoin(PlayerJoinEvent event) {

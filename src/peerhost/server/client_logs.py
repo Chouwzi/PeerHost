@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, Self, cast
 
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.shared.files import open_sqlite_wal
 from peerhost.shared.logging_utils import redact_log_text, scrub_log_context
 from peerhost.shared.protocol import (
@@ -40,6 +40,7 @@ DEFAULT_CLIENT_LOG_MAX_ROWS: int = 20_000
 DEFAULT_CLIENT_LOG_QUERY_LIMIT: int = 50
 MAX_CLIENT_LOG_QUERY_LIMIT: int = 200
 MAX_CLIENT_LOG_EXPORT_ROWS: int = 5_000
+_EXPORT_BATCH_SIZE: int = 100
 _CHECKPOINT_INTERVAL_WRITES: int = 50
 _MAX_BREADCRUMBS: int = 30
 _MAX_BREADCRUMB_JSON_CHARS: int = 8_192
@@ -192,6 +193,11 @@ class ClientLogStore:
         else:
             self._publish_fn = event_bus.publish
         self._sse_limiter = RateLimiter(
+            max_requests=max(1, sse_rate_limit_per_peer),
+            window_seconds=60,
+            max_keys=1024,
+        )
+        self._sse_ip_limiter = RateLimiter(
             max_requests=max(1, sse_rate_limit_per_peer),
             window_seconds=60,
             max_keys=1024,
@@ -376,10 +382,19 @@ class ClientLogStore:
                     logger.debug("Passive WAL checkpoint skipped for %s.", self._db_path)
 
         if self._publish_fn is not None and sse_candidates:
+            norm_ip = normalize_rate_limit_ip(clean_ip) if clean_ip else ""
             for item in sse_candidates:
+                if norm_ip:
+                    ip_ok, _ = self._sse_ip_limiter.check(f"client_log_sse_ip:{norm_ip}")
+                    if not ip_ok:
+                        break
                 allowed, _ = self._sse_limiter.allow(f"client_log_sse:{clean_peer}")
                 if not allowed:
                     break
+                if norm_ip:
+                    ip_allowed, _ = self._sse_ip_limiter.allow(f"client_log_sse_ip:{norm_ip}")
+                    if not ip_allowed:
+                        break
                 try:
                     self._publish_fn("client_log", item, channel="admin")
                 except Exception:
@@ -541,7 +556,7 @@ class ClientLogStore:
         q: str | None = None,
         max_rows: int = MAX_CLIENT_LOG_EXPORT_ROWS,
     ) -> Iterator[str]:
-        """Yield newline-delimited JSON lines matching filters (bounded by ``max_rows``)."""
+        """Yield NDJSON lines matching filters (keyset-paginated in 100-row batches)."""
         cap = max(1, min(max_rows, MAX_CLIENT_LOG_EXPORT_ROWS))
         filter_params = self._build_filter_params(
             peer_id=peer_id,
@@ -551,34 +566,48 @@ class ClientLogStore:
             request_id=request_id,
             q=q,
         )
-        with self._lock:
-            conn = self._ensure_open_locked()
-            rows = conn.execute(
-                """
-                SELECT id, received_at, client_ts, peer_id, session_id, level,
-                       logger_name, message, exc_type, traceback, request_id,
-                       client_version, os_info, state, epoch, rev,
-                       context_json, breadcrumbs_json, client_ip
-                FROM client_logs
-                WHERE (? IS NULL OR peer_id = ?)
-                  AND (? IS NULL OR level = ?)
-                  AND (? IS NULL OR level_num >= ?)
-                  AND (? IS NULL OR session_id = ?)
-                  AND (? IS NULL OR request_id = ?)
-                  AND (? IS NULL OR (
-                        message LIKE ? ESCAPE '\\'
-                     OR logger_name LIKE ? ESCAPE '\\'
-                     OR exc_type LIKE ? ESCAPE '\\'
-                  ))
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (*filter_params, cap),
-            ).fetchall()
+        emitted = 0
+        cursor_id: int | None = None
 
-        for row in rows:
-            record = self._row_to_record(row)
-            yield json.dumps(record.model_dump(exclude_none=True), ensure_ascii=False) + "\n"
+        while emitted < cap:
+            batch_limit = min(_EXPORT_BATCH_SIZE, cap - emitted)
+            with self._lock:
+                conn = self._ensure_open_locked()
+                rows = conn.execute(
+                    """
+                    SELECT id, received_at, client_ts, peer_id, session_id, level,
+                           logger_name, message, exc_type, traceback, request_id,
+                           client_version, os_info, state, epoch, rev,
+                           context_json, breadcrumbs_json, client_ip
+                    FROM client_logs
+                    WHERE (? IS NULL OR id < ?)
+                      AND (? IS NULL OR peer_id = ?)
+                      AND (? IS NULL OR level = ?)
+                      AND (? IS NULL OR level_num >= ?)
+                      AND (? IS NULL OR session_id = ?)
+                      AND (? IS NULL OR request_id = ?)
+                      AND (? IS NULL OR (
+                            message LIKE ? ESCAPE '\\'
+                         OR logger_name LIKE ? ESCAPE '\\'
+                         OR exc_type LIKE ? ESCAPE '\\'
+                      ))
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (cursor_id, cursor_id, *filter_params, batch_limit),
+                ).fetchall()
+
+            if not rows:
+                break
+
+            for row in rows:
+                record = self._row_to_record(row)
+                yield json.dumps(record.model_dump(exclude_none=True), ensure_ascii=False) + "\n"
+                emitted += 1
+
+            cursor_id = int(rows[-1]["id"])
+            if len(rows) < batch_limit:
+                break
 
 
 __all__ = [

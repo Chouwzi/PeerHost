@@ -9,7 +9,9 @@ import hashlib
 import logging
 import os
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
+from pathlib import Path as FsPath
 from typing import Annotated, Any
 
 import anyio
@@ -77,11 +79,17 @@ from peerhost.server.event_bus import (
     parse_last_event_id,
 )
 from peerhost.server.nbt_audit import (
+    NBT_MAX_DECOMPRESSED_BYTES,
     NBT_PARENT_PIN_TTL_SECONDS,
     NbtAuditResult,
     NbtFinding,
+    audit_level_dat,
+    audit_playerdata_dat,
     audit_snapshot_commit_sync,
+    extract_playerdata_uuid,
+    is_level_dat_path,
     is_mca_scan_target,
+    load_authoritative_op_uuids,
     scan_mca_chunks_for_threats_sync,
 )
 from peerhost.server.peer_registry import (
@@ -104,6 +112,7 @@ from peerhost.server.snapshot_store import (
     SnapshotPolicyError,
     SnapshotStore,
     SnapshotValidationError,
+    StorageBusyError,
 )
 from peerhost.server.world_store import (
     IntegrityMismatchError,
@@ -115,9 +124,14 @@ from peerhost.server.world_store import (
     UploadTimeoutError,
     WorldFileNotFoundError,
     WorldStore,
+    WorldUploadBusyError,
 )
 from peerhost.server.ws_hub import WsHub
-from peerhost.shared.paths import validate_safe_identifier
+from peerhost.shared.paths import (
+    PathTraversalError,
+    normalize_rel_path,
+    validate_safe_identifier,
+)
 from peerhost.shared.protocol import (
     API_KEY_HEADER,
     BLOB_BATCH_CONTENT_TYPE,
@@ -157,9 +171,20 @@ _ALLOWED_BLOB_BATCH_MEDIA_TYPES: frozenset[str] = frozenset(
 )
 _ZSTD_MEDIA_TYPE: str = "application/zstd"
 _MAX_BG_MCA_SCAN_TASKS: int = 4
+_MAX_PENDING_MCA_SCANS: int = 64
+_BLOB_FETCH_IDLE_TIMEOUT_SECONDS: float = 30.0
+_BLOB_FETCH_MAX_DURATION_SECONDS: float = 300.0
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["world"])
+
+
+class _NbtUploadRejectedError(Exception):
+    """Internal signal raised from ``pre_commit_hook`` when enforce-mode NBT audit rejects."""
+
+    def __init__(self, findings: Sequence[NbtFinding]) -> None:
+        super().__init__("Upload rejected by Coordinator NBT security policy.")
+        self.findings: tuple[NbtFinding, ...] = tuple(findings)
 
 
 async def _emit_nbt_security_alert(
@@ -174,6 +199,7 @@ async def _emit_nbt_security_alert(
     findings: Sequence[NbtFinding],
     action: str = "peer_nbt_alert",
     result: str = "ok",
+    target: str | None = None,
 ) -> None:
     """Publish an admin-channel ``security_alert`` SSE and append a rate-limited peer audit row."""
     codes = list(dict.fromkeys(f.code for f in findings))
@@ -199,7 +225,7 @@ async def _emit_nbt_security_alert(
         app_state,
         peer_id=host_id,
         action=action,
-        target=f"rev:{rev}",
+        target=target if target is not None else f"rev:{rev}",
         client_ip=client_ip,
         result=result,
         detail=detail_str,
@@ -217,59 +243,118 @@ def _schedule_mca_nbt_scan(
     rev: int,
     parent_rev: int,
 ) -> None:
-    """Run bounded post-commit ``.mca`` threat scanning off the commit critical path (F-04)."""
-    mca_targets = [f for f in files if f.mode == "anvil_mca" and is_mca_scan_target(f.path)]
+    """Enqueue bounded post-commit ``.mca`` threat scanning off the commit critical path (F-04)."""
+    mca_targets = tuple(
+        f
+        for f in files
+        if f.mode in ("anvil_mca", "whole", "fixed_4k") and is_mca_scan_target(f.path)
+    )
     if not mca_targets:
         return
+
     bg_tasks: set[asyncio.Task[Any]] | None = getattr(app_state, "background_tasks", None)
     if bg_tasks is None:
         bg_tasks = set()
         app_state.background_tasks = bg_tasks
-    if len(bg_tasks) >= _MAX_BG_MCA_SCAN_TASKS:
+
+    pending_queue: deque[tuple[Any, ...]] | None = getattr(app_state, "mca_nbt_scan_queue", None)
+    if pending_queue is None:
+        pending_queue = deque(maxlen=_MAX_PENDING_MCA_SCANS)
+        app_state.mca_nbt_scan_queue = pending_queue
+
+    mca_workers: set[asyncio.Task[Any]] | None = getattr(app_state, "mca_nbt_scan_workers", None)
+    if mca_workers is None:
+        mca_workers = set()
+        app_state.mca_nbt_scan_workers = mca_workers
+
+    if pending_queue.maxlen is not None and len(pending_queue) >= pending_queue.maxlen:
         logger.warning(
-            "Skipping async .mca NBT scan for rev=%d: %d scan tasks already active.",
+            "MCA NBT scan queue full (%d); evicting oldest pending scan to enqueue rev=%d.",
+            pending_queue.maxlen,
             rev,
-            len(bg_tasks),
         )
+    pending_queue.append(
+        (snapshot_store, event_bus, mca_targets, host_id, client_ip, rev, parent_rev)
+    )
+
+    active_workers = sum(1 for t in mca_workers if not t.done())
+    if active_workers >= _MAX_BG_MCA_SCAN_TASKS:
         return
 
-    async def _run_scan() -> None:
+    async def _drain_mca_queue() -> None:
+        current_task = asyncio.current_task()
         try:
-            findings = await anyio.to_thread.run_sync(
-                scan_mca_chunks_for_threats_sync,
-                snapshot_store,
-                mca_targets,
-            )
-            if not findings:
-                return
-            pin_target = parent_rev if parent_rev >= 1 else rev
-            pinned_rev: int | None = None
-            if pin_target >= 1:
-                ok = await snapshot_store.pin_snapshot_durable(
-                    pin_target,
-                    ttl_seconds=NBT_PARENT_PIN_TTL_SECONDS,
-                    reason="mca_nbt_alert",
-                )
-                if ok:
-                    pinned_rev = pin_target
-            await _emit_nbt_security_alert(
-                app_state=app_state,
-                event_bus=event_bus,
-                host_id=host_id,
-                client_ip=client_ip,
-                rev=rev,
-                parent_rev=parent_rev,
-                pinned_rev=pinned_rev,
-                findings=findings,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.exception("Background .mca NBT scan failed for rev=%d.", rev)
+            while pending_queue:
+                (
+                    item_store,
+                    item_bus,
+                    item_targets,
+                    item_host_id,
+                    item_ip,
+                    item_rev,
+                    item_parent_rev,
+                ) = pending_queue.popleft()
+                try:
+                    pin_cm = (
+                        item_store.pin_rev(item_rev)
+                        if item_rev >= 1
+                        else contextlib.nullcontext()
+                    )
+                    with pin_cm:
+                        parent_files: dict[str, Any] | None = None
+                        if item_parent_rev >= 1:
+                            try:
+                                parent_detail, _ = await item_store.get_snapshot(item_parent_rev)
+                                parent_files = {spec.path: spec for spec in parent_detail.files}
+                            except SnapshotNotFoundError:
+                                parent_files = None
+                        findings = await anyio.to_thread.run_sync(
+                            functools.partial(
+                                scan_mca_chunks_for_threats_sync,
+                                item_store,
+                                item_targets,
+                                parent_files=parent_files,
+                            )
+                        )
+                    if not findings:
+                        continue
+                    pin_target = item_parent_rev if item_parent_rev >= 1 else item_rev
+                    pinned_rev: int | None = None
+                    if pin_target >= 1:
+                        ok = await item_store.pin_snapshot_durable(
+                            pin_target,
+                            ttl_seconds=NBT_PARENT_PIN_TTL_SECONDS,
+                            reason="mca_nbt_alert",
+                        )
+                        if ok:
+                            pinned_rev = pin_target
+                    await _emit_nbt_security_alert(
+                        app_state=app_state,
+                        event_bus=item_bus,
+                        host_id=item_host_id,
+                        client_ip=item_ip,
+                        rev=item_rev,
+                        parent_rev=item_parent_rev,
+                        pinned_rev=pinned_rev,
+                        findings=findings,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Background .mca NBT scan failed for rev=%d.", item_rev)
+        finally:
+            if current_task is not None:
+                mca_workers.discard(current_task)
 
-    task = asyncio.create_task(_run_scan(), name=f"peerhost-mca-nbt-scan-rev-{rev}")
+    task = asyncio.create_task(_drain_mca_queue(), name=f"peerhost-mca-nbt-scan-rev-{rev}")
     bg_tasks.add(task)
-    task.add_done_callback(bg_tasks.discard)
+    mca_workers.add(task)
+
+    def _on_done(done_task: asyncio.Task[Any]) -> None:
+        bg_tasks.discard(done_task)
+        mca_workers.discard(done_task)
+
+    task.add_done_callback(_on_done)
 
 
 async def _record_peer_snapshot_sync(
@@ -300,7 +385,7 @@ async def _record_peer_snapshot_sync(
         return
 
     if (
-        settings.legacy_api_key_role != "disabled"
+        settings.legacy_api_key_role == "host"
         and settings.api_key
         and TokenService.verify_api_key(x_api_key, settings.api_key)
     ):
@@ -322,17 +407,14 @@ async def _subscribe_world_events(
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     principal: Annotated[AuthPrincipal | None, Depends(require_read_auth)],
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
-    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
 ) -> AsyncIterator[AsyncIterator[BusEvent]]:
     """Enter the world ``EventBus`` subscription before streaming so capacity returns HTTP 503."""
     parsed_last_id = parse_last_event_id(last_event_id)
-    safe_peer_id: str | None = None
-    if principal is not None and principal.peer_id is not None:
-        # F-11: Per-peer credentials bind SSE priority peer_id strictly to authenticated peer_id.
-        safe_peer_id = principal.peer_id
-    elif node_id is not None and node_id.strip():
-        with contextlib.suppress(ValueError):
-            safe_peer_id = validate_safe_identifier(node_id.strip(), name="node_id")
+    # CR-S-05 / F-11: Bind SSE priority peer_id strictly to authenticated principal.peer_id;
+    # never trust unauthenticated X-PeerHost-Node-Id headers for priority bucketing.
+    safe_peer_id: str | None = (
+        principal.peer_id if principal is not None and principal.peer_id is not None else None
+    )
     try:
         async with event_bus.subscribe(
             "world",
@@ -379,7 +461,7 @@ class BoundedStreamingResponse(StreamingResponse):
         if deadline is not None:
             rem_deadline = deadline - time.monotonic()
             if rem_deadline <= 0:
-                raise TimeoutError("Cold archive stream maximum duration exceeded.")
+                raise TimeoutError("Bounded stream maximum duration exceeded.")
         if self._idle_timeout_seconds is None:
             return rem_deadline
         if rem_deadline is None:
@@ -533,17 +615,20 @@ async def upload_world_file(
     request: Request,
     host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
     x_file_hash: Annotated[str | None, Header(alias=FILE_HASH_HEADER)] = None,
     content_length: Annotated[str | None, Header(alias="Content-Length")] = None,
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
-) -> FileUploadResponse:
+) -> FileUploadResponse | JSONResponse:
     """Stream an uploaded World file from the active Host with SHA-256 verification."""
     token, verified = host_session
     enforce_jti_rate_limit(rate_limiter, "upload", verified.jti)
+    revoked_jti_limiter = getattr(request.app.state, "revoked_jti_limiter", None)
 
     if not x_file_hash or not x_file_hash.strip():
         raise HTTPException(
@@ -572,6 +657,73 @@ async def upload_world_file(
                 ),
             )
 
+    try:
+        norm_rel = normalize_rel_path(relative_path)
+    except PathTraversalError:
+        norm_rel = relative_path
+
+    nbt_findings: list[NbtFinding] = []
+    pre_commit_hook: Any = None
+    if settings.nbt_audit_mode != "off" and (
+        is_level_dat_path(norm_rel) or extract_playerdata_uuid(norm_rel) is not None
+    ):
+
+        def _audit_staged_file(staged_path: FsPath, staged_size: int) -> list[NbtFinding]:
+            op_uuids: frozenset[str] = frozenset()
+            if not is_level_dat_path(norm_rel):
+                op_uuids = load_authoritative_op_uuids(world_store.world_dir)
+                player_uuid = extract_playerdata_uuid(norm_rel)
+                if player_uuid is not None and player_uuid in op_uuids:
+                    return []
+            if staged_size > NBT_MAX_DECOMPRESSED_BYTES:
+                return [
+                    NbtFinding(
+                        code="NBT_PARSE_LIMIT",
+                        severity="high",
+                        path=norm_rel,
+                        detail=(
+                            f"Uploaded NBT file ({staged_size} bytes) exceeds maximum allowed "
+                            f"audit size ({NBT_MAX_DECOMPRESSED_BYTES} bytes)."
+                        ),
+                        frameable=False,
+                    )
+                ]
+            with staged_path.open("rb") as handle:
+                raw = handle.read(NBT_MAX_DECOMPRESSED_BYTES + 1)
+            if len(raw) > NBT_MAX_DECOMPRESSED_BYTES:
+                return [
+                    NbtFinding(
+                        code="NBT_PARSE_LIMIT",
+                        severity="high",
+                        path=norm_rel,
+                        detail=(
+                            f"Uploaded NBT file exceeds maximum allowed audit size "
+                            f"({NBT_MAX_DECOMPRESSED_BYTES} bytes)."
+                        ),
+                        frameable=False,
+                    )
+                ]
+            if is_level_dat_path(norm_rel):
+                return audit_level_dat(raw, path=norm_rel)
+            return audit_playerdata_dat(raw, path=norm_rel, op_uuids=op_uuids)
+
+        async def _nbt_pre_commit_hook(staged_path: FsPath, staged_size: int) -> None:
+            findings = await anyio.to_thread.run_sync(_audit_staged_file, staged_path, staged_size)
+            nbt_findings.extend(findings)
+            if settings.nbt_audit_mode == "enforce":
+                blocking = [f for f in findings if not f.frameable]
+                if blocking:
+                    raise _NbtUploadRejectedError(blocking)
+
+        pre_commit_hook = _nbt_pre_commit_hook
+
+    async def _lease_check() -> None:
+        await session_store.verify_active_host_claims(
+            token,
+            expected_epoch=expected_epoch,
+            verified=verified,
+        )
+
     commit_guard = functools.partial(
         session_store.run_if_active_host,
         token,
@@ -584,12 +736,46 @@ async def upload_world_file(
             x_file_hash,
             request.stream(),
             commit_guard=commit_guard,
+            lease_check=_lease_check,
+            pre_commit_hook=pre_commit_hook,
+        )
+    except _NbtUploadRejectedError as exc:
+        await _emit_nbt_security_alert(
+            app_state=request.app.state,
+            event_bus=event_bus,
+            host_id=verified.subject,
+            client_ip=client_ip,
+            rev=0,
+            parent_rev=0,
+            pinned_rev=None,
+            findings=exc.findings,
+            action="peer_nbt_rejected",
+            result="denied",
+            target=norm_rel,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={
+                "detail": "File upload rejected by Coordinator NBT security policy.",
+                "code": "NBT_POLICY_VIOLATION",
+                "findings": [f.to_dict() for f in exc.findings],
+            },
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -608,6 +794,12 @@ async def upload_world_file(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except PathConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except WorldUploadBusyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+            headers={"Retry-After": "5"},
+        ) from exc
     except UploadTimeoutError as exc:
         raise HTTPException(status_code=status.HTTP_408_REQUEST_TIMEOUT, detail=str(exc)) from exc
     except PayloadTooLargeError as exc:
@@ -622,6 +814,21 @@ async def upload_world_file(
         ) from exc
     except (InvalidWorldPathError, IntegrityMismatchError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if nbt_findings:
+        await _emit_nbt_security_alert(
+            app_state=request.app.state,
+            event_bus=event_bus,
+            host_id=verified.subject,
+            client_ip=client_ip,
+            rev=0,
+            parent_rev=0,
+            pinned_rev=None,
+            findings=nbt_findings,
+            action="peer_nbt_alert",
+            result="ok",
+            target=norm_rel,
+        )
 
     return FileUploadResponse(message="File uploaded successfully")
 
@@ -670,6 +877,7 @@ async def delete_world_file(
     """Delete a single policy-allowed World file as the active Host (idempotent 204)."""
     token, verified = host_session
     enforce_jti_rate_limit(rate_limiter, "upload", verified.jti)
+    revoked_jti_limiter = getattr(request.app.state, "revoked_jti_limiter", None)
 
     commit_guard = functools.partial(
         session_store.run_if_active_host,
@@ -680,10 +888,20 @@ async def delete_world_file(
     try:
         await world_store.delete_file(file_path, commit_guard=commit_guard)
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -806,6 +1024,7 @@ async def upload_blob_batch(
     """Ingest a ``PHB1`` binary blob batch atomically under active Host epoch fencing."""
     token, verified = host_session
     enforce_jti_batch_rate_limit(rate_limiter, settings, "blob_batch", verified.jti)
+    revoked_jti_limiter = getattr(request.app.state, "revoked_jti_limiter", None)
 
     if content_type is not None and content_type.strip():
         media_type = content_type.split(";", 1)[0].strip().lower()
@@ -829,6 +1048,13 @@ async def upload_blob_batch(
                 ),
             )
 
+    async def _lease_check() -> None:
+        await session_store.verify_active_host_claims(
+            token,
+            expected_epoch=expected_epoch,
+            verified=verified,
+        )
+
     commit_guard = functools.partial(
         session_store.run_if_active_host,
         token,
@@ -841,16 +1067,38 @@ async def upload_blob_batch(
             commit_guard=commit_guard,
             max_wire_bytes=settings.max_batch_wire_bytes,
             max_raw_bytes=settings.max_batch_raw_bytes,
+            lease_check=_lease_check,
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
             headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+    except StorageBusyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+            headers={"Retry-After": "5"},
+        ) from exc
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
+            detail=str(exc),
         ) from exc
     except (InvalidBlobHashError, BlobFormatError, BlobHashMismatchError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -864,6 +1112,55 @@ async def upload_blob_batch(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
             detail=str(exc),
         ) from exc
+
+
+class _GuardedBlobFetchStream(AsyncIterator[bytes]):
+    """Async byte stream that deterministically closes ``iterator`` and releases semaphore.
+
+    Unlike an async generator function, calling :meth:`aclose` before the first
+    ``__anext__()`` (e.g. on client disconnect or ``http.response.start`` timeout)
+    always closes the underlying iterator and releases ``fetch_semaphore`` exactly once.
+    """
+
+    def __init__(
+        self,
+        first_chunk: bytes,
+        iterator: AsyncIterator[bytes],
+        fetch_semaphore: asyncio.Semaphore,
+    ) -> None:
+        self._first_chunk: bytes | None = first_chunk
+        self._iterator = iterator
+        self._fetch_semaphore = fetch_semaphore
+        self._closed = False
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._closed:
+            raise StopAsyncIteration
+        if self._first_chunk is not None:
+            chunk = self._first_chunk
+            self._first_chunk = None
+            if chunk:
+                return chunk
+        try:
+            return await self._iterator.__anext__()
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await _close_async_iter(self._iterator)
+        finally:
+            self._fetch_semaphore.release()
 
 
 @router.post(
@@ -903,34 +1200,29 @@ async def fetch_blob_batch(
     except StopAsyncIteration:
         first_chunk = b""
     except (InvalidBlobHashError, BlobFormatError) as exc:
+        await _close_async_iter(iterator)
         fetch_semaphore.release()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except BlobNotFoundError as exc:
+        await _close_async_iter(iterator)
         fetch_semaphore.release()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except BlobTooLargeError as exc:
+        await _close_async_iter(iterator)
         fetch_semaphore.release()
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=str(exc),
         ) from exc
     except BaseException:
-        aclose = getattr(iterator, "aclose", None)
-        if callable(aclose):
-            with contextlib.suppress(Exception):
-                await aclose()
+        await _close_async_iter(iterator)
         fetch_semaphore.release()
         raise
 
-    async def _guarded_stream() -> AsyncIterator[bytes]:
-        try:
-            async for chunk in prepend_first_chunk(first_chunk, iterator):
-                yield chunk
-        finally:
-            fetch_semaphore.release()
-
     return BoundedStreamingResponse(
-        _guarded_stream(),
+        _GuardedBlobFetchStream(first_chunk, iterator, fetch_semaphore),
+        idle_timeout_seconds=_BLOB_FETCH_IDLE_TIMEOUT_SECONDS,
+        max_duration_seconds=_BLOB_FETCH_MAX_DURATION_SECONDS,
         media_type=BLOB_BATCH_CONTENT_TYPE,
     )
 
@@ -1016,8 +1308,13 @@ async def commit_world_snapshot(
     """Atomically commit a new Snapshot inside ``SessionStore.run_if_active_host``."""
     # DRA-01: Run Bearer auth, revocation, active-host fencing, and JTI rate limit
     # strictly BEFORE buffering or parsing up to 32 MiB of JSON request body.
+    revoked_jti_limiter = getattr(request.app.state, "revoked_jti_limiter", None)
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
     enforce_jti_batch_rate_limit(rate_limiter, settings, "snapshot_commit", verified.jti)
     try:
@@ -1027,10 +1324,20 @@ async def commit_world_snapshot(
             verified=verified,
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -1162,10 +1469,20 @@ async def commit_world_snapshot(
             verified_fixed_4k=verified_fixed_4k,
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -1442,10 +1759,11 @@ async def ingest_client_logs(
 ) -> ClientLogBatchResponse:
     """Ingest a redacted diagnostic/error log batch from an authenticated PeerHost client."""
     # DRA-01: Enforce per-peer rate limit strictly BEFORE JSON/Pydantic parsing.
+    norm_ip = normalize_rate_limit_ip(client_ip)
     rate_key = (
         f"client_logs:peer:{principal.peer_id}"
         if principal.peer_id is not None
-        else f"client_logs:ip:{normalize_rate_limit_ip(client_ip)}"
+        else f"client_logs:ip:{norm_ip}"
     )
     allowed, retry_after = client_log_limiter.allow(rate_key)
     if not allowed:
@@ -1458,18 +1776,20 @@ async def ingest_client_logs(
     else:
         raw_host = (payload.host_id or "").strip()
         try:
-            effective_peer_id = (
-                validate_safe_identifier(raw_host, name="host_id") if raw_host else "legacy-peer"
+            clean_host = (
+                validate_safe_identifier(raw_host, name="host_id") if raw_host else "peer"
             )
         except ValueError:
-            effective_peer_id = "legacy-peer"
+            clean_host = "peer"
+        # SRV-12: Namespace legacy-key logs so untrusted host_id cannot impersonate peers.
+        effective_peer_id = f"legacy:{clean_host}"
 
     accepted = await anyio.to_thread.run_sync(
         functools.partial(
             client_logs.ingest_batch,
             payload,
             peer_id=effective_peer_id,
-            client_ip=client_ip,
+            client_ip=norm_ip,
         )
     )
     return ClientLogBatchResponse(accepted=accepted, dropped=0)

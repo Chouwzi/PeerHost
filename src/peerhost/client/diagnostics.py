@@ -25,6 +25,7 @@ import platform
 import secrets
 import stat
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -34,6 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
 from typing import Any
+from urllib.parse import quote
 
 import anyio
 from pydantic import ValidationError
@@ -41,12 +43,15 @@ from pydantic import ValidationError
 from peerhost import __version__
 from peerhost.client.api_client import (
     CoordinatorError,
+    IntegrityError,
+    PayloadTooLargeError,
     RateLimitedError,
     UnauthorizedError,
 )
 from peerhost.client.config import ClientSettings
 from peerhost.shared.files import atomic_write_bytes, unlink_quietly
 from peerhost.shared.logging_utils import (
+    JsonlLogFormatter,
     NonBlockingJsonlLogWriter,
     format_redacted_traceback,
     redact_log_text,
@@ -66,9 +71,11 @@ shipper_logger = logging.getLogger(f"{SHIPPER_LOGGER_PREFIX}.shipper")
 MAX_BREADCRUMBS: int = 30
 MAX_PENDING_REMOTE_ENTRIES: int = 200
 MAX_SPOOL_BYTES: int = 512 * 1024  # 512 KiB
+MAX_REMOTE_BATCH_BYTES: int = 48 * 1024  # 48 KiB (< 64 KiB / 256 KiB server limits)
 MAX_RETAINED_CRASH_FILES: int = 20
 MAX_MC_LATEST_LOG_BYTES: int = 256 * 1024  # 256 KiB
 MAX_LAUNCHER_LOG_BUNDLE_BYTES: int = 2 * 1024 * 1024  # 2 MiB
+_MIN_CONFIGURED_SECRET_LEN: int = 6
 _BASE_BACKOFF_SECONDS: float = 2.0
 _MAX_BACKOFF_SECONDS: float = 60.0
 _MAX_RATE_LIMIT_BACKOFF_SECONDS: float = 300.0
@@ -87,6 +94,7 @@ _SECRET_SETTINGS_FIELDS: frozenset[str] = frozenset(
         "rcon_password",
         "tunnel_auth_token",
         "rathole_remote_public_key",
+        "standby_secret",
     }
 )
 
@@ -112,11 +120,12 @@ def _normalize_level_name(levelno: int) -> ClientLogLevel:
 
 
 def _read_regular_file_tail_bytes(path: Path, *, max_bytes: int) -> bytes | None:
-    """Safely open a non-symlink regular file via ``O_NOFOLLOW`` and read up to its tail."""
+    """Safely open a non-symlink regular file via ``O_NOFOLLOW | O_NONBLOCK`` and read its tail."""
     try:
         if path.parent.is_symlink() or path.is_symlink():
             return None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
         fd = os.open(path, flags)
     except OSError:
         return None
@@ -125,6 +134,8 @@ def _read_regular_file_tail_bytes(path: Path, *, max_bytes: int) -> bytes | None
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         handle = os.fdopen(fd, "rb")
         transferred = True
     finally:
@@ -140,6 +151,92 @@ def _read_regular_file_tail_bytes(path: Path, *, max_bytes: int) -> bytes | None
         return None
 
 
+def _canonical_os_symlink_prefixes() -> frozenset[Path]:
+    """Return canonical OS root symlink aliases (e.g. macOS ``/var``, ``/tmp``, ``/etc``)."""
+    aliases: set[Path] = set()
+    if os.name == "posix":
+        for name in ("var", "tmp", "etc"):
+            root_alias = Path(os.sep, name)
+            try:
+                if root_alias.is_symlink() and root_alias.resolve().is_relative_to(
+                    Path(os.sep, "private")
+                ):
+                    aliases.add(root_alias)
+            except OSError:
+                continue
+    try:
+        raw_tmp = Path(os.path.abspath(tempfile.gettempdir()))
+        resolved_tmp = raw_tmp.resolve()
+        if raw_tmp != resolved_tmp:
+            current = Path(raw_tmp.anchor) if raw_tmp.anchor else Path(".")
+            parts = raw_tmp.parts[1:] if raw_tmp.anchor else raw_tmp.parts
+            for part in parts:
+                current = current / part
+                try:
+                    is_sym = current.is_symlink()
+                except OSError:
+                    break
+                if is_sym:
+                    aliases.add(current)
+    except OSError:
+        pass
+    return frozenset(aliases)
+
+
+def _reject_symlinks_in_path(path: Path) -> Path:
+    """Verify ``path`` and user-controlled ancestors contain no symlinks before resolving."""
+    expanded = path.expanduser()
+    os_aliases = _canonical_os_symlink_prefixes()
+
+    def _check_parts(
+        start: Path,
+        parts: tuple[str, ...],
+        *,
+        allow_os_aliases: bool,
+    ) -> None:
+        current = start
+        last_idx = len(parts) - 1
+        for idx, part in enumerate(parts):
+            if not part or part == ".":
+                continue
+            current = current / part
+            if part == "..":
+                continue
+            try:
+                is_sym = current.is_symlink()
+            except OSError:
+                is_sym = False
+            if is_sym:
+                if allow_os_aliases and idx < last_idx and current in os_aliases:
+                    continue
+                raise OSError(f"Refusing to write diagnostic bundle through symlink: {current}")
+
+    def _check_absolute(candidate: Path) -> None:
+        start = Path(candidate.anchor) if candidate.anchor else Path(".")
+        parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+        _check_parts(start, parts, allow_os_aliases=True)
+
+    if not expanded.is_absolute():
+        resolved_cwd = Path.cwd().resolve()
+        _check_parts(resolved_cwd, expanded.parts, allow_os_aliases=False)
+        norm_anchored = Path(os.path.abspath(resolved_cwd / expanded))
+        if norm_anchored.is_relative_to(resolved_cwd):
+            _check_parts(
+                resolved_cwd,
+                norm_anchored.relative_to(resolved_cwd).parts,
+                allow_os_aliases=False,
+            )
+        else:
+            _check_absolute(norm_anchored)
+        return norm_anchored
+
+    norm_anchored = Path(os.path.abspath(expanded))
+    if expanded != norm_anchored:
+        _check_absolute(expanded)
+    _check_absolute(norm_anchored)
+    return norm_anchored
+
+
 def _safe_write_private_bytes(path: Path, data: bytes) -> bool:
     """Refuse symlinks and atomically write ``data`` with ``0o600`` permissions."""
     parent = path.parent
@@ -153,6 +250,17 @@ def _safe_write_private_bytes(path: Path, data: bytes) -> bool:
         return True
     except OSError:
         return False
+
+
+class _SecretScrubbingJsonlFormatter(JsonlLogFormatter):
+    """``JsonlLogFormatter`` subclass that also scrubs configured literal secrets."""
+
+    def __init__(self, scrub_fn: Callable[[str], str]) -> None:
+        super().__init__()
+        self._scrub_fn = scrub_fn
+
+    def format(self, record: logging.LogRecord) -> str:
+        return self._scrub_fn(super().format(record))
 
 
 class _DiagnosticsHandler(logging.Handler):
@@ -180,6 +288,7 @@ class ClientDiagnostics:
         get_token: TokenProviderFn | None = None,
         session_id: str | None = None,
         auto_open: bool = True,
+        max_remote_batch_bytes: int = MAX_REMOTE_BATCH_BYTES,
     ) -> None:
         self._settings = settings
         self._ship_fn = ship_fn
@@ -194,6 +303,9 @@ class ClientDiagnostics:
         )
         self._python_version = platform.python_version()[:32]
         self._remote_level_no = _LEVEL_NAME_TO_NO.get(settings.remote_log_level, logging.WARNING)
+        self._max_remote_batch_bytes = max(4096, int(max_remote_batch_bytes))
+        self._adaptive_max_batch_bytes: int = self._max_remote_batch_bytes
+        self._next_batch_entry_cap: int | None = None
 
         self._lock = threading.Lock()
         self._breadcrumbs: deque[dict[str, Any]] = deque(maxlen=MAX_BREADCRUMBS)
@@ -231,6 +343,11 @@ class ClientDiagnostics:
                     max_bytes=self._settings.log_file_max_bytes,
                     backup_count=self._settings.log_file_backup_count,
                 )
+                file_handler = getattr(self._local_writer, "_file_handler", None)
+                if file_handler is not None:
+                    file_handler.setFormatter(
+                        _SecretScrubbingJsonlFormatter(self._scrub_configured_secrets)
+                    )
             except (OSError, ValueError) as exc:
                 self._local_writer_error = str(exc)
         if not self._spool_loaded:
@@ -289,6 +406,65 @@ class ClientDiagnostics:
         except Exception:
             return None
 
+    def _configured_secret_values(self) -> list[str]:
+        """Collect non-empty (>=6 chars) literal configured secrets and active session token."""
+        values: set[str] = set()
+        for field_name in _SECRET_SETTINGS_FIELDS:
+            raw_val = getattr(self._settings, field_name, None)
+            if isinstance(raw_val, str):
+                cleaned = raw_val.strip()
+                if len(cleaned) >= _MIN_CONFIGURED_SECRET_LEN:
+                    values.add(cleaned)
+                    if cleaned.startswith("phk_") and "." in cleaned:
+                        _, secret_part = cleaned.split(".", 1)
+                        if len(secret_part) >= _MIN_CONFIGURED_SECRET_LEN:
+                            values.add(secret_part)
+        token = self._safe_token()
+        if token and len(token) >= _MIN_CONFIGURED_SECRET_LEN:
+            values.add(token)
+        return sorted(values, key=len, reverse=True)
+
+    def _scrub_configured_secrets(self, text: str) -> str:
+        """Replace any literal configured secret or live token in ``text`` with ``[REDACTED]``."""
+        if not text:
+            return text
+        scrubbed = text
+        for secret in self._configured_secret_values():
+            escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
+            if escaped != secret and escaped in scrubbed:
+                scrubbed = scrubbed.replace(escaped, "[REDACTED]")
+            url_encoded = quote(secret, safe="")
+            if url_encoded != secret and url_encoded != escaped and url_encoded in scrubbed:
+                scrubbed = scrubbed.replace(url_encoded, "[REDACTED]")
+            if secret in scrubbed:
+                scrubbed = scrubbed.replace(secret, "[REDACTED]")
+        return scrubbed
+
+    def _scrub_text(
+        self,
+        value: str,
+        *,
+        allow_newlines: bool = False,
+        max_chars: int = 2000,
+    ) -> str:
+        """Apply pattern redaction and literal configured-secret scrubbing before truncation."""
+        if not value:
+            return ""
+        redacted = redact_log_text(value, allow_newlines=allow_newlines, max_chars=0)
+        scrubbed = self._scrub_configured_secrets(redacted)
+        if max_chars > 0 and len(scrubbed) > max_chars:
+            return redact_log_text(scrubbed, allow_newlines=allow_newlines, max_chars=max_chars)
+        return scrubbed
+
+    def _scrub_obj(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self._scrub_configured_secrets(value)
+        if isinstance(value, dict):
+            return {k: self._scrub_obj(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._scrub_obj(item) for item in value]
+        return value
+
     def _signal_urgent_flush(self) -> None:
         loop = self._loop
         wake = self._wake_event
@@ -329,12 +505,12 @@ class ClientDiagnostics:
             raw_msg = record.getMessage()
         except Exception:
             raw_msg = str(record.msg)
-        redacted_msg = redact_log_text(raw_msg, allow_newlines=False, max_chars=2000)
+        redacted_msg = self._scrub_text(raw_msg, allow_newlines=False, max_chars=2000)
 
         breadcrumb = {
             "ts": ts,
             "level": level_name,
-            "logger": redact_log_text(record.name, allow_newlines=False, max_chars=96),
+            "logger": self._scrub_text(record.name, allow_newlines=False, max_chars=96),
             "message": redacted_msg[:240],
         }
         with self._lock:
@@ -356,16 +532,23 @@ class ClientDiagnostics:
         tb_text: str | None = None
         if record.exc_info and record.exc_info[0] is not None:
             parsed_type, parsed_tb = format_redacted_traceback(record.exc_info, max_chars=4000)
-            exc_type = parsed_type or record.exc_info[0].__name__[:128]
-            tb_text = parsed_tb or None
+            exc_type = self._scrub_configured_secrets(
+                parsed_type or record.exc_info[0].__name__[:128]
+            )
+            tb_text = (
+                self._scrub_text(parsed_tb, allow_newlines=True, max_chars=4000)
+                if parsed_tb
+                else None
+            )
 
         raw_ctx = getattr(record, "log_context", None)
-        ctx = scrub_log_context(raw_ctx) if isinstance(raw_ctx, Mapping) else {}
+        ctx = self._scrub_obj(scrub_log_context(raw_ctx)) if isinstance(raw_ctx, Mapping) else {}
+        scrubbed_breadcrumbs = self._scrub_obj(recent_breadcrumbs[-MAX_BREADCRUMBS:])
 
         entry = ClientLogEntryIn(
             ts=ts,
             level=level_name,
-            logger=redact_log_text(record.name, allow_newlines=False, max_chars=128) or "peerhost",
+            logger=self._scrub_text(record.name, allow_newlines=False, max_chars=128) or "peerhost",
             message=redacted_msg,
             session_id=self._session_id,
             request_id=req_id,
@@ -375,7 +558,7 @@ class ClientDiagnostics:
             epoch=self._opt_nonneg_int(state_snap.get("epoch")),
             rev=self._opt_nonneg_int(state_snap.get("rev")),
             context=ctx,
-            breadcrumbs=recent_breadcrumbs[-MAX_BREADCRUMBS:],
+            breadcrumbs=scrubbed_breadcrumbs,
         )
         self._enqueue_entry(entry, urgent=(record.levelno >= logging.ERROR))
 
@@ -399,17 +582,17 @@ class ClientDiagnostics:
     ) -> str | None:
         rec_req = getattr(record, "request_id", None)
         if isinstance(rec_req, str) and rec_req.strip():
-            return redact_log_text(rec_req.strip(), allow_newlines=False, max_chars=64)
+            return self._scrub_text(rec_req.strip(), allow_newlines=False, max_chars=64)
         if record.exc_info and record.exc_info[1] is not None:
             exc_req = getattr(record.exc_info[1], "request_id", None)
             if isinstance(exc_req, str) and exc_req.strip():
-                return redact_log_text(exc_req.strip(), allow_newlines=False, max_chars=64)
+                return self._scrub_text(exc_req.strip(), allow_newlines=False, max_chars=64)
         ctx_req = request_id_var.get()
         if ctx_req:
-            return redact_log_text(ctx_req, allow_newlines=False, max_chars=64)
+            return self._scrub_text(ctx_req, allow_newlines=False, max_chars=64)
         state_req = state_snap.get("request_id")
         if isinstance(state_req, str) and state_req.strip():
-            return redact_log_text(state_req.strip(), allow_newlines=False, max_chars=64)
+            return self._scrub_text(state_req.strip(), allow_newlines=False, max_chars=64)
         return None
 
     # ------------------------------------------------------------------
@@ -433,7 +616,7 @@ class ClientDiagnostics:
         ts = _utc_now_iso()
         state_snap = self._safe_state_snapshot()
         with self._lock:
-            breadcrumbs = list(self._breadcrumbs)
+            breadcrumbs = self._scrub_obj(list(self._breadcrumbs))
 
         tb_text = ""
         parsed_type = ""
@@ -441,16 +624,24 @@ class ClientDiagnostics:
             parsed_type, tb_text = format_redacted_traceback(
                 (exc_type, exc_value, exc_tb), max_chars=4000
             )
+            tb_text = self._scrub_text(tb_text, allow_newlines=True, max_chars=4000)
 
-        type_name = parsed_type or (exc_type.__name__ if exc_type is not None else "UnhandledError")
+        type_name = self._scrub_configured_secrets(
+            parsed_type or (exc_type.__name__ if exc_type is not None else "UnhandledError")
+        )
         fallback_msg = f"{type_name}: {exc_value}" if exc_value is not None else type_name
         raw_msg = extra_message or fallback_msg
-        redacted_msg = redact_log_text(raw_msg, allow_newlines=False, max_chars=2000)
+        redacted_msg = self._scrub_text(raw_msg, allow_newlines=False, max_chars=2000)
         exc_req = getattr(exc_value, "request_id", None) if exc_value is not None else None
         req_id = (
             self._opt_str(exc_req, 64)
             or self._opt_str(request_id_var.get(), 64)
             or self._opt_str(state_snap.get("request_id"), 64)
+        )
+        safe_thread = self._scrub_text(
+            thread_name or threading.current_thread().name,
+            allow_newlines=False,
+            max_chars=128,
         )
 
         crash_payload = {
@@ -461,7 +652,7 @@ class ClientDiagnostics:
             "client_version": self._client_version,
             "os_info": self._os_info,
             "python_version": self._python_version,
-            "thread": thread_name or threading.current_thread().name,
+            "thread": safe_thread,
             "exc_type": type_name[:128],
             "message": redacted_msg,
             "traceback": tb_text,
@@ -474,10 +665,10 @@ class ClientDiagnostics:
 
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
         crash_path = self._settings.log_dir / f"crash-{stamp}-{self._session_id}.json"
-        written = _safe_write_private_bytes(
-            crash_path,
-            (json.dumps(crash_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+        crash_json = self._scrub_configured_secrets(
+            json.dumps(crash_payload, ensure_ascii=False, indent=2) + "\n"
         )
+        written = _safe_write_private_bytes(crash_path, crash_json.encode("utf-8"))
         if written:
             self._prune_old_crash_files()
 
@@ -494,7 +685,9 @@ class ClientDiagnostics:
                 state=self._opt_str(state_snap.get("state"), 32),
                 epoch=self._opt_nonneg_int(state_snap.get("epoch")),
                 rev=self._opt_nonneg_int(state_snap.get("rev")),
-                context=scrub_log_context({"source": source, "thread": crash_payload["thread"]}),
+                context=self._scrub_obj(
+                    scrub_log_context({"source": source, "thread": safe_thread})
+                ),
                 breadcrumbs=breadcrumbs[-MAX_BREADCRUMBS:],
             )
             self._enqueue_entry(entry, urgent=True)
@@ -664,12 +857,12 @@ class ClientDiagnostics:
         ts = _utc_now_iso()
         state_snap = self._safe_state_snapshot()
         with self._lock:
-            breadcrumbs = list(self._breadcrumbs)
+            breadcrumbs = self._scrub_obj(list(self._breadcrumbs))
         entry = ClientLogEntryIn(
             ts=ts,
             level="INFO",
             logger="peerhost.client.diag",
-            message=redact_log_text(reason, allow_newlines=False, max_chars=2000),
+            message=self._scrub_text(reason, allow_newlines=False, max_chars=2000),
             session_id=self._session_id,
             request_id=self._opt_str(state_snap.get("request_id"), 64),
             state=self._opt_str(state_snap.get("state"), 32),
@@ -679,6 +872,55 @@ class ClientDiagnostics:
             breadcrumbs=breadcrumbs[-MAX_BREADCRUMBS:],
         )
         self._enqueue_entry(entry, urgent=True)
+
+    def _build_batch_payload(self, entries: list[ClientLogEntryIn]) -> ClientLogBatchRequest:
+        return ClientLogBatchRequest(
+            host_id=self._settings.host_id,
+            session_id=self._session_id,
+            client_version=self._client_version,
+            os_info=self._os_info,
+            python_version=self._python_version,
+            entries=entries,
+        )
+
+    def _serialized_batch_bytes(self, entries: list[ClientLogEntryIn]) -> int:
+        return len(
+            self._build_batch_payload(entries)
+            .model_dump_json(exclude_none=True)
+            .encode("utf-8")
+        )
+
+    def _trim_single_entry(
+        self,
+        entry: ClientLogEntryIn,
+        *,
+        max_batch_bytes: int,
+    ) -> ClientLogEntryIn | None:
+        """Progressively trim breadcrumbs/traceback/context/message to fit ``max_batch_bytes``."""
+        candidate = entry
+        if self._serialized_batch_bytes([candidate]) <= max_batch_bytes:
+            return candidate
+        if candidate.breadcrumbs:
+            candidate = candidate.model_copy(update={"breadcrumbs": []})
+            if self._serialized_batch_bytes([candidate]) <= max_batch_bytes:
+                return candidate
+        if candidate.traceback and len(candidate.traceback) > 1024:
+            candidate = candidate.model_copy(
+                update={"traceback": candidate.traceback[:1008] + "...[truncated]"}
+            )
+            if self._serialized_batch_bytes([candidate]) <= max_batch_bytes:
+                return candidate
+        if candidate.traceback is not None or candidate.context:
+            candidate = candidate.model_copy(update={"traceback": None, "context": {}})
+            if self._serialized_batch_bytes([candidate]) <= max_batch_bytes:
+                return candidate
+        if len(candidate.message) > 256:
+            candidate = candidate.model_copy(
+                update={"message": candidate.message[:240] + "...[truncated]"}
+            )
+            if self._serialized_batch_bytes([candidate]) <= max_batch_bytes:
+                return candidate
+        return None
 
     async def flush_once(self, *, force: bool = False) -> int:
         """Ship at most one bounded batch to Coordinator; returns accepted count."""
@@ -693,26 +935,117 @@ class ClientDiagnostics:
         async with self._flush_lock:
             if not force and time.monotonic() < self._next_attempt_mono:
                 return 0
-            batch_size = self._settings.remote_log_batch_size
-            with self._lock:
-                if not self._pending_remote:
-                    return 0
-                chunk = [
-                    self._pending_remote.popleft()
-                    for _ in range(min(batch_size, len(self._pending_remote)))
-                ]
-
-            payload = ClientLogBatchRequest(
-                host_id=self._settings.host_id,
-                session_id=self._session_id,
-                client_version=self._client_version,
-                os_info=self._os_info,
-                python_version=self._python_version,
-                entries=chunk,
+            batch_limit = self._settings.remote_log_batch_size
+            if self._next_batch_entry_cap is not None:
+                batch_limit = max(1, min(batch_limit, self._next_batch_entry_cap))
+            byte_budget = max(
+                4096,
+                min(self._max_remote_batch_bytes, self._adaptive_max_batch_bytes),
             )
+
+            chunk: list[ClientLogEntryIn] = []
+            dropped_unsendable = 0
+            with self._lock:
+                while self._pending_remote and not chunk:
+                    first = self._pending_remote.popleft()
+                    trimmed = self._trim_single_entry(first, max_batch_bytes=byte_budget)
+                    if trimmed is None:
+                        dropped_unsendable += 1
+                        self._dropped_remote += 1
+                        continue
+                    chunk.append(trimmed)
+
+                if chunk:
+                    current_bytes = self._serialized_batch_bytes(chunk)
+                    while len(chunk) < batch_limit and self._pending_remote:
+                        nxt = self._pending_remote[0]
+                        nxt_bytes = (
+                            len(nxt.model_dump_json(exclude_none=True).encode("utf-8")) + 1
+                        )
+                        if current_bytes + nxt_bytes > byte_budget:
+                            break
+                        if self._serialized_batch_bytes([*chunk, nxt]) > byte_budget:
+                            break
+                        chunk.append(self._pending_remote.popleft())
+                        current_bytes += nxt_bytes
+
+            if dropped_unsendable > 0:
+                shipper_logger.warning(
+                    "Dropped %d oversized client-log entry(ies) exceeding %d-byte batch budget.",
+                    dropped_unsendable,
+                    byte_budget,
+                    extra={"skip_remote_log": True},
+                )
+                await anyio.to_thread.run_sync(self._save_spool_snapshot)
+
+            if not chunk:
+                return 0
+
+            payload = self._build_batch_payload(chunk)
+            payload_bytes = len(payload.model_dump_json(exclude_none=True).encode("utf-8"))
             token = self._safe_token()
             try:
                 response = await self._ship_fn(payload, token)
+            except PayloadTooLargeError:
+                if len(chunk) > 1:
+                    half = max(1, len(chunk) // 2)
+                    self._next_batch_entry_cap = half
+                    self._adaptive_max_batch_bytes = max(
+                        4096,
+                        min(self._adaptive_max_batch_bytes, max(4096, payload_bytes // 2)),
+                    )
+                    self._requeue_front(chunk)
+                    self._next_attempt_mono = 0.0
+                    await anyio.to_thread.run_sync(self._save_spool_snapshot)
+                    shipper_logger.warning(
+                        "Remote client-log batch rejected (HTTP 413); splitting %d entries to %d.",
+                        len(chunk),
+                        half,
+                        extra={"skip_remote_log": True},
+                    )
+                    return 0
+
+                # Single entry rejected with HTTP 413: trim aggressively or drop to avoid HOL lock.
+                single = chunk[0]
+                trimmed_single = self._trim_single_entry(
+                    single,
+                    max_batch_bytes=max(1024, payload_bytes // 2),
+                )
+                if (
+                    trimmed_single is not None
+                    and self._serialized_batch_bytes([trimmed_single]) < payload_bytes
+                ):
+                    self._requeue_front([trimmed_single])
+                    self._next_attempt_mono = 0.0
+                    shipper_logger.warning(
+                        "Single client-log entry rejected (HTTP 413); trimmed and requeued.",
+                        extra={"skip_remote_log": True},
+                    )
+                else:
+                    with self._lock:
+                        self._dropped_remote += 1
+                    self._next_attempt_mono = 0.0
+                    shipper_logger.warning(
+                        "Dropping unsendable client-log entry after HTTP 413 (%d bytes).",
+                        payload_bytes,
+                        extra={"skip_remote_log": True},
+                    )
+                await anyio.to_thread.run_sync(self._save_spool_snapshot)
+                return 0
+            except IntegrityError as exc:
+                with self._lock:
+                    self._dropped_remote += len(chunk)
+                self._backoff_seconds = 0.0
+                self._next_attempt_mono = 0.0
+                await anyio.to_thread.run_sync(self._save_spool_snapshot)
+                shipper_logger.warning(
+                    "Dropping rejected client-log batch (%d entries) on HTTP %s: %s",
+                    len(chunk),
+                    exc.status_code or 400,
+                    exc,
+                    extra={"skip_remote_log": True},
+                )
+                return 0
             except RateLimitedError as exc:
                 self._requeue_front(chunk)
                 retry_wait = exc.retry_after if exc.retry_after is not None else 10.0
@@ -742,7 +1075,37 @@ class ClientDiagnostics:
                     extra={"skip_remote_log": True},
                 )
                 return 0
-            except (CoordinatorError, OSError, Exception) as exc:
+            except CoordinatorError as exc:
+                if exc.status_code in (400, 422):
+                    with self._lock:
+                        self._dropped_remote += len(chunk)
+                    self._backoff_seconds = 0.0
+                    self._next_attempt_mono = 0.0
+                    await anyio.to_thread.run_sync(self._save_spool_snapshot)
+                    shipper_logger.warning(
+                        "Dropping invalid client-log batch (%d entries) on HTTP %d: %s",
+                        len(chunk),
+                        exc.status_code,
+                        exc,
+                        extra={"skip_remote_log": True},
+                    )
+                    return 0
+                self._requeue_front(chunk)
+                self._backoff_seconds = (
+                    _BASE_BACKOFF_SECONDS
+                    if self._backoff_seconds <= 0.0
+                    else min(_MAX_BACKOFF_SECONDS, self._backoff_seconds * 2.0)
+                )
+                self._next_attempt_mono = time.monotonic() + self._backoff_seconds
+                await anyio.to_thread.run_sync(self._save_spool_snapshot)
+                shipper_logger.debug(
+                    "Remote client-log upload deferred (%s); spooled locally (backoff %.1fs).",
+                    type(exc).__name__,
+                    self._backoff_seconds,
+                    extra={"skip_remote_log": True},
+                )
+                return 0
+            except (OSError, Exception) as exc:
                 self._requeue_front(chunk)
                 self._backoff_seconds = (
                     _BASE_BACKOFF_SECONDS
@@ -762,6 +1125,7 @@ class ClientDiagnostics:
             # Upload succeeded! Reset backoff and sync/clean offline spool.
             self._backoff_seconds = 0.0
             self._next_attempt_mono = 0.0
+            self._next_batch_entry_cap = None
             await anyio.to_thread.run_sync(self._save_spool_snapshot)
             return int(response.accepted)
 
@@ -777,12 +1141,32 @@ class ClientDiagnostics:
         """Drain up to ``max_batches`` queued batches (used on ``diag upload`` and shutdown)."""
         total_sent = 0
         for _ in range(max(1, max_batches)):
-            if self.pending_remote_count == 0:
+            with self._lock:
+                before_pending = len(self._pending_remote)
+                before_head = self._pending_remote[0] if before_pending > 0 else None
+                before_dropped = self._dropped_remote
+            if before_pending == 0:
                 break
+            before_cap = self._next_batch_entry_cap
+            before_budget = self._adaptive_max_batch_bytes
             sent = await self.flush_once(force=force)
-            if sent <= 0:
-                break
-            total_sent += sent
+            if sent > 0:
+                total_sent += sent
+                continue
+            with self._lock:
+                after_pending = len(self._pending_remote)
+                after_head = self._pending_remote[0] if after_pending > 0 else None
+                after_dropped = self._dropped_remote
+            made_progress = (
+                after_pending != before_pending
+                or after_head is not before_head
+                or after_dropped != before_dropped
+                or self._next_batch_entry_cap != before_cap
+                or self._adaptive_max_batch_bytes != before_budget
+            )
+            if made_progress and self._next_attempt_mono <= time.monotonic():
+                continue
+            break
         return total_sent
 
     async def start(self) -> None:
@@ -836,8 +1220,9 @@ class ClientDiagnostics:
         """Synchronously restore exception hooks, persist remaining spool, and flush JSONL."""
         self._closed = True
         self.uninstall_exception_hooks()
-        with contextlib.suppress(Exception):
-            self._save_spool_snapshot()
+        if self._spool_loaded or self.pending_remote_count > 0:
+            with contextlib.suppress(Exception):
+                self._save_spool_snapshot()
         if self._local_writer is not None:
             writer = self._local_writer
             self._local_writer = None
@@ -853,23 +1238,28 @@ class ClientDiagnostics:
         filtered = {
             k: v for k, v in raw.items() if k not in _SECRET_SETTINGS_FIELDS
         }
-        return scrub_log_context(filtered, max_depth=3, max_keys=64, max_str_chars=256)
+        scrubbed: dict[str, Any] = self._scrub_obj(
+            scrub_log_context(filtered, max_depth=3, max_keys=64, max_str_chars=256)
+        )
+        return scrubbed
 
     def export_diagnostic_bundle(self, output_path: Path | None = None) -> Path:
         """Build a redacted ``.zip`` bundle containing summary, client JSONL, crashes & MC log."""
         if output_path is not None:
-            dest = output_path.expanduser().resolve()
+            anchored = _reject_symlinks_in_path(output_path)
+            dest = anchored.resolve()
         else:
             stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-            dest = self._settings.log_dir / f"peerhost-diag-{stamp}-{self._session_id}.zip"
+            raw_default = self._settings.log_dir / f"peerhost-diag-{stamp}-{self._session_id}.zip"
+            anchored = _reject_symlinks_in_path(raw_default)
+            dest = anchored.resolve()
 
-        if dest.parent.is_symlink() or dest.is_symlink():
-            raise OSError(f"Refusing to write diagnostic bundle through symlink: {dest}")
         dest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        _reject_symlinks_in_path(dest)
 
         state_snap = self._safe_state_snapshot()
         with self._lock:
-            breadcrumbs = list(self._breadcrumbs)
+            breadcrumbs = self._scrub_obj(list(self._breadcrumbs))
             pending_count = len(self._pending_remote)
             dropped_count = self._dropped_remote
 
@@ -880,7 +1270,7 @@ class ClientDiagnostics:
             "host_id": self._settings.host_id,
             "os_info": self._os_info,
             "python_version": self._python_version,
-            "state_snapshot": scrub_log_context(state_snap),
+            "state_snapshot": self._scrub_obj(scrub_log_context(state_snap)),
             "pending_remote_logs": pending_count,
             "dropped_remote_logs": dropped_count,
             "local_writer_error": self._local_writer_error,
@@ -888,64 +1278,100 @@ class ClientDiagnostics:
             "recent_breadcrumbs": breadcrumbs,
         }
 
-        tmp_path = dest.with_name(f".{dest.name}.{secrets.token_hex(4)}.tmp")
+        tmp_path = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.tmp")
+        tmp_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(tmp_path, tmp_flags, 0o600)
+        handle: Any = None
         try:
-            with zipfile.ZipFile(tmp_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-                zf.writestr(
-                    "summary.json",
-                    json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
-                )
-
-                # Include client.jsonl and rotated backups (client.jsonl.1 .. .5).
-                log_dir = self._settings.log_dir
-                for name in [
-                    "client.jsonl",
-                    *(f"client.jsonl.{i}" for i in range(1, 6)),
-                ]:
-                    candidate = log_dir / name
-                    data = _read_regular_file_tail_bytes(
-                        candidate, max_bytes=self._settings.log_file_max_bytes
-                    )
-                    if data is not None:
-                        zf.writestr(name, data)
-
-                # Include launcher.log if present alongside client logs.
-                launcher_log = log_dir / "launcher.log"
-                launcher_data = _read_regular_file_tail_bytes(
-                    launcher_log, max_bytes=MAX_LAUNCHER_LOG_BUNDLE_BYTES
-                )
-                if launcher_data is not None:
-                    zf.writestr("launcher.log", launcher_data)
-
-                # Include up to 10 newest crash reports.
-                if log_dir.is_dir() and not log_dir.is_symlink():
-                    try:
-                        crashes = sorted(
-                            (p for p in log_dir.glob("crash-*.json") if not p.is_symlink()),
-                            key=lambda p: p.stat().st_mtime_ns,
-                            reverse=True,
-                        )[:10]
-                    except OSError:
-                        crashes = []
-                    for crash_file in crashes:
-                        c_data = _read_regular_file_tail_bytes(crash_file, max_bytes=512 * 1024)
-                        if c_data is not None:
-                            zf.writestr(crash_file.name, c_data)
-
-                # Include redacted tail of Minecraft server latest.log if present.
-                mc_log = self._settings.watch_dir / "logs" / "latest.log"
-                mc_raw = _read_regular_file_tail_bytes(mc_log, max_bytes=MAX_MC_LATEST_LOG_BYTES)
-                if mc_raw is not None:
-                    mc_redacted = redact_log_text(
-                        mc_raw.decode("utf-8", errors="replace"),
-                        allow_newlines=True,
-                        max_chars=MAX_MC_LATEST_LOG_BYTES,
-                    )
-                    zf.writestr("minecraft_latest.log", mc_redacted.encode("utf-8"))
-
             if os.name == "posix":
                 with contextlib.suppress(OSError):
-                    os.chmod(tmp_path, 0o600)
+                    os.fchmod(fd, 0o600)
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            if handle is None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            unlink_quietly(tmp_path)
+            raise
+
+        try:
+            with handle:
+                with zipfile.ZipFile(handle, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    summary_json = self._scrub_configured_secrets(
+                        json.dumps(summary, ensure_ascii=False, indent=2) + "\n"
+                    )
+                    zf.writestr("summary.json", summary_json)
+
+                    # Include client.jsonl and rotated backups (client.jsonl.1 .. .5).
+                    log_dir = self._settings.log_dir
+                    for name in [
+                        "client.jsonl",
+                        *(f"client.jsonl.{i}" for i in range(1, 6)),
+                    ]:
+                        candidate = log_dir / name
+                        data = _read_regular_file_tail_bytes(
+                            candidate, max_bytes=self._settings.log_file_max_bytes
+                        )
+                        if data is not None:
+                            scrubbed_jsonl = self._scrub_configured_secrets(
+                                data.decode("utf-8", errors="replace")
+                            )
+                            zf.writestr(name, scrubbed_jsonl.encode("utf-8"))
+
+                    # Include redacted launcher.log if present alongside client logs.
+                    launcher_log = log_dir / "launcher.log"
+                    launcher_data = _read_regular_file_tail_bytes(
+                        launcher_log, max_bytes=MAX_LAUNCHER_LOG_BUNDLE_BYTES
+                    )
+                    if launcher_data is not None:
+                        launcher_redacted = self._scrub_text(
+                            launcher_data.decode("utf-8", errors="replace"),
+                            allow_newlines=True,
+                            max_chars=MAX_LAUNCHER_LOG_BUNDLE_BYTES,
+                        )
+                        zf.writestr("launcher.log", launcher_redacted.encode("utf-8"))
+
+                    # Include up to 10 newest crash reports.
+                    if log_dir.is_dir() and not log_dir.is_symlink():
+                        try:
+                            crashes = sorted(
+                                (p for p in log_dir.glob("crash-*.json") if not p.is_symlink()),
+                                key=lambda p: p.stat().st_mtime_ns,
+                                reverse=True,
+                            )[:10]
+                        except OSError:
+                            crashes = []
+                        for crash_file in crashes:
+                            c_data = _read_regular_file_tail_bytes(crash_file, max_bytes=512 * 1024)
+                            if c_data is not None:
+                                scrubbed_crash = self._scrub_configured_secrets(
+                                    c_data.decode("utf-8", errors="replace")
+                                )
+                                zf.writestr(crash_file.name, scrubbed_crash.encode("utf-8"))
+
+                    # Include redacted tail of Minecraft server latest.log if present.
+                    mc_log = self._settings.watch_dir / "logs" / "latest.log"
+                    mc_raw = _read_regular_file_tail_bytes(
+                        mc_log,
+                        max_bytes=MAX_MC_LATEST_LOG_BYTES,
+                    )
+                    if mc_raw is not None:
+                        mc_redacted = self._scrub_text(
+                            mc_raw.decode("utf-8", errors="replace"),
+                            allow_newlines=True,
+                            max_chars=MAX_MC_LATEST_LOG_BYTES,
+                        )
+                        zf.writestr("minecraft_latest.log", mc_redacted.encode("utf-8"))
+
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            _reject_symlinks_in_path(dest)
             os.replace(tmp_path, dest)
         except BaseException:
             unlink_quietly(tmp_path)
@@ -957,6 +1383,7 @@ class ClientDiagnostics:
 __all__ = [
     "MAX_BREADCRUMBS",
     "MAX_PENDING_REMOTE_ENTRIES",
+    "MAX_REMOTE_BATCH_BYTES",
     "MAX_SPOOL_BYTES",
     "SHIPPER_LOGGER_PREFIX",
     "ClientDiagnostics",

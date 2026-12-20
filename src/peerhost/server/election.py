@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -354,18 +354,49 @@ class StandbyElection:
                 self._pending_rtts[safe_id] = validated_rtt
                 self._trim_dict(self._pending_rtts)
 
-    def record_synced_rev(self, host_id: str, rev: int) -> None:
-        """Record a server-verified snapshot revision synced by ``host_id`` monotonically."""
+    def _trim_synced_revs_locked(self) -> None:
+        if len(self._synced_revs) <= _MAX_CACHED_AUX_ENTRIES:
+            return
+        # Prioritize evicting disconnected cache entries before any currently connected peer.
+        for key in list(self._synced_revs):
+            if len(self._synced_revs) <= _MAX_CACHED_AUX_ENTRIES:
+                return
+            if key not in self._peers:
+                self._synced_revs.pop(key, None)
+        self._trim_dict(self._synced_revs)
+
+    def is_tracked_peer(self, host_id: str) -> bool:
+        """Return ``True`` if ``host_id`` is currently registered in active election peers."""
+        if not isinstance(host_id, str) or not host_id:
+            return False
+        with self._lock:
+            return host_id in self._peers
+
+    def record_synced_rev(
+        self,
+        host_id: str,
+        rev: int,
+        *,
+        known_peer_ids: Collection[str] | None = None,
+    ) -> None:
+        """Record a server-verified snapshot revision synced by ``host_id`` monotonically.
+
+        To prevent cache eviction attacks via synthetic peer identifiers (CR-S-05),
+        only peers currently tracked in ``self._peers`` or explicitly listed in
+        ``known_peer_ids`` are inserted into ``_synced_revs``.
+        """
         safe_id = validate_safe_identifier(host_id, name="host_id")
         validated_rev = _validate_non_negative_int(rev, name="rev")
         with self._lock:
-            prev = self._synced_revs.get(safe_id, 0)
             peer = self._peers.get(safe_id)
+            if peer is None and (known_peer_ids is None or safe_id not in known_peer_ids):
+                return
+            prev = self._synced_revs.pop(safe_id, 0)
             if peer is not None and peer.last_synced_rev > prev:
                 prev = peer.last_synced_rev
             effective_rev = max(prev, validated_rev)
             self._synced_revs[safe_id] = effective_rev
-            self._trim_dict(self._synced_revs)
+            self._trim_synced_revs_locked()
             if peer is not None:
                 peer.last_synced_rev = effective_rev
 

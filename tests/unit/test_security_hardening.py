@@ -497,14 +497,23 @@ class TestTask1SplitBrainAndOnlineUuidBans:
             by_name = {e["name"]: e["uuid"] for e in ok_online.json()["entries"]}
             assert by_name["OnlineGriefer"] == online_uuid
 
-            # 3. Offline-now player resolved from usercache.json -> uses real UUIDv4!
-            ok_cached = client.post(
+            # 3. SRV-05: Host-writable usercache.json is NOT trusted for UUID resolution;
+            #    offline players require an explicit verified Mojang UUID (or allow_offline_uuid).
+            rejected_cached = client.post(
                 f"{ROUTE_ADMIN_API_PREFIX}/players/banned-players",
                 json={"name": "CachedGriefer", "reason": "grief"},
                 headers=hdr,
             )
-            assert ok_cached.status_code == 200, ok_cached.text
-            by_name = {e["name"]: e["uuid"] for e in ok_cached.json()["entries"]}
+            assert rejected_cached.status_code == 400, rejected_cached.text
+            assert rejected_cached.json()["code"] == "UUID_REQUIRED"
+
+            ok_explicit_uuid = client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/players/banned-players",
+                json={"name": "CachedGriefer", "uuid": cached_uuid, "reason": "grief"},
+                headers=hdr,
+            )
+            assert ok_explicit_uuid.status_code == 200, ok_explicit_uuid.text
+            by_name = {e["name"]: e["uuid"] for e in ok_explicit_uuid.json()["entries"]}
             assert by_name["CachedGriefer"] == cached_uuid
 
             # 4. Explicit allow_offline_uuid=True permits offline UUIDv3 fallback.

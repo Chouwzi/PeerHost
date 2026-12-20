@@ -19,12 +19,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import ipaddress
 import logging
 import os
 import re
 import shlex
 import shutil
+import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -32,8 +34,10 @@ from typing import Any
 
 import anyio
 
+from peerhost.shared.files import HASH_CHUNK_SIZE, is_valid_sha256, verify_sha256
 from peerhost.shared.paths import (
     executable_name,
+    has_symlink_component,
     resolve_within,
     sanitize_terminal_text,
     validate_console_command,
@@ -59,6 +63,7 @@ _MAX_LEGACY_COMMAND_LENGTH = 4096
 _MAX_LEGACY_COMMAND_TOKENS = 64
 _MAX_GC_THREADS = 128
 _JAVA_VERIFY_CACHE_MAX = 64
+MAX_SERVER_PROPERTIES_BYTES = 256 * 1024  # 256 KiB
 _SHELL_METACHAR_RE = re.compile(r"[;&|`$><(){}\x00-\x08\x0a-\x1f\x7f-\x9f]")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ALLOWED_JAVA_EXECUTABLES: frozenset[str] = frozenset({"java", "java.exe"})
@@ -419,9 +424,41 @@ async def verify_java_executable(
     return ok
 
 
+def _path_is_within_dir(candidate: Path, root: Path) -> bool:
+    """Return ``True`` if either the anchored or resolved ``candidate`` lies inside ``root``."""
+    try:
+        resolved_root = root.expanduser().resolve()
+    except (OSError, RuntimeError):
+        return False
+    anchored = Path(os.path.abspath(candidate.expanduser()))
+    if anchored == resolved_root or anchored.is_relative_to(resolved_root):
+        return True
+    try:
+        resolved_cand = anchored.resolve()
+    except (OSError, RuntimeError):
+        return True  # Fail closed if resolution fails.
+    return resolved_cand == resolved_root or resolved_cand.is_relative_to(resolved_root)
+
+
+def _has_symlink_along(base: Path, *segments: str) -> bool:
+    """Return ``True`` if ``base`` or any appended segment is a symlink."""
+    try:
+        if base.is_symlink():
+            return True
+        current = base
+        for seg in segments:
+            current = current / seg
+            if current.is_symlink():
+                return True
+    except OSError:
+        return True
+    return False
+
+
 async def resolve_java_executable(
     runtime_dir: Path,
     *,
+    world_dir: Path | None = None,
     verify: bool = True,
     log: logging.Logger | None = None,
 ) -> str:
@@ -431,14 +468,38 @@ async def resolve_java_executable(
     1. System ``java`` when ``<runtime_dir>/.use_system_java`` marker exists and works.
     2. Portable ``<runtime_dir>/java/bin/<java[.exe]>`` if present and executable.
     3. Fallback to system ``java`` on ``PATH``.
+
+    Rejects symlinked ``.use_system_java`` markers or ``runtime_dir/java/bin/*`` entries,
+    and refuses any executable resolving inside ``world_dir`` when provided.
     """
     active_log = log or _default_logger
     java_name = executable_name("java")
-    marker = runtime_dir / ".use_system_java"
-    portable = runtime_dir / "java" / "bin" / java_name
-    system_java = shutil.which(java_name) or shutil.which("java")
+    anchored_runtime = Path(os.path.abspath(runtime_dir.expanduser()))
+    marker = anchored_runtime / ".use_system_java"
+    portable = anchored_runtime / "java" / "bin" / java_name
 
-    if marker.is_file() and system_java:
+    system_java = shutil.which(java_name) or shutil.which("java")
+    if system_java and world_dir is not None and _path_is_within_dir(Path(system_java), world_dir):
+        active_log.warning(
+            "[GameServer] Refusing system Java executable located inside world_dir: %s",
+            system_java,
+        )
+        system_java = None
+
+    marker_valid = False
+    if _has_symlink_along(anchored_runtime, ".use_system_java"):
+        active_log.warning(
+            "[GameServer] Refusing symlinked .use_system_java marker under %s.",
+            anchored_runtime,
+        )
+    else:
+        try:
+            marker_st = os.lstat(marker)
+            marker_valid = stat.S_ISREG(marker_st.st_mode)
+        except OSError:
+            marker_valid = False
+
+    if marker_valid and system_java:
         if not verify or await verify_java_executable(system_java):
             active_log.info("[GameServer] Using system Java: %s", system_java)
             return system_java
@@ -446,12 +507,32 @@ async def resolve_java_executable(
             "[GameServer] .use_system_java exists but system Java verification failed."
         )
 
-    if portable.is_file():
-        portable_str = str(portable.resolve())
-        if not verify or await verify_java_executable(portable_str):
-            active_log.info("[GameServer] Using portable Java: %s", portable_str)
-            return portable_str
-        active_log.warning("[GameServer] Portable Java verification failed: %s", portable_str)
+    if _has_symlink_along(anchored_runtime, "java", "bin", java_name):
+        active_log.warning(
+            "[GameServer] Refusing symlinked portable Java runtime path under %s.",
+            anchored_runtime,
+        )
+    else:
+        portable_regular = False
+        try:
+            portable_st = os.lstat(portable)
+            portable_regular = stat.S_ISREG(portable_st.st_mode)
+        except OSError:
+            portable_regular = False
+        if portable_regular:
+            if world_dir is not None and _path_is_within_dir(portable, world_dir):
+                active_log.warning(
+                    "[GameServer] Refusing portable Java located inside world_dir: %s",
+                    portable,
+                )
+            else:
+                portable_str = str(portable.resolve())
+                if not verify or await verify_java_executable(portable_str):
+                    active_log.info("[GameServer] Using portable Java: %s", portable_str)
+                    return portable_str
+                active_log.warning(
+                    "[GameServer] Portable Java verification failed: %s", portable_str
+                )
 
     if system_java and (not verify or await verify_java_executable(system_java)):
         active_log.info("[GameServer] Falling back to system Java: %s", system_java)
@@ -460,6 +541,74 @@ async def resolve_java_executable(
     raise FileNotFoundError(
         f"No working Java executable found (checked {portable} and system PATH)."
     )
+
+
+def verify_server_jar_sha256(
+    world_dir: Path,
+    jar_rel: str,
+    expected_sha256: str,
+) -> None:
+    """Verify ``world_dir / jar_rel`` matches ``expected_sha256`` without following symlinks."""
+    normalized_expected = expected_sha256.strip().lower()
+    if not is_valid_sha256(normalized_expected):
+        raise CommandValidationError("Configured server_jar_sha256 is not a valid SHA-256 digest.")
+    try:
+        jar_path = resolve_within(world_dir, jar_rel, reject_symlinks=True)
+    except ValueError as exc:
+        raise CommandValidationError(f"Unsafe server_jar path {jar_rel!r}: {exc}") from exc
+    if has_symlink_component(world_dir, jar_rel):
+        raise CommandValidationError(f"Refusing symlinked server_jar path: {jar_rel!r}.")
+
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
+    try:
+        fd = os.open(jar_path, flags)
+    except OSError as exc:
+        raise CommandValidationError(
+            f"Unable to open server_jar '{jar_rel}' for SHA-256 verification: {exc}"
+        ) from exc
+
+    transferred = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CommandValidationError(f"Refusing non-regular server_jar: {jar_rel!r}.")
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        handle = os.fdopen(fd, "rb")
+        transferred = True
+    finally:
+        if not transferred:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    hasher = hashlib.sha256()
+    try:
+        with handle:
+            while True:
+                chunk = handle.read(HASH_CHUNK_SIZE)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+    except OSError as exc:
+        raise CommandValidationError(
+            f"Failed reading server_jar '{jar_rel}' for SHA-256 verification: {exc}"
+        ) from exc
+
+    actual_sha256 = hasher.hexdigest()
+    if not verify_sha256(actual_sha256, normalized_expected):
+        raise CommandValidationError(
+            f"Refusing to start Minecraft server: SHA-256 mismatch for '{jar_rel}' "
+            f"(expected {normalized_expected}, got {actual_sha256})."
+        )
+
+
+def _extract_jar_from_argv(cmd_args: Sequence[str]) -> str | None:
+    """Return the JAR argument immediately following ``'-jar'`` in ``cmd_args``."""
+    for idx, arg in enumerate(cmd_args):
+        if arg == "-jar" and idx + 1 < len(cmd_args):
+            return cmd_args[idx + 1]
+    return None
 
 
 async def _wait_saved_or_exit(
@@ -497,11 +646,206 @@ async def _wait_saved_or_exit(
         raise
 
 
+_JAVA_PROPS_WS: frozenset[str] = frozenset({" ", "\t", "\f"})
+_JAVA_PROPS_DELIMS: frozenset[str] = frozenset({"=", ":", " ", "\t", "\f"})
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
+
+
+def _split_physical_lines(text: str) -> list[str]:
+    """Split lines strictly on ``\\r\\n``, ``\\n``, or ``\\r`` (preserving ``\\f`` as data)."""
+    lines: list[str] = []
+    start = 0
+    idx = 0
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "\n":
+            lines.append(text[start:idx])
+            idx += 1
+            start = idx
+        elif ch == "\r":
+            lines.append(text[start:idx])
+            if idx + 1 < length and text[idx + 1] == "\n":
+                idx += 2
+            else:
+                idx += 1
+            start = idx
+        else:
+            idx += 1
+    if start < length:
+        lines.append(text[start:])
+    return lines
+
+
+def _lstrip_java_ws(text: str) -> str:
+    idx = 0
+    length = len(text)
+    while idx < length and text[idx] in _JAVA_PROPS_WS:
+        idx += 1
+    return text[idx:]
+
+
+def _has_odd_trailing_backslashes(text: str) -> bool:
+    count = 0
+    idx = len(text) - 1
+    while idx >= 0 and text[idx] == "\\":
+        count += 1
+        idx -= 1
+    return (count % 2) == 1
+
+
+def _unescape_java_properties_segment(raw: str) -> str:
+    """Decode Java ``Properties.loadConvert`` escapes (including strict ``\\uXXXX``)."""
+    out: list[str] = []
+    idx = 0
+    length = len(raw)
+    while idx < length:
+        ch = raw[idx]
+        if ch != "\\":
+            out.append(ch)
+            idx += 1
+            continue
+        idx += 1
+        if idx >= length:
+            break
+        esc = raw[idx]
+        idx += 1
+        if esc == "t":
+            out.append("\t")
+        elif esc == "r":
+            out.append("\r")
+        elif esc == "n":
+            out.append("\n")
+        elif esc == "f":
+            out.append("\f")
+        elif esc == "u":
+            hex_part = raw[idx : idx + 4]
+            if len(hex_part) != 4 or any(c not in _HEX_DIGITS for c in hex_part):
+                raise ValueError("Malformed \\uXXXX escape in Java .properties file.")
+            out.append(chr(int(hex_part, 16)))
+            idx += 4
+        else:
+            out.append(esc)
+    return "".join(out)
+
+
+def parse_java_properties_text(raw_text: str) -> dict[str, str]:
+    """Parse Java ``java.util.Properties.load()`` syntax with exact case-sensitive keys."""
+    props: dict[str, str] = {}
+    logical_lines: list[str] = []
+    current_parts: list[str] = []
+    continuing = False
+
+    for phys in _split_physical_lines(raw_text):
+        stripped = _lstrip_java_ws(phys)
+        if not continuing:
+            if not stripped or stripped[0] in ("#", "!"):
+                continue
+            segment = stripped
+        else:
+            segment = stripped
+
+        if _has_odd_trailing_backslashes(segment):
+            current_parts.append(segment[:-1])
+            continuing = True
+        else:
+            current_parts.append(segment)
+            logical_lines.append("".join(current_parts))
+            current_parts.clear()
+            continuing = False
+
+    if continuing and current_parts:
+        logical_lines.append("".join(current_parts))
+
+    for line in logical_lines:
+        if not line:
+            continue
+        pos = 0
+        length = len(line)
+        preceding_bs = False
+        while pos < length:
+            ch = line[pos]
+            if preceding_bs:
+                preceding_bs = False
+                pos += 1
+                continue
+            if ch == "\\":
+                preceding_bs = True
+                pos += 1
+                continue
+            if ch in _JAVA_PROPS_DELIMS:
+                break
+            pos += 1
+
+        raw_key = line[:pos]
+        while pos < length and line[pos] in _JAVA_PROPS_WS:
+            pos += 1
+        if pos < length and line[pos] in ("=", ":"):
+            pos += 1
+            while pos < length and line[pos] in _JAVA_PROPS_WS:
+                pos += 1
+        raw_val = line[pos:]
+
+        key = _unescape_java_properties_segment(raw_key)
+        val = _unescape_java_properties_segment(raw_val)
+        props[key] = val
+
+    return props
+
+
+def parse_java_properties_file(
+    path: Path,
+    *,
+    max_bytes: int = MAX_SERVER_PROPERTIES_BYTES,
+) -> dict[str, str]:
+    """Safely open and parse a Java ``.properties`` file with ``O_NOFOLLOW | O_NONBLOCK``.
+
+    Enforces regular-file (`S_ISREG`) and strict size (`<= max_bytes`, default 256 KiB)
+    bounds and preserves exact case-sensitive keys matching ``java.util.Properties.load()``.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked .properties file: {path}")
+
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
+    fd = os.open(path, flags)
+    transferred = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular .properties file: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f".properties file exceeds maximum allowed size ({st.st_size} > {max_bytes} bytes)."
+            )
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        handle = os.fdopen(fd, "rb")
+        transferred = True
+    finally:
+        if not transferred:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    with handle:
+        raw_bytes = handle.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError(f".properties file exceeds maximum allowed size ({max_bytes} bytes).")
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raw_text = raw_bytes.decode("latin-1")
+    return parse_java_properties_text(raw_text)
+
+
 def _is_loopback_bind_host(raw_ip: str) -> bool:
     """Return ``True`` when ``server-ip`` restricts Minecraft to loopback interfaces."""
-    cleaned = raw_ip.strip().lower()
-    if not cleaned:
+    if not raw_ip or raw_ip != raw_ip.strip():
         return False
+    cleaned = raw_ip.lower()
     if cleaned == "localhost":
         return True
     if cleaned.startswith("[") and cleaned.endswith("]"):
@@ -523,7 +867,8 @@ def validate_server_properties_for_proxy(
     When Gate/Velocity proxy forwarding is active, the backend Minecraft server runs
     with ``online-mode=false``. Leaving ``server-ip`` empty (``0.0.0.0``) or bound to
     a LAN/WAN interface lets any attacker bypass the proxy and join with any OP UUID
-    (NV-03).
+    (NV-03). Uses Java ``Properties.load()``-compliant case-sensitive parsing and treats
+    any ``online-mode`` value other than ``"true"`` as offline mode.
     """
     if not proxy_enabled or allow_non_loopback:
         return
@@ -532,36 +877,23 @@ def validate_server_properties_for_proxy(
         raise CommandValidationError(
             "Refusing symlinked server.properties inside world_dir."
         )
-    if not props_path.is_file():
-        return
-
-    online_mode = "true"
-    server_ip = ""
     try:
-        raw_text = props_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        raise CommandValidationError(f"Unable to read server.properties: {exc}") from exc
-
-    for raw_line in raw_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith(("#", "!")):
-            continue
-        if "=" in stripped:
-            key, val = stripped.split("=", 1)
-        elif ":" in stripped:
-            key, val = stripped.split(":", 1)
-        else:
-            continue
-        key_norm = key.strip().lower()
-        val_norm = val.strip()
-        if key_norm == "online-mode":
-            online_mode = val_norm.lower()
-        elif key_norm == "server-ip":
-            server_ip = val_norm
-
-    if online_mode == "false" and not _is_loopback_bind_host(server_ip):
+        props = parse_java_properties_file(props_path)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
         raise CommandValidationError(
-            "Refusing to start Minecraft backend with online-mode=false and non-loopback "
+            f"Unable to safely parse server.properties: {exc}"
+        ) from exc
+
+    online_mode_raw = props.get("online-mode", "true")
+    online_mode = online_mode_raw.lower()
+    server_ip = props.get("server-ip", "")
+
+    if online_mode != "true" and not _is_loopback_bind_host(server_ip):
+        raise CommandValidationError(
+            "Refusing to start Minecraft backend with non-online-mode "
+            f"(online-mode={online_mode_raw!r}) and non-loopback "
             f"server-ip={server_ip!r} while proxy_enabled=True (NV-03). Set "
             "server-ip=127.0.0.1 in server.properties (or explicitly set "
             "allow_non_loopback_proxy_backend=True to override)."
@@ -579,6 +911,7 @@ class GameServerManager:
         process_tracker: ProcessTracker | None = None,
         allow_legacy_start_command: bool = False,
         allow_non_loopback_proxy_backend: bool = False,
+        server_jar_sha256: str | None = None,
         on_log_line: Callable[[str, bool], None] | None = None,
         on_stdout_line: Callable[[str], None] | None = None,
         on_ready: Callable[[], None] | None = None,
@@ -591,6 +924,18 @@ class GameServerManager:
         self._process_tracker = process_tracker
         self._allow_legacy_start_command = allow_legacy_start_command
         self._allow_non_loopback_proxy_backend = bool(allow_non_loopback_proxy_backend)
+        if server_jar_sha256 is None:
+            self._server_jar_sha256: str | None = None
+        else:
+            cleaned_pin = server_jar_sha256.strip().lower()
+            if not cleaned_pin:
+                self._server_jar_sha256 = None
+            elif not is_valid_sha256(cleaned_pin):
+                raise ValueError(
+                    "server_jar_sha256 must be a 64-character hexadecimal SHA-256 digest."
+                )
+            else:
+                self._server_jar_sha256 = cleaned_pin
         self._on_log_line = on_log_line
         self._on_stdout_line = on_stdout_line
         self._on_ready = on_ready
@@ -648,7 +993,11 @@ class GameServerManager:
         java_exe = (
             java_executable
             if java_executable is not None
-            else await resolve_java_executable(self._runtime_dir, log=self._log)
+            else await resolve_java_executable(
+                self._runtime_dir,
+                world_dir=self._world_dir,
+                log=self._log,
+            )
         )
         cmd_args = build_java_command(
             config,
@@ -658,6 +1007,16 @@ class GameServerManager:
             extra_jvm_flags=extra_jvm_flags,
             world_override=world_override,
         )
+        if self._server_jar_sha256 is not None:
+            jar_rel = _extract_jar_from_argv(cmd_args)
+            if jar_rel is None:
+                raise CommandValidationError("Unable to identify server JAR for SHA-256 pinning.")
+            await anyio.to_thread.run_sync(
+                verify_server_jar_sha256,
+                self._world_dir,
+                jar_rel,
+                self._server_jar_sha256,
+            )
         self._last_config = config
 
         kwargs: dict[str, Any] = {}
@@ -859,14 +1218,18 @@ class GameServerManager:
 
 
 __all__ = [
+    "MAX_SERVER_PROPERTIES_BYTES",
     "CommandValidationError",
     "GameServerManager",
     "build_java_command",
     "clear_java_verify_cache",
     "is_allowed_jvm_flag",
+    "parse_java_properties_file",
+    "parse_java_properties_text",
     "resolve_java_executable",
     "validate_memory_spec",
     "validate_server_jar",
     "validate_server_properties_for_proxy",
     "verify_java_executable",
+    "verify_server_jar_sha256",
 ]

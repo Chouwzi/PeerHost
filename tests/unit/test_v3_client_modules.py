@@ -2672,6 +2672,13 @@ class TestDifferentialReviewClientModuleFixes:
             clock=lambda: now_auth[0],
         )
         now_auth[0] = 55.0
+        # CLI-19: Unsolicited reauth_ok without pending send_reauth + session_token is ignored.
+        await auth_client.handle_server_message(json.dumps({"type": "reauth_ok", "epoch": 3}))
+        assert auth_client._session_authenticated is False
+
+        # Solicited reauth_ok (pending send_reauth with active session_token) marks authenticated.
+        auth_client._session_token = "tok"
+        auth_client._reauth_pending = True
         await auth_client.handle_server_message(json.dumps({"type": "reauth_ok", "epoch": 3}))
         assert auth_client._session_authenticated is True
         assert auth_client._last_server_activity_mono == 55.0

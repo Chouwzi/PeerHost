@@ -19,6 +19,8 @@ import json
 import logging
 import os
 import threading
+import weakref
+from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -212,12 +214,18 @@ class SessionStore:
         self._heartbeat_interval = heartbeat_interval
         self._lock_timeout = lock_timeout
         self._clock = clock if clock is not None else _utc_now
-        self._async_lock = asyncio.Lock()
+        self._loop_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+        self._loop_locks_guard = threading.Lock()
+        self._op_lock = threading.Lock()
         self._timer_lock = threading.Lock()
         self._maintenance_lock = threading.Lock()
         self._maintenance_count: int = 0
         self._maintenance_reason: str = ""
         self._lock_file_chmod_done = False
+        self._expired_lock = threading.Lock()
+        self._pending_expired: deque[tuple[str | None, int]] = deque(maxlen=128)
 
     @property
     def is_maintenance_active(self) -> bool:
@@ -304,15 +312,25 @@ class SessionStore:
             self._heartbeat_interval = next_hb
             self._lock_timeout = next_lt
 
+    def _get_async_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._loop_locks_guard:
+            lock = self._loop_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._loop_locks[loop] = lock
+            return lock
+
     async def _run_locked(self, fn: Callable[[], _T]) -> _T:
-        async with self._async_lock:
+        async with self._get_async_lock():
             return await anyio.to_thread.run_sync(self._with_file_lock, fn)
 
     def _with_file_lock(self, fn: Callable[[], _T]) -> _T:
-        ensure_mode = not self._lock_file_chmod_done
-        with _exclusive_file_lock(self._lock_file, ensure_mode=ensure_mode):
-            self._lock_file_chmod_done = True
-            return fn()
+        with self._op_lock:
+            ensure_mode = not self._lock_file_chmod_done
+            with _exclusive_file_lock(self._lock_file, ensure_mode=ensure_mode):
+                self._lock_file_chmod_done = True
+                return fn()
 
     def _read_record_locked(self) -> dict[str, Any] | None:
         try:
@@ -338,9 +356,15 @@ class SessionStore:
         if record is None:
             return None, False
         if _is_record_expired(record, now):
+            prev_host: str | None = None
+            raw_host = record.get("host")
+            if isinstance(raw_host, dict) and isinstance(raw_host.get("host_id"), str):
+                prev_host = raw_host["host_id"]
             preserved_epoch = _extract_record_epoch(record)
             unlocked = _unlocked_record(host_epoch=preserved_epoch)
             self._write_record_locked(unlocked)
+            with self._expired_lock:
+                self._pending_expired.append((prev_host, preserved_epoch))
             return unlocked, True
         return record, False
 
@@ -818,6 +842,96 @@ class SessionStore:
 
         await self._run_locked(_op)
 
+    async def force_release_checked(
+        self,
+        reason: str = "admin",
+        *,
+        expected_epoch: int | None = None,
+        expected_host_id: str | None = None,
+        reserve_for_host_id: str | None = None,
+        reserve_ttl_seconds: float = 30.0,
+    ) -> tuple[bool, int]:
+        """Forcefully unlock an active Lease Lock, returning ``(released, current_epoch)``.
+
+        When ``expected_epoch`` matches and the lock is already unlocked/expired
+        (e.g., expired right before handoff release) and ``reserve_for_host_id`` is
+        supplied, atomically writes the handoff reservation and returns
+        ``(True, current_epoch)``. If another host owns the lock or
+        ``current_epoch != expected_epoch``, returns ``(False, current_epoch)``
+        without mutating persisted state.
+        """
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        safe_reserve = (
+            validate_safe_identifier(reserve_for_host_id, name="reserve_for_host_id")
+            if reserve_for_host_id is not None
+            else None
+        )
+        safe_reason = sanitize_terminal_text(str(reason), allow_newlines=False)[:128] or "admin"
+
+        def _op() -> tuple[bool, int]:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            record, was_expired = self._reset_if_expired_locked(record, now)
+            current_epoch = _extract_record_epoch(record)
+            if expected_epoch is not None and current_epoch != expected_epoch:
+                return False, current_epoch
+            until_iso = (
+                (now + timedelta(seconds=max(1.0, reserve_ttl_seconds))).isoformat()
+                if safe_reserve is not None
+                else None
+            )
+            if record is not None and record.get("is_locked"):
+                host = record.get("host")
+                prev_host = host.get("host_id") if isinstance(host, dict) else None
+                if expected_host_id is not None and prev_host != expected_host_id:
+                    return False, current_epoch
+                logger.info(
+                    "Force-releasing session lock (host=%r, epoch=%d, reason=%r).",
+                    prev_host,
+                    current_epoch,
+                    safe_reason,
+                )
+                self._write_record_locked(
+                    _unlocked_record(
+                        host_epoch=current_epoch,
+                        reserved_host_id=safe_reserve,
+                        reserved_until=until_iso,
+                    )
+                )
+                return True, current_epoch
+            if safe_reserve is not None:
+                if record is not None:
+                    existing_reserved = record.get("reserved_host_id")
+                    existing_until = _parse_utc(record.get("reserved_until"))
+                    if (
+                        isinstance(existing_reserved, str)
+                        and existing_reserved
+                        and existing_until is not None
+                        and now < existing_until
+                        and existing_reserved != safe_reserve
+                    ):
+                        return False, current_epoch
+                logger.info(
+                    "Reserving unlocked session for handoff target %r (epoch=%d, reason=%r).",
+                    safe_reserve,
+                    current_epoch,
+                    safe_reason,
+                )
+                self._write_record_locked(
+                    _unlocked_record(
+                        host_epoch=current_epoch,
+                        reserved_host_id=safe_reserve,
+                        reserved_until=until_iso,
+                    )
+                )
+                return True, current_epoch
+            if was_expired or expected_host_id is None:
+                return True, current_epoch
+            return False, current_epoch
+
+        return await self._run_locked(_op)
+
     async def force_release(
         self,
         reason: str = "admin",
@@ -834,48 +948,14 @@ class SessionStore:
         When ``reserve_for_host_id`` is supplied, atomically sets the handoff
         reservation in the same lock hold so no peer can snipe the unlocked window.
         """
-        if expected_epoch is not None:
-            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
-        safe_reserve = (
-            validate_safe_identifier(reserve_for_host_id, name="reserve_for_host_id")
-            if reserve_for_host_id is not None
-            else None
+        _, current_epoch = await self.force_release_checked(
+            reason,
+            expected_epoch=expected_epoch,
+            expected_host_id=expected_host_id,
+            reserve_for_host_id=reserve_for_host_id,
+            reserve_ttl_seconds=reserve_ttl_seconds,
         )
-        safe_reason = sanitize_terminal_text(str(reason), allow_newlines=False)[:128] or "admin"
-
-        def _op() -> int:
-            now = self._clock().astimezone(UTC)
-            record = self._read_record_locked()
-            record, _ = self._reset_if_expired_locked(record, now)
-            current_epoch = _extract_record_epoch(record)
-            if expected_epoch is not None and current_epoch != expected_epoch:
-                return current_epoch
-            if record is not None and record.get("is_locked"):
-                host = record.get("host")
-                prev_host = host.get("host_id") if isinstance(host, dict) else None
-                if expected_host_id is not None and prev_host != expected_host_id:
-                    return current_epoch
-                logger.info(
-                    "Force-releasing session lock (host=%r, epoch=%d, reason=%r).",
-                    prev_host,
-                    current_epoch,
-                    safe_reason,
-                )
-                until_iso = (
-                    (now + timedelta(seconds=max(1.0, reserve_ttl_seconds))).isoformat()
-                    if safe_reserve is not None
-                    else None
-                )
-                self._write_record_locked(
-                    _unlocked_record(
-                        host_epoch=current_epoch,
-                        reserved_host_id=safe_reserve,
-                        reserved_until=until_iso,
-                    )
-                )
-            return current_epoch
-
-        return await self._run_locked(_op)
+        return current_epoch
 
     async def force_release_and_bump_epoch(
         self,
@@ -1003,22 +1083,46 @@ class SessionStore:
 
         return await self._run_locked(_op)
 
+    async def drain_expired_sessions(self) -> list[tuple[str | None, int]]:
+        """Sweep any expired lock on disk and drain all queued ``(host_id, epoch)`` expiries."""
+        if not self._session_file.exists():
+            with self._expired_lock:
+                drained = list(self._pending_expired)
+                self._pending_expired.clear()
+                return drained
+
+        def _op() -> list[tuple[str | None, int]]:
+            now = self._clock().astimezone(UTC)
+            record = self._read_record_locked()
+            self._reset_if_expired_locked(record, now)
+            with self._expired_lock:
+                drained = list(self._pending_expired)
+                self._pending_expired.clear()
+                return drained
+
+        return await self._run_locked(_op)
+
     async def sweep_expired_detail(self) -> tuple[bool, str | None, int]:
         """Atomically reset an expired lock and return ``(expired, prev_host_id, epoch)``."""
         if not self._session_file.exists():
+            with self._expired_lock:
+                if self._pending_expired:
+                    latest_host, latest_epoch = self._pending_expired[-1]
+                    self._pending_expired.clear()
+                    return True, latest_host, latest_epoch
             return False, None, 0
 
         def _op() -> tuple[bool, str | None, int]:
             now = self._clock().astimezone(UTC)
             record = self._read_record_locked()
-            prev_host: str | None = None
-            if isinstance(record, dict) and record.get("is_locked"):
-                raw_host = record.get("host")
-                if isinstance(raw_host, dict) and isinstance(raw_host.get("host_id"), str):
-                    prev_host = raw_host["host_id"]
             updated, expired = self._reset_if_expired_locked(record, now)
+            with self._expired_lock:
+                if self._pending_expired:
+                    latest_host, latest_epoch = self._pending_expired[-1]
+                    self._pending_expired.clear()
+                    return True, latest_host, latest_epoch
             epoch = _extract_record_epoch(updated)
-            return expired, (prev_host if expired else None), epoch
+            return expired, None, epoch
 
         return await self._run_locked(_op)
 

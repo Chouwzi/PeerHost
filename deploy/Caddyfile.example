@@ -13,11 +13,19 @@
 mc.example.com {
     header Strict-Transport-Security "max-age=31536000; includeSubDomains"
     encode zstd gzip
-    reverse_proxy 127.0.0.1:8000 {
-        flush_interval -1
-        transport http {
-            read_timeout 0
-            write_timeout 0
+    handle /internal/* {
+        respond 404
+    }
+    handle /internal {
+        respond 404
+    }
+    handle {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
         }
     }
 }

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
 import shlex
 from collections.abc import Mapping
@@ -94,6 +96,26 @@ class RenderedSetup:
     velocity_secret_path: Path | None = None
 
 
+_FRPS_HOOK_SECRET_DOMAIN: bytes = b"peerhost-frps-hook-secret-v1"
+
+
+def _derive_frps_hook_secret(secrets: GeneratedSecrets) -> str:
+    """Return an explicit or deterministically derived 64-hex ``PEERHOST_FRPS_HOOK_SECRET``.
+
+    Derives strictly from the VPS-only ``secrets.secret_key`` (never client-distributed
+    ``secrets.frps_token``) so no compromised Host client can compute the secret offline.
+    """
+    explicit = getattr(secrets, "frps_hook_secret", "")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    key_material = secrets.secret_key
+    return hmac.new(
+        key_material.encode("utf-8"),
+        _FRPS_HOOK_SECRET_DOMAIN,
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def build_env_map(plan: SetupPlan, secrets: GeneratedSecrets) -> dict[str, str]:
     """Build the canonical ``PEERHOST_*`` environment dictionary for ``deploy/.env``."""
     env: dict[str, str] = {
@@ -114,6 +136,7 @@ def build_env_map(plan: SetupPlan, secrets: GeneratedSecrets) -> dict[str, str]:
         "PEERHOST_GAME_HOSTNAME": plan.game_hostname,
         "PEERHOST_SLOT_PORT_START": str(DEFAULT_SLOT_START),
         "PEERHOST_SLOT_PORT_COUNT": str(DEFAULT_SLOT_COUNT),
+        "PEERHOST_FRPS_HOOK_SECRET": _derive_frps_hook_secret(secrets),
         "PEERHOST_UID": str(plan.target_uid),
         "PEERHOST_GID": str(plan.target_gid),
     }
@@ -315,11 +338,19 @@ def render_caddyfile(plan: SetupPlan) -> str:
         f"{plan.public_api_host} {{\n"
         '    header Strict-Transport-Security "max-age=31536000; includeSubDomains"\n'
         "    encode zstd gzip\n"
-        f"    reverse_proxy 127.0.0.1:{plan.coordinator_port} {{\n"
-        "        flush_interval -1\n"
-        "        transport http {\n"
-        "            read_timeout 0\n"
-        "            write_timeout 0\n"
+        "    handle /internal/* {\n"
+        "        respond 404\n"
+        "    }\n"
+        "    handle /internal {\n"
+        "        respond 404\n"
+        "    }\n"
+        "    handle {\n"
+        f"        reverse_proxy 127.0.0.1:{plan.coordinator_port} {{\n"
+        "            flush_interval -1\n"
+        "            transport http {\n"
+        "                read_timeout 0\n"
+        "                write_timeout 0\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"

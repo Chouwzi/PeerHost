@@ -17,7 +17,8 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import AsyncIterable, Awaitable, Callable
+import time
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -42,6 +43,9 @@ from peerhost.shared.protocol import ManifestFileEntry, WorldManifestResponse
 _TEMP_FILE_PREFIX: str = ".ph-"
 _TEMP_FILE_SUFFIX: str = ".tmp"
 _WRITE_BUFFER_BYTES: int = 256 * 1024  # 256 KiB coalesced write buffer
+DEFAULT_UPLOAD_ACQUIRE_TIMEOUT_SECONDS: float = 5.0
+DEFAULT_UPLOAD_MAX_DURATION_SECONDS: float = 300.0
+_LEASE_CHECK_INTERVAL_SECONDS: float = 5.0
 
 _TreeSignature = tuple[tuple[str, int, int, int, int, bool], ...]
 CommitGuard = Callable[[Callable[[], Any]], Awaitable[Any]]
@@ -77,11 +81,32 @@ class PathConflictError(WorldStoreError):
 
 
 class UploadTimeoutError(WorldStoreError):
-    """Raised when an upload stream stalls past ``upload_chunk_timeout_seconds``."""
+    """Raised when an upload stream stalls past idle or total duration timeouts."""
+
+
+class WorldUploadBusyError(WorldStoreError):
+    """Raised when an upload cannot acquire an upload concurrency slot before timeout."""
 
 
 class StorageQuotaExceededError(WorldStoreError):
     """Raised when committing an upload would exceed configured aggregate world quotas."""
+
+
+def _validate_optional_positive_timeout(value: float | None, *, name: str) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be a positive finite number or None.")
+    return float(value)
+
+
+async def _next_async_chunk(iterator: AsyncIterator[bytes]) -> bytes:
+    return await iterator.__anext__()
 
 
 def _is_temp_upload_name(filename: str) -> bool:
@@ -320,6 +345,10 @@ class WorldStore:
         chunks: AsyncIterable[bytes],
         *,
         commit_guard: CommitGuard | None = None,
+        acquire_timeout_seconds: float | None = DEFAULT_UPLOAD_ACQUIRE_TIMEOUT_SECONDS,
+        max_duration_seconds: float | None = DEFAULT_UPLOAD_MAX_DURATION_SECONDS,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        pre_commit_hook: Callable[[Path, int], Awaitable[None]] | None = None,
     ) -> Path:
         """Stream an uploaded file to a sibling temp file, verify SHA-256, and replace atomically.
 
@@ -335,6 +364,13 @@ class WorldStore:
                 "Invalid X-File-Hash header; expected 64-char SHA-256 hex."
             )
 
+        eff_acquire_timeout = _validate_optional_positive_timeout(
+            acquire_timeout_seconds, name="acquire_timeout_seconds"
+        )
+        eff_max_duration = _validate_optional_positive_timeout(
+            max_duration_seconds, name="max_duration_seconds"
+        )
+
         try:
             normalized = normalize_rel_path(relative_path)
         except PathTraversalError as exc:
@@ -346,7 +382,125 @@ class WorldStore:
 
         target = self._resolve_upload_target(normalized)
 
-        async with self._upload_semaphore:
+        if eff_acquire_timeout is not None:
+            try:
+                await asyncio.wait_for(
+                    self._upload_semaphore.acquire(),
+                    timeout=eff_acquire_timeout,
+                )
+            except TimeoutError as exc:
+                raise WorldUploadBusyError(
+                    "Too many concurrent world uploads in progress; please retry."
+                ) from exc
+        else:
+            await self._upload_semaphore.acquire()
+
+        try:
+            started_at = time.monotonic()
+            deadline: float | None = (
+                (started_at + eff_max_duration) if eff_max_duration is not None else None
+            )
+            last_lease_check = started_at
+            lease_interval = max(0.01, float(_LEASE_CHECK_INTERVAL_SECONDS))
+
+            def _check_deadline() -> None:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise UploadTimeoutError("Upload exceeded maximum total duration.")
+
+            async def _maybe_check_lease(*, force: bool = False) -> None:
+                nonlocal last_lease_check
+                if lease_check is None:
+                    return
+                now = time.monotonic()
+                if force or (now - last_lease_check) >= lease_interval:
+                    await lease_check()
+                    last_lease_check = time.monotonic()
+
+            async def _read_next_chunk(iterator: AsyncIterator[bytes]) -> bytes:
+                nonlocal last_lease_check
+                _check_deadline()
+                now = time.monotonic()
+                chunk_deadline = (
+                    (now + self._upload_chunk_timeout_seconds)
+                    if self._upload_chunk_timeout_seconds is not None
+                    else None
+                )
+                if lease_check is None:
+                    timeout: float | None = None
+                    timeout_is_total = False
+                    if deadline is not None:
+                        rem_total = deadline - now
+                        if rem_total <= 0:
+                            raise UploadTimeoutError("Upload exceeded maximum total duration.")
+                        timeout = rem_total
+                        timeout_is_total = True
+                    if self._upload_chunk_timeout_seconds is not None and (
+                        timeout is None or self._upload_chunk_timeout_seconds < timeout
+                    ):
+                        timeout = self._upload_chunk_timeout_seconds
+                        timeout_is_total = False
+                    try:
+                        if timeout is not None:
+                            with anyio.fail_after(timeout):
+                                return await iterator.__anext__()
+                        return await iterator.__anext__()
+                    except TimeoutError as exc:
+                        if timeout_is_total or (
+                            deadline is not None and time.monotonic() >= deadline
+                        ):
+                            raise UploadTimeoutError(
+                                "Upload exceeded maximum total duration."
+                            ) from exc
+                        raise UploadTimeoutError(
+                            "Upload timed out waiting for chunk data."
+                        ) from exc
+
+                chunk_task: asyncio.Task[bytes] = asyncio.create_task(_next_async_chunk(iterator))
+                try:
+                    while not chunk_task.done():
+                        cur = time.monotonic()
+                        wait_candidates: list[tuple[float, str]] = []
+                        if deadline is not None:
+                            rem_total = deadline - cur
+                            if rem_total <= 0:
+                                raise UploadTimeoutError("Upload exceeded maximum total duration.")
+                            wait_candidates.append((rem_total, "total"))
+                        if chunk_deadline is not None:
+                            rem_chunk = chunk_deadline - cur
+                            if rem_chunk <= 0:
+                                raise UploadTimeoutError(
+                                    "Upload timed out waiting for chunk data."
+                                )
+                            wait_candidates.append((rem_chunk, "chunk"))
+                        rem_lease = (last_lease_check + lease_interval) - cur
+                        if rem_lease <= 0:
+                            await lease_check()
+                            last_lease_check = time.monotonic()
+                            continue
+                        wait_candidates.append((rem_lease, "lease"))
+
+                        wait_s, reason_key = min(wait_candidates, key=lambda item: item[0])
+                        done, _ = await asyncio.wait({chunk_task}, timeout=wait_s)
+                        if done:
+                            break
+                        if reason_key == "lease":
+                            await lease_check()
+                            last_lease_check = time.monotonic()
+                        elif reason_key == "total":
+                            raise UploadTimeoutError("Upload exceeded maximum total duration.")
+                        else:
+                            raise UploadTimeoutError("Upload timed out waiting for chunk data.")
+                    return chunk_task.result()
+                except BaseException:
+                    if not chunk_task.done():
+                        chunk_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await chunk_task
+                    else:
+                        with contextlib.suppress(BaseException):
+                            chunk_task.exception()
+                    raise
+
             raw_fd: int | None = None
             tmp_path: Path | None = None
             handle: BinaryIO | None = None
@@ -370,18 +524,12 @@ class WorldStore:
                 iterator = chunks.__aiter__()
                 while True:
                     try:
-                        if self._upload_chunk_timeout_seconds is not None:
-                            with anyio.fail_after(self._upload_chunk_timeout_seconds):
-                                chunk = await iterator.__anext__()
-                        else:
-                            chunk = await iterator.__anext__()
+                        chunk = await _read_next_chunk(iterator)
                     except StopAsyncIteration:
                         break
-                    except TimeoutError as exc:
-                        raise UploadTimeoutError(
-                            "Upload timed out waiting for chunk data."
-                        ) from exc
 
+                    await _maybe_check_lease()
+                    _check_deadline()
                     if not chunk:
                         continue
                     chunk_len = len(chunk)
@@ -411,6 +559,7 @@ class WorldStore:
                         await anyio.to_thread.run_sync(
                             _write_and_hash, stream_handle, hasher, batch
                         )
+                        await _maybe_check_lease()
 
                 if pending:
                     batch = bytes(pending)
@@ -418,6 +567,9 @@ class WorldStore:
                     await anyio.to_thread.run_sync(
                         _write_and_hash, stream_handle, hasher, batch
                     )
+
+                await _maybe_check_lease(force=True)
+                _check_deadline()
 
                 # Verify SHA-256 BEFORE invoking os.fsync() so mismatched uploads
                 # avoid wasted synchronous disk flushes.
@@ -429,6 +581,9 @@ class WorldStore:
 
                 await anyio.to_thread.run_sync(self._flush_and_close, stream_handle)
                 handle = None
+
+                if pre_commit_hook is not None:
+                    await pre_commit_hook(created_tmp, total_bytes)
 
                 def _commit() -> Path:
                     with self._quota_lock:
@@ -475,6 +630,8 @@ class WorldStore:
                 if reserved_bytes > 0:
                     with self._quota_lock:
                         self._inflight_bytes = max(0, self._inflight_bytes - reserved_bytes)
+        finally:
+            self._upload_semaphore.release()
 
         return target
 
@@ -824,6 +981,8 @@ class WorldStore:
 
 __all__ = [
     "CommitGuard",
+    "DEFAULT_UPLOAD_ACQUIRE_TIMEOUT_SECONDS",
+    "DEFAULT_UPLOAD_MAX_DURATION_SECONDS",
     "IntegrityMismatchError",
     "InvalidWorldPathError",
     "PathConflictError",
@@ -834,4 +993,5 @@ __all__ = [
     "WorldFileNotFoundError",
     "WorldStore",
     "WorldStoreError",
+    "WorldUploadBusyError",
 ]

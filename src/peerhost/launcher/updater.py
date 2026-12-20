@@ -9,6 +9,7 @@ digest of the **downloaded bytes** before calling ``os.replace``.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -28,11 +29,12 @@ from typing import Any
 import requests
 from pydantic import ValidationError
 
-from peerhost.launcher.config import LauncherConfig
+from peerhost.launcher.config import LauncherConfig, decode_ed25519_public_key_bytes
 from peerhost.launcher.runtime import (
     HttpGetter,
     _close_quietly,
     _lookup_header_ci,
+    _new_hardened_session,
     _parse_content_length,
 )
 from peerhost.shared.files import (
@@ -50,6 +52,7 @@ from peerhost.shared.paths import (
     resolve_within,
     validate_java_version,
 )
+from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY
 from peerhost.shared.process import sanitized_subprocess_env
 from peerhost.shared.protocol import (
     ROUTE_CLIENT_FILES,
@@ -63,6 +66,9 @@ from peerhost.shared.protocol import (
 logger = logging.getLogger(__name__)
 
 MANIFEST_SIGNATURE_HEADER: str = "X-Manifest-Signature"
+_ALLOWED_CLIENT_DIST_ROOT_FILES: frozenset[str] = frozenset({"client.py", "requirements.txt"})
+_ALLOWED_CLIENT_DIST_PREFIXES: tuple[str, ...] = ("peerhost/",)
+_URLSAFE_B64_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 DEFAULT_MAX_CLIENT_FILE_BYTES: int = 32 * 1024 * 1024  # 32 MiB
 DEFAULT_MAX_MANIFEST_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_MAX_MANIFEST_ENTRIES: int = 10_000
@@ -290,6 +296,7 @@ def validate_requirements_file(
     req_file: Path,
     *,
     max_bytes: int | None = None,
+    require_hashes: bool = False,
 ) -> bool:
     """Validate every logical line of ``req_file`` before invoking ``pip install -r``.
 
@@ -302,7 +309,8 @@ def validate_requirements_file(
     ``--hash=sha256:<64hex>``), PEP-263 encoding declarations on lines 1-2,
     URLs/schemes (``://``), direct references (``@``), VCS prefixes (``git+``,
     ``hg+``, ``svn+``, ``bzr+``), path separators (``/``, ``\\``),
-    archive/wheel filenames, and mixed hashed/unhashed files.
+    archive/wheel filenames, and mixed hashed/unhashed files. When
+    ``require_hashes=True``, fails closed if any entry omits ``--hash=sha256:...``.
 
     Returns ``True`` when every requirement entry carries ``--hash=sha256:...``
     (caller must pass ``--require-hashes``), and ``False`` when all entries are
@@ -458,8 +466,94 @@ def validate_requirements_file(
             "Requirements file mixes hashed and unhashed entries; "
             "either hash every entry with --hash=sha256:... or omit hashes on all entries."
         )
+    if unhashed_count > 0:
+        if require_hashes:
+            raise UpdateError(
+                f"Requirements file {req_file} contains unhashed entries, but require_pip_hashes "
+                "is enabled; every package must carry --hash=sha256:..."
+            )
+        logger.warning(
+            "SECURITY WARNING: Installing unhashed pip requirements from %s. "
+            "Pin --hash=sha256:... entries and set require_pip_hashes=true for supply-chain "
+            "integrity.",
+            req_file,
+        )
 
     return hashed_count > 0
+
+
+def is_allowed_client_dist_path(rel_path: str) -> bool:
+    """Return ``True`` iff ``rel_path`` passes ``DistributionPolicy`` and client path allowlist."""
+    try:
+        normalized = normalize_rel_path(rel_path)
+    except PathTraversalError:
+        return False
+    if not DEFAULT_DISTRIBUTION_POLICY.should_include(normalized):
+        return False
+    folded = normalized.casefold()
+    if folded in _ALLOWED_CLIENT_DIST_ROOT_FILES:
+        return True
+    return any(folded.startswith(prefix) for prefix in _ALLOWED_CLIENT_DIST_PREFIXES)
+
+
+def _decode_ed25519_signature(signature: str) -> bytes | None:
+    cleaned = signature.strip()
+    if not cleaned:
+        return None
+    if cleaned.lower().startswith("ed25519:"):
+        cleaned = cleaned[8:].strip()
+    if not cleaned:
+        return None
+    if len(cleaned) == 128:
+        try:
+            raw_hex = bytes.fromhex(cleaned)
+        except ValueError:
+            raw_hex = b""
+        if len(raw_hex) == 64:
+            return raw_hex
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    try:
+        raw_std = base64.b64decode(padded.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raw_std = b""
+    if len(raw_std) == 64:
+        return raw_std
+    if _URLSAFE_B64_RE.fullmatch(padded) is not None:
+        try:
+            raw_url = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            raw_url = b""
+        if len(raw_url) == 64:
+            return raw_url
+    return None
+
+
+def build_ed25519_manifest_verifier(public_key: str) -> ManifestVerifier:
+    """Build a :data:`ManifestVerifier` validating Ed25519 signatures over raw manifest bytes."""
+    raw_pub = decode_ed25519_public_key_bytes(public_key)
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:
+        raise ManifestSignatureError(
+            "Ed25519 manifest verification requires the 'cryptography' package."
+        ) from exc
+
+    key_obj = Ed25519PublicKey.from_public_bytes(raw_pub)
+
+    def _verify(payload: bytes, signature: str | None) -> bool:
+        if not isinstance(signature, str) or not signature.strip():
+            return False
+        sig_bytes = _decode_ed25519_signature(signature)
+        if sig_bytes is None:
+            return False
+        try:
+            key_obj.verify(sig_bytes, payload)
+        except InvalidSignature:
+            return False
+        return True
+
+    return _verify
 
 
 def verify_launcher_source(
@@ -507,8 +601,8 @@ class ClientUpdater:
     ) -> None:
         self._config = config
         self._owns_session = session is None
-        self._session: HttpGetter = requests.Session() if session is None else session
-        self._manifest_verifier = manifest_verifier
+        self._session: HttpGetter = _new_hardened_session() if session is None else session
+        self._manifest_verifier: ManifestVerifier | None = manifest_verifier
         self._sleep = sleep
 
     @property
@@ -608,10 +702,27 @@ class ClientUpdater:
         except requests.RequestException as exc:
             raise UpdateError(f"Failed to download client manifest from {url}: {exc}") from exc
 
-        if self._manifest_verifier is not None:
+        active_verifier = self._manifest_verifier
+        if active_verifier is None and self._config.manifest_public_key is not None:
+            active_verifier = build_ed25519_manifest_verifier(self._config.manifest_public_key)
+            self._manifest_verifier = active_verifier
+
+        if active_verifier is not None:
             signature = _lookup_header_ci(headers, MANIFEST_SIGNATURE_HEADER)
-            if not self._manifest_verifier(raw_bytes, signature):
+            if not active_verifier(raw_bytes, signature):
                 raise ManifestSignatureError("Client manifest signature verification failed.")
+        elif self._config.require_signed_manifest:
+            raise ManifestSignatureError(
+                "Client manifest signature verification is required "
+                "(require_signed_manifest=True), but no manifest_public_key or "
+                "manifest_verifier is configured."
+            )
+        else:
+            logger.warning(
+                "SECURITY WARNING: Client manifest signature verification is disabled "
+                "(manifest_public_key is not configured). Configure manifest_public_key and "
+                "require_signed_manifest=true to verify manifest authenticity."
+            )
 
         try:
             manifest = ClientManifestResponse.model_validate_json(raw_bytes)
@@ -630,6 +741,11 @@ class ClientUpdater:
             # Strict containment + in-tree symlink rejection prevent traversal & overwrites.
             resolve_within(resolved_client, entry.path, reject_symlinks=True)
             normalized_path = normalize_rel_path(entry.path)
+            if not is_allowed_client_dist_path(normalized_path):
+                raise PathTraversalError(
+                    f"Manifest entry {normalized_path!r} is disallowed by client "
+                    "distribution policy."
+                )
             if not is_valid_sha256(entry.hash):
                 raise IntegrityError(
                     f"Manifest entry {normalized_path!r} has an invalid SHA-256 digest."
@@ -664,6 +780,11 @@ class ClientUpdater:
         for entry in active_manifest.files:
             normalized_path = normalize_rel_path(entry.path)
             target = resolve_within(resolved_client, normalized_path, reject_symlinks=True)
+            if not is_allowed_client_dist_path(normalized_path):
+                raise PathTraversalError(
+                    f"Manifest entry {normalized_path!r} is disallowed by client "
+                    "distribution policy."
+                )
             if not is_valid_sha256(entry.hash):
                 raise IntegrityError(
                     f"Manifest entry {normalized_path!r} has an invalid SHA-256 digest."
@@ -702,6 +823,10 @@ class ClientUpdater:
         resolved_client = self._ensure_safe_client_dir()
         normalized_path = normalize_rel_path(entry.path)
         target = resolve_within(resolved_client, normalized_path, reject_symlinks=True)
+        if not is_allowed_client_dist_path(normalized_path):
+            raise PathTraversalError(
+                f"Manifest entry {normalized_path!r} is disallowed by client distribution policy."
+            )
         if not is_valid_sha256(entry.hash):
             raise IntegrityError(f"Manifest entry {entry.path!r} has an invalid SHA-256 digest.")
         if entry.size is not None:
@@ -846,6 +971,7 @@ def install_requirements(
     *,
     timeout: float = 600.0,
     runner: Callable[..., Any] | None = None,
+    require_hashes: bool = False,
 ) -> bool:
     """Validate and install client dependencies from ``req_file`` with safe ``pip`` flags.
 
@@ -859,7 +985,7 @@ def install_requirements(
     if not req_file.is_file():
         return False
 
-    use_require_hashes = validate_requirements_file(req_file)
+    use_require_hashes = validate_requirements_file(req_file, require_hashes=require_hashes)
     cmd = [
         str(python_exe),
         "-m",
@@ -899,7 +1025,9 @@ __all__ = [
     "UpdateError",
     "UpdatePlan",
     "UpdateResult",
+    "build_ed25519_manifest_verifier",
     "install_requirements",
+    "is_allowed_client_dist_path",
     "validate_requirements_file",
     "verify_launcher_source",
 ]

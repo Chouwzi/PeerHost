@@ -31,6 +31,7 @@ from rich.progress import (
 from rich.text import Text
 from rich.theme import Theme
 
+from peerhost.shared.logging_utils import redact_log_text
 from peerhost.shared.paths import sanitize_terminal_text
 
 PEERHOST_THEME = Theme(
@@ -59,7 +60,11 @@ class PeerHostRichHandler(RichHandler):
     """Rich logging handler applying readable tinted styles to warnings and errors."""
 
     def render_message(self, record: logging.LogRecord, message: str) -> ConsoleRenderable:
-        safe_message = sanitize_terminal_text(message, allow_newlines=False)
+        safe_message = redact_log_text(
+            sanitize_terminal_text(message, allow_newlines=False),
+            allow_newlines=False,
+            max_chars=0,
+        )
         rendered = super().render_message(record, safe_message)
         if isinstance(rendered, Text):
             if record.levelno >= logging.ERROR:

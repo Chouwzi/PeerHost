@@ -22,6 +22,10 @@ DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS: tuple[str, ...] = (
     "world_nether/*",
     "world_the_end/*",
     "*/level.dat",
+    "*/level.dat_old",
+    "*/session.lock",
+    "*/uid.dat",
+    "*/icon.png",
     "*/region/*",
     "*/entities/*",
     "*/poi/*",
@@ -34,6 +38,47 @@ DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS: tuple[str, ...] = (
     "*/dimensions/*",
     "usercache.json",
     "usernamecache.json",
+)
+
+_STRICT_WORLD_ROOT_FILES: frozenset[str] = frozenset({"usercache.json", "usernamecache.json"})
+_STRICT_DEFAULT_WORLD_ROOTS: frozenset[str] = frozenset({"world", "world_nether", "world_the_end"})
+_STRICT_RESERVED_NON_WORLD_ROOTS: frozenset[str] = frozenset(
+    {
+        "plugins",
+        "mods",
+        "config",
+        "configs",
+        "scripts",
+        "kubejs",
+        "datapacks",
+        "logs",
+        "crash-reports",
+        "backups",
+        "cache",
+        "libraries",
+        "versions",
+        "bundler",
+        "meta",
+        "runtime",
+        ".git",
+    }
+)
+_STRICT_ALLOWED_WORLD_FILES: frozenset[str] = frozenset(
+    {"level.dat", "level.dat_old", "session.lock", "uid.dat", "icon.png"}
+)
+_STRICT_ALLOWED_WORLD_SUBDIRS: frozenset[str] = frozenset(
+    {
+        "region",
+        "entities",
+        "poi",
+        "playerdata",
+        "advancements",
+        "stats",
+        "data",
+        "dim-1",
+        "dim1",
+        "dimensions",
+    }
 )
 
 DEFAULT_RESTRICTED_PATTERNS: tuple[str, ...] = (
@@ -244,6 +289,9 @@ DEFAULT_HOST_CREDENTIAL_PATTERNS: tuple[str, ...] = (
     "velocity-forwarding.secret",
     "CONNECT_GUIDE.txt",
     "client-onboarding/*",
+    ".session_token",
+    "processes.json",
+    "pending_logs.jsonl",
 )
 
 # Native executables, OS scripts, and non-JAR Java bytecode disallowed even for
@@ -303,6 +351,7 @@ DEFAULT_DIST_EXCLUDED_FILES: tuple[str, ...] = (
     ".env.*",
     ".session_token",
     "processes.json",
+    "pending_logs.jsonl",
     ".DS_Store",
     "desktop.ini",
     "Thumbs.db",
@@ -396,8 +445,8 @@ def _matches_folded(
 _ADMIN_BLOCKED_COMPILED: tuple[tuple[str, ...], tuple[str, ...]] = _compile_folded_patterns(
     _ADMIN_BLOCKED_EXECUTABLES_FOLDED
 )
-_STRICT_WORLD_ALLOWLIST_COMPILED: tuple[tuple[str, ...], tuple[str, ...]] = (
-    _compile_folded_patterns(DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS)
+_DEFAULT_STRICT_WORLD_PATTERNS_FOLDED: tuple[str, ...] = tuple(
+    p.casefold() for p in DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS
 )
 
 
@@ -405,6 +454,73 @@ def _prepare(rel_path: str) -> tuple[str, list[str]]:
     normalized = normalize_rel_path(rel_path)
     folded = normalized.casefold()
     return folded, folded.split("/")
+
+
+def _matches_anchored_strict_pattern(parts: list[str], folded_pattern: str) -> bool:
+    """Match case-folded path segments against an anchored pattern without prepending ``*/``."""
+    pat_parts = [seg for seg in folded_pattern.strip("/").split("/") if seg]
+    if not pat_parts:
+        return False
+    first_pat = pat_parts[0]
+    first_is_wildcard = any(ch in first_pat for ch in ("*", "?", "["))
+    if first_is_wildcard and parts[0] in _STRICT_RESERVED_NON_WORLD_ROOTS:
+        return False
+    if "datapacks" in parts and "datapacks" not in pat_parts:
+        return False
+    if pat_parts[-1] in ("*", "**"):
+        prefix = pat_parts[:-1]
+        if len(parts) < len(prefix) + 1:
+            return False
+        return all(
+            fnmatch.fnmatchcase(seg, pat_seg)
+            for seg, pat_seg in zip(parts[: len(prefix)], prefix, strict=True)
+        )
+    if len(parts) != len(pat_parts):
+        return False
+    return all(
+        fnmatch.fnmatchcase(seg, pat_seg) for seg, pat_seg in zip(parts, pat_parts, strict=True)
+    )
+
+
+def _matches_strict_world_allowlist(
+    rel_path: str,
+    *,
+    patterns: tuple[str, ...] | None = None,
+) -> bool:
+    """Segment-aware anchored matcher for ``strict_world_allowlist`` upload enforcement.
+
+    Allows exact root ``usercache.json`` / ``usernamecache.json``, default world roots
+    (``world``, ``world_nether``, ``world_the_end`` outside ``datapacks/``), and
+    single-top-level non-reserved world roots containing standard Minecraft world files
+    or subdirectories, plus any explicitly configured anchored custom patterns.
+    """
+    try:
+        _, parts = _prepare(rel_path)
+    except PathTraversalError:
+        return False
+
+    active_patterns = (
+        _DEFAULT_STRICT_WORLD_PATTERNS_FOLDED
+        if patterns is None
+        else tuple(p.casefold() for p in patterns)
+    )
+
+    if active_patterns == _DEFAULT_STRICT_WORLD_PATTERNS_FOLDED:
+        if len(parts) == 1:
+            return parts[0] in _STRICT_WORLD_ROOT_FILES
+        world_root = parts[0]
+        if world_root in _STRICT_RESERVED_NON_WORLD_ROOTS:
+            return False
+        rest = parts[1:]
+        if "datapacks" in rest:
+            return False
+        if world_root in _STRICT_DEFAULT_WORLD_ROOTS:
+            return True
+        if len(rest) == 1:
+            return rest[0] in _STRICT_ALLOWED_WORLD_FILES
+        return rest[0] in _STRICT_ALLOWED_WORLD_SUBDIRS
+
+    return any(_matches_anchored_strict_pattern(parts, pat) for pat in active_patterns)
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,6 +533,7 @@ class SyncPolicy:
     user_safe: tuple[str, ...] = DEFAULT_USER_SAFE_PATTERNS
     host_credentials: tuple[str, ...] = DEFAULT_HOST_CREDENTIAL_PATTERNS
     policy_profile: PolicyProfile = "balanced"
+    strict_world_allowlist: tuple[str, ...] = DEFAULT_STRICT_WORLD_ALLOWLIST_PATTERNS
     _restricted_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
         init=False, repr=False, compare=False
     )
@@ -432,6 +549,7 @@ class SyncPolicy:
     _host_credentials_folded: tuple[tuple[str, ...], tuple[str, ...]] = field(
         init=False, repr=False, compare=False
     )
+    _strict_world_allowlist_folded: tuple[str, ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.policy_profile not in _VALID_POLICY_PROFILES:
@@ -446,17 +564,26 @@ class SyncPolicy:
         host_credentials = _dedupe_patterns(
             self.host_credentials, field_name="host_credentials"
         )
+        strict_world_allowlist = _dedupe_patterns(
+            self.strict_world_allowlist, field_name="strict_world_allowlist"
+        )
         object.__setattr__(self, "restricted", restricted)
         object.__setattr__(self, "readonly", readonly)
         object.__setattr__(self, "ignored", ignored)
         object.__setattr__(self, "user_safe", user_safe)
         object.__setattr__(self, "host_credentials", host_credentials)
+        object.__setattr__(self, "strict_world_allowlist", strict_world_allowlist)
         object.__setattr__(self, "_restricted_folded", _compile_folded_patterns(restricted))
         object.__setattr__(self, "_readonly_folded", _compile_folded_patterns(readonly))
         object.__setattr__(self, "_ignored_folded", _compile_folded_patterns(ignored))
         object.__setattr__(self, "_user_safe_folded", _compile_folded_patterns(user_safe))
         object.__setattr__(
             self, "_host_credentials_folded", _compile_folded_patterns(host_credentials)
+        )
+        object.__setattr__(
+            self,
+            "_strict_world_allowlist_folded",
+            tuple(p.casefold() for p in strict_world_allowlist),
         )
 
     def with_extra_restricted(self, patterns: Iterable[str]) -> SyncPolicy:
@@ -477,6 +604,7 @@ class SyncPolicy:
             user_safe=self.user_safe,
             host_credentials=self.host_credentials,
             policy_profile=self.policy_profile,
+            strict_world_allowlist=self.strict_world_allowlist,
         )
 
     def with_profile(self, profile: PolicyProfile) -> SyncPolicy:
@@ -490,6 +618,7 @@ class SyncPolicy:
             user_safe=self.user_safe,
             host_credentials=self.host_credentials,
             policy_profile=profile,
+            strict_world_allowlist=self.strict_world_allowlist,
         )
 
     def is_meta(self, rel_path: str) -> bool:
@@ -546,14 +675,19 @@ class SyncPolicy:
             return False, f"File '{normalized}' is read-only and cannot be uploaded by client."
         if _matches_folded(folded, basename, self._ignored_folded):
             return False, f"File '{normalized}' is ignored by server policy."
-        if self.policy_profile == "strict_world_allowlist" and not _matches_folded(
-            folded, basename, _STRICT_WORLD_ALLOWLIST_COMPILED
+        if self.policy_profile == "strict_world_allowlist" and not _matches_strict_world_allowlist(
+            normalized,
+            patterns=self._strict_world_allowlist_folded,
         ):
             return (
                 False,
                 f"File '{normalized}' is outside strict_world_allowlist upload policy.",
             )
         return True, None
+
+    def is_server_managed(self, rel_path: str) -> bool:
+        """Return ``True`` when ``rel_path`` is manifest-included but not Host-uploadable."""
+        return self.should_include_in_manifest(rel_path) and not self.can_upload(rel_path)[0]
 
     def can_admin_access(self, rel_path: str) -> tuple[bool, str | None]:
         """Return ``(allowed, rejection_reason)`` for an Admin Console reading/listing ``rel_path``.
@@ -653,10 +787,11 @@ class SyncPolicy:
     def from_server_config(cls, config: Mapping[str, Any] | Any) -> SyncPolicy:
         """Build a :class:`SyncPolicy` from a mapping or config model.
 
-        Accepts a dict or ``WorldSyncConfigResponse``-like object and falls back to
-        module defaults for any omitted or ``None`` pattern list while always
-        preserving host credential exclusions. When ``server_jar`` is explicitly
-        present and non-empty, appends it to ``restricted``.
+        Accepts a dict or ``WorldSyncConfigResponse``-like object and ALWAYS unions
+        server-supplied ``restricted``, ``readonly``, ``ignored``, and ``user_safe``
+        lists with mandatory client floor defaults so a Coordinator sending ``[]``
+        can never weaken client protections or host credential exclusions. When
+        ``server_jar`` is explicitly present and non-empty, appends it to ``restricted``.
         """
 
         def _extract(field_name: str, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -667,7 +802,8 @@ class SyncPolicy:
             )
             if raw is None:
                 return default
-            return _dedupe_patterns(raw, field_name=field_name)
+            server_patterns = _dedupe_patterns(raw, field_name=field_name)
+            return _dedupe_patterns((*default, *server_patterns), field_name=field_name)
 
         restricted = _extract("restricted", DEFAULT_RESTRICTED_PATTERNS)
         raw_server_jar = (
@@ -754,6 +890,10 @@ class DistributionPolicy:
     def is_allowed(self, rel_path: str) -> bool:
         """Return ``True`` if ``rel_path`` may be published and served in Client Distribution."""
         return not self.is_excluded(rel_path)
+
+    def should_include(self, rel_path: str) -> bool:
+        """Alias for :meth:`is_allowed`."""
+        return self.is_allowed(rel_path)
 
 
 DEFAULT_SYNC_POLICY: SyncPolicy = SyncPolicy()

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import functools
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -27,6 +29,8 @@ from peerhost.shared.paths import (
     resolve_within,
 )
 
+logger = logging.getLogger(__name__)
+
 HASH_CHUNK_SIZE: int = 65536  # 64 KiB
 DEFAULT_MAX_ZIP_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_ZIP_FILES: int = 10_000
@@ -38,6 +42,35 @@ _POSIX_TYPE_MASK = 0o170000
 _POSIX_SYMLINK_TYPE = 0o120000
 _ALLOWED_POSIX_TYPES = frozenset({0, stat.S_IFREG, stat.S_IFDIR})
 _SQLITE_PRAGMA_MODE = 0o600
+_WIN_SDDL_REVISION_1: int = 1
+_WIN_SE_FILE_OBJECT: int = 1
+_WIN_DACL_SECURITY_INFORMATION: int = 0x00000004
+_WIN_PROTECTED_DACL_SECURITY_INFORMATION: int = 0x80000000
+_WIN_PRIVATE_FILE_SDDL: str = "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+_WIN_PRIVATE_DIR_SDDL: str = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+
+def _open_regular_readonly(path: Path) -> Any:
+    """Open ``path`` read-only without following symlinks or blocking on FIFOs/devices."""
+    if path.is_symlink():
+        raise OSError(f"Refusing to open symlink: {path}")
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | nonblock_flag
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(os.fspath(path), flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"Refusing to read non-regular file: {path}")
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
 
 
 def sha256_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
@@ -45,7 +78,7 @@ def sha256_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
     if chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer.")
     hasher = hashlib.sha256()
-    with path.open("rb") as handle:
+    with _open_regular_readonly(path) as handle:
         while chunk := handle.read(chunk_size):
             hasher.update(chunk)
     return hasher.hexdigest()
@@ -130,7 +163,7 @@ def blake3_file(path: Path, chunk_size: int = HASH_CHUNK_SIZE) -> str:
             "Install it via the server/client dependencies ('pip install blake3')."
         ) from exc
     hasher = blake3.blake3()
-    with path.open("rb") as handle:
+    with _open_regular_readonly(path) as handle:
         while chunk := handle.read(chunk_size):
             hasher.update(chunk)
     return hasher.hexdigest()
@@ -261,12 +294,94 @@ def unlink_quietly(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def _apply_private_windows_acl(path: Path, is_dir: bool = False) -> None:
+    """Apply a best-effort owner-only NTFS DACL on Windows; no-op on POSIX."""
+    if os.name != "nt":
+        return
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return
+
+    sddl = _WIN_PRIVATE_DIR_SDDL if is_dir else _WIN_PRIVATE_FILE_SDDL
+    sd = ctypes.c_void_p()
+    kernel32: Any = None
+    try:
+        advapi32: Any = win_dll("advapi32", use_last_error=True)
+        kernel32 = win_dll("kernel32", use_last_error=True)
+
+        convert_sd = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        convert_sd.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_void_p,
+        ]
+        convert_sd.restype = ctypes.c_int
+
+        get_dacl = advapi32.GetSecurityDescriptorDacl
+        get_dacl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        get_dacl.restype = ctypes.c_int
+
+        set_named_sec = advapi32.SetNamedSecurityInfoW
+        set_named_sec.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        set_named_sec.restype = ctypes.c_uint32
+
+        local_free = kernel32.LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free.restype = ctypes.c_void_p
+
+        if not convert_sd(sddl, _WIN_SDDL_REVISION_1, ctypes.byref(sd), None):
+            return
+
+        dacl_present = ctypes.c_int(0)
+        dacl = ctypes.c_void_p()
+        dacl_defaulted = ctypes.c_int(0)
+        if not get_dacl(
+            sd,
+            ctypes.byref(dacl_present),
+            ctypes.byref(dacl),
+            ctypes.byref(dacl_defaulted),
+        ):
+            return
+        if not dacl_present.value:
+            return
+
+        set_named_sec(
+            str(path),
+            _WIN_SE_FILE_OBJECT,
+            _WIN_DACL_SECURITY_INFORMATION | _WIN_PROTECTED_DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            dacl,
+            None,
+        )
+    except Exception:
+        logger.debug("Best-effort Windows private ACL failed for %s.", path, exc_info=True)
+    finally:
+        if sd.value and kernel32 is not None:
+            with contextlib.suppress(Exception):
+                kernel32.LocalFree(sd)
+
+
 def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
     """Atomically write ``data`` to ``path`` via a unique sibling temp file and ``os.replace``.
 
     Creates parent directories if absent, applies ``os.chmod(tmp, mode)`` on POSIX
-    before replacing, flushes and fsyncs the descriptor, and deletes the temporary
-    file if any error occurs.
+    (or a best-effort owner-only NTFS DACL on Windows) before replacing, flushes
+    and fsyncs the descriptor, and deletes the temporary file if any error occurs.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -284,6 +399,8 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
             os.fsync(handle.fileno())
         if mode is not None and os.name == "posix":
             os.chmod(tmp_path, mode)
+        elif mode is not None and (mode & 0o077) == 0 and os.name == "nt":
+            _apply_private_windows_acl(tmp_path, is_dir=False)
         os.replace(tmp_path, path)
     except BaseException:
         if tmp_path is not None:
@@ -303,22 +420,43 @@ def atomic_write_json(
     atomic_write_bytes(path, encoded, mode=mode)
 
 
-def read_json(path: Path, default: Any = None) -> Any:
+def read_json(path: Path, default: Any = None, *, max_bytes: int | None = None) -> Any:
     """Read and decode a UTF-8 JSON file, returning ``default`` if the file does not exist.
 
-    Raises ``json.JSONDecodeError`` on malformed JSON and ``OSError`` on I/O failures
-    so callers handle corruption explicitly rather than masking it.
+    Opens ``path`` with ``O_NOFOLLOW | O_NONBLOCK`` and verifies ``S_ISREG`` to
+    prevent symlink following and FIFO/device hangs. Enforces ``max_bytes`` when
+    specified. Raises ``json.JSONDecodeError`` on malformed JSON and ``OSError``
+    on I/O failures so callers handle corruption explicitly rather than masking it.
     """
+    if max_bytes is not None and (
+        isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0
+    ):
+        raise ValueError("max_bytes must be a non-negative integer.")
     try:
-        content = path.read_text(encoding="utf-8")
+        with _open_regular_readonly(path) as handle:
+            if max_bytes is None:
+                raw_bytes = handle.read()
+            else:
+                raw_bytes = handle.read(max_bytes + 1)
+                if len(raw_bytes) > max_bytes:
+                    raise OSError(
+                        f"JSON file exceeds maximum allowed size ({max_bytes} bytes): {path}"
+                    )
     except FileNotFoundError:
         return default
-    return json.loads(content)
+    return json.loads(raw_bytes.decode("utf-8"))
 
 
-async def async_read_json(path: Path, default: Any = None) -> Any:
+async def async_read_json(
+    path: Path,
+    default: Any = None,
+    *,
+    max_bytes: int | None = None,
+) -> Any:
     """Read and decode a UTF-8 JSON file in a worker thread."""
-    return await anyio.to_thread.run_sync(read_json, path, default)
+    return await anyio.to_thread.run_sync(
+        functools.partial(read_json, path, default, max_bytes=max_bytes)
+    )
 
 
 async def async_write_json(

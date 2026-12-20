@@ -21,6 +21,7 @@ import math
 import os
 import queue
 import re
+import stat
 import threading
 import traceback
 from collections.abc import Mapping
@@ -46,17 +47,26 @@ MAX_CONTEXT_STR_CHARS: int = 512
 MAX_LOG_MESSAGE_CHARS: int = 4096
 MAX_LOG_TRACEBACK_CHARS: int = 8192
 
-_BEARER_RE: re.Pattern[str] = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_AUTH_HEADER_RE: re.Pattern[str] = re.compile(
+    r"(?i)(?P<q>[\"']?)\b(Authorization)(?P=q)[ \t]*([=:])[ \t]*"
+    r"(?P<vq>[\"']?)(Bearer|Basic|Token|ApiKey)[ \t]+[A-Za-z0-9._~+/=-]+(?P=vq)"
+)
+_BEARER_RE: re.Pattern[str] = re.compile(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+")
 _PEER_TOKEN_RE: re.Pattern[str] = re.compile(
     r"\bphk_([A-Za-z0-9._-]{1,128})\.[A-Za-z0-9._~+/-]{4,}\b"
 )
-_URL_CREDS_RE: re.Pattern[str] = re.compile(r"(https?://)([^/\s@:]+:[^/\s@]+)@")
+_URL_CREDS_RE: re.Pattern[str] = re.compile(r"(?i)((?:https?|wss?)://)([^/\s@:]+:[^/\s@]+)@")
+_JWT_RE: re.Pattern[str] = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+)
 _SECRET_KV_RE: re.Pattern[str] = re.compile(
-    r"(?i)\b("
+    r"(?i)(?P<q>[\"']?)\b("
+    r"[A-Za-z0-9_]*(?:"
     r"rcon\.password|admin_key|api_key|secret_key|password|passwd|secret|"
-    r"token|csrf_token|ph_admin|x-api-key|authorization|velocity_secret|"
-    r"tunnel_auth_token|tunnel_token|private_key|frps_hook_secret|cookie"
-    r")\s*([=:])\s*(?!Bearer\s+\[REDACTED\])(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+    r"token|csrf_token|ph_admin|x-api-key|x-csrf-token|authorization|velocity_secret|"
+    r"tunnel_auth_token|tunnel_token|private_key|frps_hook_secret|set-cookie|cookie"
+    r"))(?P=q)\s*([=:])\s*(?![\"']?(?:Bearer|Basic|Token|ApiKey)[ \t]+\[REDACTED\])"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
 )
 _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
     "secret",
@@ -91,10 +101,21 @@ def redact_log_text(
     cleaned = sanitize_terminal_text(value, allow_newlines=allow_newlines)
     if not allow_newlines:
         cleaned = cleaned.strip()
+    cleaned = _AUTH_HEADER_RE.sub(
+        lambda m: (
+            f"{m.group('q')}{m.group(2)}{m.group('q')}{m.group(3)} "
+            f"{m.group('vq')}{m.group(5)} [REDACTED]{m.group('vq')}"
+        ),
+        cleaned,
+    )
     cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
     cleaned = _PEER_TOKEN_RE.sub(lambda m: f"phk_{m.group(1)}.[REDACTED]", cleaned)
     cleaned = _URL_CREDS_RE.sub(r"\1[REDACTED]@", cleaned)
-    cleaned = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", cleaned)
+    cleaned = _JWT_RE.sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(
+        lambda m: f"{m.group('q')}{m.group(2)}{m.group('q')}{m.group(3)}[REDACTED]",
+        cleaned,
+    )
     if max_chars > 0 and len(cleaned) > max_chars:
         if max_chars <= len(_TRUNCATION_SUFFIX):
             return cleaned[:max_chars]
@@ -243,11 +264,26 @@ class _PrivateRotatingFileHandler(logging.handlers.RotatingFileHandler):
         target = Path(self.baseFilename)
         if target.is_symlink():
             raise ValueError(f"Refusing to write log to symlink: {target}")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | nonblock_flag
+        )
         fd = os.open(str(target), flags, 0o600)
-        if os.name == "posix":
-            with contextlib.suppress(OSError):
-                os.fchmod(fd, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"Refusing to write log to non-regular file: {target}")
+            if nonblock_flag and hasattr(os, "set_blocking"):
+                os.set_blocking(fd, True)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
         return os.fdopen(fd, mode="a", encoding=self.encoding or "utf-8", errors="replace")
 
 

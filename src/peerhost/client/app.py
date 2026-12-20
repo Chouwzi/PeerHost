@@ -42,12 +42,14 @@ from peerhost.client.api_client import (
     SessionStoreFile,
     SseEvent,
     UnauthorizedError,
+    validate_sse_event_id,
 )
 from peerhost.client.config import ClientSettings
 from peerhost.client.diagnostics import ClientDiagnostics
 from peerhost.client.game_server import (
     CommandValidationError,
     GameServerManager,
+    parse_java_properties_file,
     resolve_java_executable,
 )
 from peerhost.client.snapshot import SnapshotError, SnapshotManager, SnapshotResult
@@ -85,6 +87,7 @@ _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _WORLD_NAME_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
 _WAKEUP_PRIORITY: dict[str, int] = {
     "stop": 100,
+    "hosting_lost": 95,
     "promote": 90,
     "session_expired": 80,
     "session_released": 80,
@@ -116,27 +119,21 @@ def _read_level_name_from_properties(watch_dir: Path, *, default: str = "world")
     """Best-effort validated ``level-name`` extraction from ``watch_dir/server.properties``."""
     props_path = watch_dir / "server.properties"
     try:
-        if props_path.is_symlink() or not props_path.is_file():
-            return default
-        raw = props_path.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
+        props = parse_java_properties_file(props_path)
+    except (OSError, ValueError):
         return default
-    for line in raw.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        key, sep, val = stripped.partition("=")
-        if sep and key.strip() == "level-name":
-            candidate = val.strip()
-            try:
-                return validate_safe_identifier(
-                    candidate,
-                    pattern=_WORLD_NAME_PATTERN,
-                    name="level-name",
-                )
-            except ValueError:
-                return default
-    return default
+    raw_level = props.get("level-name")
+    if raw_level is None:
+        return default
+    candidate = raw_level.strip()
+    try:
+        return validate_safe_identifier(
+            candidate,
+            pattern=_WORLD_NAME_PATTERN,
+            name="level-name",
+        )
+    except ValueError:
+        return default
 
 
 class ClientApp:
@@ -287,6 +284,7 @@ class ClientApp:
                 process_tracker=self._process_tracker,
                 allow_legacy_start_command=self._settings.allow_legacy_start_command,
                 allow_non_loopback_proxy_backend=self._settings.allow_non_loopback_proxy_backend,
+                server_jar_sha256=self._settings.server_jar_sha256,
                 on_stdout_line=self._handle_game_stdout_line,
                 logger=self._ui.get_logger("peerhost.client.game_server"),
             )
@@ -371,6 +369,7 @@ class ClientApp:
                 api_key=self._settings.api_key,
                 session_token=self._active_token,
                 allow_insecure_http=self._settings.allow_insecure_http,
+                trust_env_proxy=self._settings.trust_env_proxy,
                 role=self._current_ws_role(),
                 epoch=self._host_epoch,
                 last_synced_rev=self._last_synced_rev,
@@ -439,10 +438,12 @@ class ClientApp:
             return self._java_ready
         self._java_probed = True
         try:
+            probe_kwargs: dict[str, Any] = {"verify": True, "log": self._log}
+            if _supports_kwarg(resolve_java_executable, "world_dir"):
+                probe_kwargs["world_dir"] = self._settings.watch_dir
             java_path = await resolve_java_executable(
                 self._settings.runtime_dir,
-                verify=True,
-                log=self._log,
+                **probe_kwargs,
             )
             self._java_ready = bool(java_path)
         except (FileNotFoundError, OSError, ValueError) as exc:
@@ -547,6 +548,16 @@ class ClientApp:
     def last_sse_event_id(self) -> str | None:
         """Most recent SSE ``Last-Event-ID`` seen on ``GET /world/events``."""
         return self._last_sse_event_id
+
+    @property
+    def is_handoff_promoted_active(self) -> bool:
+        """``True`` while a WS handoff promotion has already synced and started live hosting."""
+        return self._handoff_promoted_active
+
+    @property
+    def is_hosting_started(self) -> bool:
+        """``True`` while local Host services are active."""
+        return self._hosting_started
 
     @property
     def participant_poll_interval(self) -> float:
@@ -661,6 +672,7 @@ class ClientApp:
                     clear_session_token=True,
                 )
             self._hosting_lost.set()
+            self.trigger_wakeup("hosting_lost")
 
     def consume_hosting_lost_reason(self) -> tuple[str | None, bool, bool]:
         """Return ``(reason, offline_mode, skip_session_release)`` and reset the signal."""
@@ -775,6 +787,12 @@ class ClientApp:
                             config=config,
                             mirror=mirror,
                         )
+                        if not self._hosting_started and (
+                            protected.downloaded > 0 or protected.deleted > 0
+                        ):
+                            await self._recycle_prewarmed_standby_jvm(
+                                reason="protected_policy_updated"
+                            )
                         merged_hashes = dict(report.manifest_hashes)
                         merged_hashes.update(protected.manifest_hashes)
                         report = SyncReport(
@@ -791,7 +809,12 @@ class ClientApp:
                             total_candidates=report.total_candidates + protected.total_candidates,
                         )
                     return report
-                return await self._sync_engine.sync_from_server(config, mirror=mirror)
+                v2_report = await self._sync_engine.sync_from_server(config, mirror=mirror)
+                if not self._hosting_started and (
+                    v2_report.downloaded > 0 or v2_report.deleted > 0
+                ):
+                    await self._recycle_prewarmed_standby_jvm(reason="world_policy_updated")
+                return v2_report
             except CoordinatorError as exc:
                 self._log.error("[Sync] World sync failed: %s", exc)
                 return SyncReport(success=False, failed=["<sync>"])
@@ -1174,22 +1197,47 @@ class ClientApp:
             default="world",
         )
 
+    async def _recycle_prewarmed_standby_jvm(self, *, reason: str) -> bool:
+        """Stop an idle prewarmed standby JVM so updated policy/plugins load cleanly on promote."""
+        if self._hosting_started:
+            return False
+        if self._game_server is None or not self._game_server.is_running():
+            return False
+        if self._settings.standby_mode == "off" and self._standby_manager is None:
+            return False
+        self._log.info(
+            "[Standby] Recycling idle prewarmed standby JVM (%s) to avoid stale JVM state.",
+            reason,
+        )
+        await self._game_server.stop()
+        if self._standby_manager is not None:
+            with contextlib.suppress(Exception):
+                await self._standby_manager.close()
+        return True
+
     async def prewarm_standby(self) -> bool:
         """Pre-warm JVM / ``hot_paper`` standby process with ephemeral HMAC secret env."""
-        if self._hosting_started or self._settings.standby_mode == "off":
+        if self._stop_requested.is_set() or self._hosting_started:
             return False
-        standby = self._ensure_standby_manager()
-        if standby.mode == "off":
+        if self._settings.standby_mode == "off":
             return False
-        game_server, _ = self._ensure_managers()
-        config = await self._refresh_world_config(force=False)
-        if config is None:
-            return False
-        try:
-            return await standby.prewarm(game_server, config)
-        except (StandbyError, CommandValidationError, FileNotFoundError, OSError) as exc:
-            self._log.warning("[Standby] Prewarm failed (%s); will cold-start on failover.", exc)
-            return False
+        async with self._sync_lock:
+            if self._stop_requested.is_set() or self._hosting_started:
+                return False
+            standby = self._ensure_standby_manager()
+            if standby.mode == "off":
+                return False
+            game_server, _ = self._ensure_managers()
+            config = await self._refresh_world_config(force=False)
+            if config is None:
+                return False
+            try:
+                return await standby.prewarm(game_server, config)
+            except (StandbyError, CommandValidationError, FileNotFoundError, OSError) as exc:
+                self._log.warning(
+                    "[Standby] Prewarm failed (%s); will cold-start on failover.", exc
+                )
+                return False
 
     def _schedule_prewarm_standby(self) -> None:
         if self._hosting_started or self._settings.standby_mode == "off":
@@ -1228,10 +1276,9 @@ class ClientApp:
 
     async def handle_sse_event(self, event: SseEvent) -> None:
         """Process a single SSE event from ``GET /world/events``."""
-        if event.id is not None and not _CONTROL_CHAR_RE.search(event.id):
-            cleaned_id = event.id.strip()
-            if cleaned_id:
-                self._last_sse_event_id = cleaned_id
+        valid_id = validate_sse_event_id(event.id, strip_whitespace=True)
+        if valid_id is not None:
+            self._last_sse_event_id = valid_id
 
         payload: dict[str, Any] = {}
         if event.data:
@@ -1320,6 +1367,9 @@ class ClientApp:
         if ev_name == "resync_required":
             self.invalidate_world_config_cache()
             self._sync_engine.invalidate_snapshot_cache()
+            if not self._hosting_started:
+                async with self._sync_lock:
+                    await self._recycle_prewarmed_standby_jvm(reason="resync_required")
             self.trigger_wakeup("resync_required")
 
     async def _run_sse_loop(self) -> None:
@@ -1348,6 +1398,13 @@ class ClientApp:
                             exc.status_code,
                         )
                         return
+                    if exc.status_code in (400, 431) and self._last_sse_event_id is not None:
+                        self._log.warning(
+                            "[SSE] Clearing Last-Event-ID after Coordinator rejected "
+                            "reconnect (HTTP %s).",
+                            exc.status_code,
+                        )
+                        self._last_sse_event_id = None
                     self._log.debug(
                         "[SSE] Event stream interrupted (%s); reconnecting in %.2fs.",
                         exc,
@@ -1539,6 +1596,20 @@ class ClientApp:
             await self._on_ws_handoff_flush(payload)
 
     async def _on_ws_promote(self, payload: dict[str, Any]) -> None:
+        if self._stop_requested.is_set() or self._hosting_started:
+            self._log.warning(
+                "[Failover] Rejecting promote frame because client is stopping or already hosting."
+            )
+            ws = self._ws_client
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.send_handoff_ack(
+                        "PROMOTING",
+                        ok=False,
+                        error="stopping_or_already_hosting",
+                    )
+            return
+
         if not self._settings.opt_in_host:
             self._pending_promote_payload = None
             self._pending_slot_port = None
@@ -1583,8 +1654,25 @@ class ClientApp:
 
         async with self._handoff_lock:
             ws = self._ws_client
+            if self._stop_requested.is_set() or self._hosting_started:
+                self._log.warning(
+                    "[Failover] Rejecting promote frame inside handoff lock "
+                    "(stopping or already hosting)."
+                )
+                if ws is not None:
+                    with contextlib.suppress(Exception):
+                        await ws.send_handoff_ack(
+                            "PROMOTING",
+                            ok=False,
+                            error="stopping_or_already_hosting",
+                        )
+                return
+
+            claimed_or_started = False
             try:
                 report = await self.sync_world()
+                if self._stop_requested.is_set():
+                    raise RuntimeError("stopping_or_already_hosting")
                 if not report.success:
                     raise RuntimeError(
                         f"pre-promote sync incomplete ({len(report.failed)} failed)"
@@ -1593,46 +1681,74 @@ class ClientApp:
                 claimed = await self.claim_host_session()
                 if not claimed or self._active_token is None:
                     raise RuntimeError("failed to claim host lease during handoff promotion")
+                claimed_or_started = True
+                if self._stop_requested.is_set():
+                    raise RuntimeError("stopping_or_already_hosting")
                 started = await self.start_hosting_services(
                     known_server_hashes=report.manifest_hashes
                 )
                 if not started:
-                    await self.stop_hosting_services(
-                        offline_mode=False,
-                        skip_session_release=False,
-                    )
                     raise RuntimeError("failed to start hosting services during promotion")
+                if self._stop_requested.is_set() or self._hosting_lost.is_set():
+                    raise RuntimeError("hosting lost or stopping during promotion")
                 self._handoff_promoted_active = True
                 self._sync_ws_state()
                 if ws is not None:
                     if ws.is_connected and self._last_reauthed_ws != (ws, self._active_token):
                         reauth_ok = await self._reauth_ws_control(self._active_token)
                         if not reauth_ok:
-                            await self.stop_hosting_services(
-                                offline_mode=False,
-                                skip_session_release=False,
-                            )
                             raise RuntimeError(
                                 "failed to re-authenticate WS control socket during promotion"
                             )
-                    await ws.send_handoff_ack(
+                    if self._stop_requested.is_set() or self._hosting_lost.is_set():
+                        raise RuntimeError("hosting lost or stopping during promotion")
+                    ack_queued = await ws.send_handoff_ack(
                         "PROMOTING",
                         ok=True,
                         rev=self._last_synced_rev,
                     )
+                    if not ack_queued:
+                        raise RuntimeError("failed to enqueue PROMOTING handoff_ack")
                 self.trigger_wakeup("promote")
+            except asyncio.CancelledError:
+                self._pending_promote_payload = None
+                self._pending_slot_port = None
+                self._pending_slot_name = None
+                self._handoff_promoted_active = False
+                if claimed_or_started:
+                    if self._hosting_lost.is_set():
+                        _, offline_mode, skip_release = self.consume_hosting_lost_reason()
+                    else:
+                        offline_mode, skip_release = (False, False)
+                    with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                        await self.stop_hosting_services(
+                            offline_mode=offline_mode,
+                            skip_session_release=skip_release,
+                        )
+                raise
             except Exception as exc:
                 self._pending_promote_payload = None
                 self._pending_slot_port = None
                 self._pending_slot_name = None
                 self._handoff_promoted_active = False
+                if claimed_or_started:
+                    if self._hosting_lost.is_set():
+                        _, offline_mode, skip_release = self.consume_hosting_lost_reason()
+                    else:
+                        offline_mode, skip_release = (False, False)
+                    with contextlib.suppress(Exception):
+                        await self.stop_hosting_services(
+                            offline_mode=offline_mode,
+                            skip_session_release=skip_release,
+                        )
                 self._log.error("[Handoff] Target promotion failed: %s", exc)
                 if ws is not None:
-                    await ws.send_handoff_ack(
-                        "PROMOTING",
-                        ok=False,
-                        error=sanitize_terminal_text(str(exc), allow_newlines=False)[:256],
-                    )
+                    with contextlib.suppress(Exception):
+                        await ws.send_handoff_ack(
+                            "PROMOTING",
+                            ok=False,
+                            error=sanitize_terminal_text(str(exc), allow_newlines=False)[:256],
+                        )
 
     async def _on_ws_snapshot_request(self, note: str, actor: str) -> None:
         """Handle remote admin ``snapshot_request`` frames only while actively hosting."""
@@ -1734,6 +1850,13 @@ class ClientApp:
         """Idempotently start World sync watcher, Minecraft server, Host tunnel, and snapshots."""
         if self._hosting_started:
             return True
+
+        prewarm = self._prewarm_task
+        self._prewarm_task = None
+        if prewarm is not None and prewarm is not asyncio.current_task():
+            if not prewarm.done():
+                prewarm.cancel()
+            await asyncio.gather(prewarm, return_exceptions=True)
 
         token = self._active_token or await anyio.to_thread.run_sync(self._token_store.load)
         if not token:
@@ -2377,8 +2500,19 @@ class ClientApp:
             await asyncio.gather(prewarm, return_exceptions=True)
 
         await self.stop_sse_listener()
-        await self.stop_hosting_services(shutdown_access=True)
-        await self.stop_ws_control()
+        if self._hosting_started or self._active_token is not None:
+            # Active Host: flush final snapshot and release the lease BEFORE closing WS so
+            # Coordinator does not misdiagnose clean shutdown as a crash (ws_disconnect).
+            # _stop_requested is already set above, blocking any late promote frames.
+            await self.stop_hosting_services(shutdown_access=True)
+            await self.stop_ws_control()
+        else:
+            # Non-hosting Participant/Standby: close WS first so no late promote frame can
+            # race shutdown, wait for any in-flight promotion to settle, then clean up.
+            await self.stop_ws_control()
+            async with self._handoff_lock:
+                pass
+            await self.stop_hosting_services(shutdown_access=True)
         if self._standby_manager is not None:
             await self._standby_manager.close()
         if self._diagnostics is not None:

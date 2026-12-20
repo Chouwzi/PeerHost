@@ -16,12 +16,16 @@ Security invariants:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
+import functools
+import hashlib
 import hmac
+import inspect
 import io
 import ipaddress
-import json
+import itertools
 import logging
 import math
 import os
@@ -31,7 +35,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
@@ -83,6 +87,7 @@ from peerhost.server.admin_files import (
     _format_utc_iso,
 )
 from peerhost.server.api.deps import (
+    check_rate_limit,
     etag_matches,
     get_admin_auth,
     get_admin_files,
@@ -145,13 +150,14 @@ from peerhost.server.peer_registry import (
     PeerValidationError,
 )
 from peerhost.server.proxy import ProxyError, ProxyPort, format_slot_name
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import SessionStore
 from peerhost.server.snapshot_store import (
     BlobHashMismatchError,
     BlobNotFoundError,
     BlobQuotaExceededError,
     BlobTooLargeError,
+    InvalidBlobHashError,
     SnapshotNotFoundError,
     SnapshotStore,
     SnapshotValidationError,
@@ -168,6 +174,7 @@ from peerhost.server.ws_hub import (
     WsHub,
 )
 from peerhost.shared.anvil import (
+    FIXED_BLOCK_BYTES,
     FIXED_CHUNK_THRESHOLD_BYTES,
     AnvilFormatError,
     is_mca_path,
@@ -210,6 +217,9 @@ _TEMP_UPLOAD_PREFIX: str = ".ph-"
 _TEMP_UPLOAD_SUFFIX: str = ".tmp"
 _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS: int = 256
 _ADMIN_SNAPSHOT_BATCH_MAX_BYTES: int = 16 * 1024 * 1024
+_ADMIN_UPLOAD_CHUNK_IDLE_TIMEOUT_SECONDS: float = 30.0
+_ADMIN_UPLOAD_TOTAL_TIMEOUT_SECONDS: float = 300.0
+_CLIENT_LOG_EXPORT_BATCH_SIZE: int = 100
 
 _STATIC_MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -1126,14 +1136,147 @@ def _iter_world_snapshot_candidates(
     return found
 
 
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return ``True`` if ``fn`` accepts keyword argument ``kwarg`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg
+        for param in sig.parameters.values()
+    )
+
+
+def _missing_admin_managed_paths(
+    world_store: WorldStore,
+    prev_files: Sequence[SnapshotFileSpec],
+) -> list[str]:
+    """Return non-uploadable (admin-managed) paths from ``prev_files`` absent on disk."""
+    policy = world_store.policy
+    resolved_root = world_store.world_dir.resolve()
+    missing: list[str] = []
+    for f in prev_files:
+        if policy.can_upload(f.path)[0]:
+            continue
+        if not policy.can_admin_access(f.path)[0]:
+            continue
+        try:
+            target = resolve_within(resolved_root, f.path, reject_symlinks=True)
+        except (PathTraversalError, ValueError):
+            continue
+        if not target.exists():
+            missing.append(f.path)
+    return sorted(missing)
+
+
+async def _has_v3_commit_or_import_history(snapshot_store: SnapshotStore) -> bool:
+    """Return ``True`` if snapshot history contains any v3 Host ``commit`` or ``import`` rev."""
+    offset = 0
+    page_size = 200
+    while True:
+        page = await snapshot_store.list_snapshots(limit=page_size, offset=offset)
+        entries = page.snapshots
+        if any(item.kind in ("commit", "import") for item in entries):
+            return True
+        offset += len(entries)
+        if len(entries) < page_size or (page.total is not None and offset >= page.total):
+            return False
+
+
 def _build_single_file_snapshot_spec(
     rel_path: str,
     candidate: Path,
     st: os.stat_result,
+    *,
+    max_upload_bytes: int | None = None,
 ) -> tuple[SnapshotFileSpec, dict[str, bytes], int]:
     """Read and split one regular file into its ``SnapshotFileSpec`` and local blob map."""
+    if max_upload_bytes is not None and st.st_size > max_upload_bytes:
+        raise BlobTooLargeError(
+            f"File {rel_path!r} ({st.st_size} bytes) exceeds maximum allowed size "
+            f"({max_upload_bytes} bytes)."
+        )
+
+    # CR-S-03: Stream-read large non-.mca files in 4 KiB blocks directly into file_blobs
+    # without holding both the full raw file buffer and duplicated slices in RAM.
+    if not is_mca_path(rel_path) and st.st_size >= FIXED_CHUNK_THRESHOLD_BYTES:
+        import blake3 as _blake3
+
+        b3_hasher = _blake3.blake3()
+        sha_hasher = hashlib.sha256()
+        streamed_blobs: dict[str, bytes] = {}
+        chunk_specs: list[SnapshotChunkSpec] = []
+        streamed_len = 0
+        block_idx = 0
+        with candidate.open("rb") as handle:
+            while True:
+                block = handle.read(FIXED_BLOCK_BYTES)
+                if not block:
+                    break
+                streamed_len += len(block)
+                if max_upload_bytes is not None and streamed_len > max_upload_bytes:
+                    raise BlobTooLargeError(
+                        f"File {rel_path!r} exceeds maximum allowed size "
+                        f"({max_upload_bytes} bytes)."
+                    )
+                b3_hasher.update(block)
+                sha_hasher.update(block)
+                block_hash = blake3_bytes(block)
+                if block_hash not in streamed_blobs:
+                    streamed_blobs[block_hash] = block
+                chunk_specs.append(
+                    SnapshotChunkSpec(
+                        slot_idx=block_idx,
+                        compression_type=0,
+                        timestamp_sec=0,
+                        payload_size=len(block),
+                        blob_hash=block_hash,
+                    )
+                )
+                block_idx += 1
+
+        streamed_b3 = b3_hasher.hexdigest()
+        streamed_sha = sha_hasher.hexdigest()
+        if streamed_len < FIXED_CHUNK_THRESHOLD_BYTES:
+            whole_raw = b"".join(streamed_blobs[c.blob_hash] for c in chunk_specs)
+            whole_blobs = {streamed_b3: whole_raw} if whole_raw else {}
+            return (
+                SnapshotFileSpec(
+                    path=rel_path,
+                    mode="whole",
+                    size_bytes=streamed_len,
+                    blake3_hex=streamed_b3,
+                    sha256_hex=streamed_sha,
+                    blob_hash=streamed_b3 if whole_raw else None,
+                    mtime_ns=st.st_mtime_ns,
+                    chunks=[],
+                ),
+                whole_blobs,
+                streamed_len,
+            )
+        return (
+            SnapshotFileSpec(
+                path=rel_path,
+                mode="fixed_4k",
+                size_bytes=streamed_len,
+                blake3_hex=streamed_b3,
+                sha256_hex=streamed_sha,
+                blob_hash=None,
+                mtime_ns=st.st_mtime_ns,
+                chunks=chunk_specs,
+            ),
+            streamed_blobs,
+            streamed_len,
+        )
+
     raw = candidate.read_bytes()
     file_len = len(raw)
+    if max_upload_bytes is not None and file_len > max_upload_bytes:
+        raise BlobTooLargeError(
+            f"File {rel_path!r} ({file_len} bytes) exceeds maximum allowed size "
+            f"({max_upload_bytes} bytes)."
+        )
     file_b3 = blake3_bytes(raw)
     file_sha = sha256_bytes(raw)
     file_blobs: dict[str, bytes] = {}
@@ -1245,11 +1388,10 @@ async def _commit_admin_world_snapshot(
 ) -> SnapshotSummary:
     """Stream files from ``world_dir`` into CAS blobs and commit an atomic admin snapshot.
 
-    F-02 safeguards:
+    F-02 / SRV-09 safeguards:
     - Streams blobs file-by-file in bounded batches instead of buffering the entire world in RAM.
-    - When ``head_rev > 0`` was committed by a v3 Host (``kind != 'admin'``), ``world_dir`` does
-      not hold v3-only mutable files; we therefore preserve all existing ``head_rev`` entries absent
-      from ``world_dir`` rather than silently wiping the v3 world.
+    - Preserves all uploadable (v3-managed mutable world) entries across 1st, 2nd, and Nth
+      consecutive unlocked admin snapshots even when absent from ``world_dir``.
     """
     candidates = await anyio.to_thread.run_sync(_iter_world_snapshot_candidates, world_store)
 
@@ -1259,13 +1401,18 @@ async def _commit_admin_world_snapshot(
     batch_items: list[tuple[str, bytes, bool]] = []
     batch_bytes = 0
     seen_uploaded: set[str] = set()
+    max_upload_bytes = world_store.max_upload_bytes
 
     async def _flush_batch() -> None:
         nonlocal uploaded_bytes, batch_items, batch_bytes
         if not batch_items:
             return
         wire = await anyio.to_thread.run_sync(encode_blob_batch, batch_items)
-        res = await snapshot_store.put_blob_batch(_single_chunk_iter(wire))
+        put_batch: Any = snapshot_store.put_blob_batch
+        if _supports_kwarg(put_batch, "bypass_semaphore"):
+            res = await put_batch(_single_chunk_iter(wire), bypass_semaphore=True)
+        else:
+            res = await put_batch(_single_chunk_iter(wire))
         uploaded_bytes += res.wire_bytes
         batch_items = []
         batch_bytes = 0
@@ -1273,7 +1420,13 @@ async def _commit_admin_world_snapshot(
     try:
         for rel_path, candidate, st in candidates:
             spec, file_blobs, file_len = await anyio.to_thread.run_sync(
-                _build_single_file_snapshot_spec, rel_path, candidate, st
+                functools.partial(
+                    _build_single_file_snapshot_spec,
+                    rel_path,
+                    candidate,
+                    st,
+                    max_upload_bytes=max_upload_bytes,
+                )
             )
             specs.append(spec)
             total_raw += file_len
@@ -1301,18 +1454,29 @@ async def _commit_admin_world_snapshot(
         deleted_paths: list[str] = []
         if head > 0:
             prev_detail, _ = await snapshot_store.get_snapshot(head)
-            if prev_detail.summary.kind == "admin":
-                new_paths = {s.path for s in specs}
-                policy = world_store.policy
-                deleted_paths = sorted(
-                    f.path
-                    for f in prev_detail.files
-                    if f.path not in new_paths and policy.can_upload(f.path)[0]
+            has_v3_history = await _has_v3_commit_or_import_history(snapshot_store)
+            if has_v3_history:
+                # SRV-09: Once any v3 Host commit/import exists, world_dir is not a full mirror
+                # of snapshots.db — never auto-delete uploadable (mutable world) paths across
+                # consecutive admin triggers; only drop missing admin-managed files.
+                deleted_paths = await anyio.to_thread.run_sync(
+                    _missing_admin_managed_paths, world_store, prev_detail.files
                 )
             else:
-                # F-02: Previous snapshot came from a v3 Host (snapshots.db only), so world_dir
-                # does not mirror all mutable files. Never wipe v3-only entries on manual trigger.
-                deleted_paths = []
+                # Pure disk/admin history (zero commit/import snapshots): world_dir is
+                # authoritative, so record disk deletions of both uploadable and
+                # admin-managed paths absent from world_dir.
+                new_paths = {s.path for s in specs}
+                policy = world_store.policy
+                missing_admin = await anyio.to_thread.run_sync(
+                    _missing_admin_managed_paths, world_store, prev_detail.files
+                )
+                missing_uploadable = [
+                    f.path
+                    for f in prev_detail.files
+                    if policy.can_upload(f.path)[0] and f.path not in new_paths
+                ]
+                deleted_paths = sorted(set(missing_admin) | set(missing_uploadable))
 
         epoch = await session_store.get_epoch()
         clean_note = sanitize_terminal_text(note, allow_newlines=False).strip()[:512]
@@ -1327,7 +1491,14 @@ async def _commit_admin_world_snapshot(
             note=clean_note or "Manual admin snapshot",
             raw_bytes_equivalent=total_raw,
             uploaded_bytes=uploaded_bytes,
+            bypass_host_policy=bool(deleted_paths),
         )
+    except BlobTooLargeError as exc:
+        raise AdminApiError(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            str(exc),
+            code="PAYLOAD_TOO_LARGE",
+        ) from exc
     except BlobQuotaExceededError as exc:
         raise AdminApiError(
             status.HTTP_507_INSUFFICIENT_STORAGE,
@@ -1357,43 +1528,16 @@ async def _commit_admin_world_snapshot(
     return summary
 
 
-def _extract_uuid_from_usercache_bytes(raw: bytes, username: str) -> str | None:
-    """Return a valid UUID string for ``username`` from Minecraft ``usercache.json`` bytes."""
-    if not raw.strip() or len(raw) > MAX_INLINE_EDIT_BYTES:
-        return None
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    if not isinstance(parsed, list):
-        return None
-    target_cf = username.casefold()
-    for row in parsed:
-        if not isinstance(row, dict):
-            continue
-        row_name = row.get("name")
-        row_uuid = row.get("uuid")
-        if (
-            isinstance(row_name, str)
-            and row_name.casefold() == target_cf
-            and isinstance(row_uuid, str)
-            and row_uuid.strip()
-        ):
-            try:
-                return str(uuid.UUID(row_uuid.strip()))
-            except ValueError:
-                continue
-    return None
-
-
 async def _resolve_online_player_uuid(
     *,
     username: str,
     proxy: ProxyPort,
-    admin_files: AdminFileStore,
-    snapshot_store: SnapshotStore,
 ) -> str | None:
-    """Resolve a player's real UUID from live Game Proxy players, then ``usercache.json``."""
+    """Resolve a player's verified UUID strictly from live Game Proxy players (SRV-05).
+
+    Never reads Host-writable ``usercache.json`` so a compromised Host cannot poison
+    ``ops.json``, ``whitelist.json``, or ``banned-players.json`` UUID mappings.
+    """
     target_cf = username.casefold()
     try:
         players = await proxy.list_players()
@@ -1405,32 +1549,6 @@ async def _resolve_online_player_uuid(
                 return str(uuid.UUID(player.id.strip()))
             except ValueError:
                 continue
-
-    def _read_disk_usercache() -> bytes | None:
-        try:
-            handle, _, size, _ = admin_files.open_download_file("usercache.json")
-        except AdminFileError:
-            return None
-        with handle:
-            if size > MAX_INLINE_EDIT_BYTES:
-                return None
-            return handle.read(MAX_INLINE_EDIT_BYTES + 1)
-
-    disk_raw = await anyio.to_thread.run_sync(_read_disk_usercache)
-    if disk_raw is not None:
-        resolved = _extract_uuid_from_usercache_bytes(disk_raw, username)
-        if resolved is not None:
-            return resolved
-
-    try:
-        snap_entry = await snapshot_store.read_snapshot_file_bytes(
-            "usercache.json",
-            max_bytes=MAX_INLINE_EDIT_BYTES,
-        )
-    except (BlobTooLargeError, BlobHashMismatchError, BlobNotFoundError, SnapshotValidationError):
-        snap_entry = None
-    if snap_entry is not None:
-        return _extract_uuid_from_usercache_bytes(snap_entry[0], username)
     return None
 
 
@@ -1512,7 +1630,7 @@ async def _merge_snapshot_entries_into_listing(
 
 
 async def _subscribe_admin_events(
-    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    session: Annotated[AdminSession, Depends(_require_admin_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
@@ -1524,6 +1642,8 @@ async def _subscribe_admin_events(
             "admin",
             client_ip,
             last_event_id=parsed_last_id,
+            session_id=session.jti,
+            expires_at=float(session.expires_at),
         ) as stream:
             yield stream
     except EventBusCapacityError as exc:
@@ -1549,8 +1669,6 @@ async def admin_login(
 ) -> dict[str, Any]:
     """Verify ``PEERHOST_ADMIN_KEY`` and issue an HttpOnly ``ph_admin`` cookie session."""
     # F-06 / F-14: Reject rate-limited login floods before body parse (IPv6 /64 normalized).
-    from peerhost.server.rate_limit import normalize_rate_limit_ip
-
     allowed, retry_after = admin_auth.login_limiter.check(
         f"admin_login:{normalize_rate_limit_ip(client_ip)}"
     )
@@ -1613,15 +1731,17 @@ async def admin_login(
 async def admin_logout(
     request: Request,
     response: Response,
-    _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
+    session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_auth: Annotated[AdminAuthService, Depends(get_admin_auth)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Revoke the active ``ph_admin`` session ``jti`` and clear the cookie."""
     raw_cookie = request.cookies.get(ADMIN_SESSION_COOKIE_NAME)
     admin_auth.logout(raw_cookie)
+    event_bus.disconnect_session(session.jti)
     clear_kwargs = admin_auth.build_clear_cookie_kwargs(
         is_https=is_https_request(request, settings),
     )
@@ -2701,6 +2821,53 @@ async def admin_delete_file(
     return {"deleted": res.deleted, "count": res.count}
 
 
+async def _iter_request_stream_bounded(
+    request: Request,
+    *,
+    idle_timeout_seconds: float | None = None,
+    total_timeout_seconds: float | None = None,
+) -> AsyncIterator[bytes]:
+    """Stream ``request.stream()`` enforcing per-chunk idle and total duration deadlines."""
+    idle_limit = (
+        _ADMIN_UPLOAD_CHUNK_IDLE_TIMEOUT_SECONDS
+        if idle_timeout_seconds is None
+        else idle_timeout_seconds
+    )
+    total_limit = (
+        _ADMIN_UPLOAD_TOTAL_TIMEOUT_SECONDS
+        if total_timeout_seconds is None
+        else total_timeout_seconds
+    )
+    deadline = time.monotonic() + total_limit
+    stream_iter = request.stream().__aiter__()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdminApiError(
+                    status.HTTP_408_REQUEST_TIMEOUT,
+                    "Upload timed out before completion.",
+                    code="REQUEST_TIMEOUT",
+                )
+            wait_limit = min(idle_limit, remaining)
+            try:
+                chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=wait_limit)
+            except StopAsyncIteration:
+                break
+            except TimeoutError as exc:
+                raise AdminApiError(
+                    status.HTTP_408_REQUEST_TIMEOUT,
+                    "Upload timed out while waiting for request body data.",
+                    code="REQUEST_TIMEOUT",
+                ) from exc
+            yield chunk
+    finally:
+        aclose = getattr(stream_iter, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                await aclose()
+
+
 @router.get(f"{ROUTE_ADMIN_API_PREFIX}/files/download", status_code=status.HTTP_200_OK)
 async def admin_download_file(
     path: Annotated[str, Query(min_length=1)],
@@ -2723,9 +2890,56 @@ async def admin_download_file(
             raise AdminApiError(
                 status.HTTP_403_FORBIDDEN, reason or "Access denied.", code="POLICY_DENIED"
             ) from exc
+        stream_fn = getattr(snapshot_store, "stream_snapshot_file_chunks", None)
+        if callable(stream_fn):
+            iterator: AsyncIterator[bytes] = stream_fn(norm)
+            try:
+                first_chunk: bytes | None = await iterator.__anext__()
+            except StopAsyncIteration:
+                first_chunk = None
+            except (FileNotFoundError, SnapshotNotFoundError):
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
+                _raise_from_admin_file_error(exc)
+            except (
+                BlobHashMismatchError,
+                BlobNotFoundError,
+                BlobTooLargeError,
+                InvalidBlobHashError,
+                SnapshotValidationError,
+            ) as snap_exc:
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
+                raise AdminApiError(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR, str(snap_exc), code="INTEGRITY_ERROR"
+                ) from snap_exc
+            except BaseException:
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
+                raise
+            return StreamingResponse(
+                prepend_first_chunk(first_chunk, iterator),
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": _format_content_disposition(norm),
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         try:
             snap_res = await snapshot_store.read_snapshot_file_bytes(norm)
-        except (BlobHashMismatchError, BlobNotFoundError, SnapshotValidationError) as snap_exc:
+        except (
+            BlobHashMismatchError,
+            BlobNotFoundError,
+            BlobTooLargeError,
+            InvalidBlobHashError,
+            SnapshotValidationError,
+        ) as snap_exc:
             raise AdminApiError(
                 status.HTTP_500_INTERNAL_SERVER_ERROR, str(snap_exc), code="INTEGRITY_ERROR"
             ) from snap_exc
@@ -2842,7 +3056,7 @@ async def admin_upload_chunk(
             )
 
     buf = bytearray()
-    async for part in request.stream():
+    async for part in _iter_request_stream_bounded(request):
         if not part:
             continue
         if len(buf) + len(part) > MAX_CHUNK_BYTES:
@@ -3015,7 +3229,7 @@ async def admin_upload_addon(
                 os.close(fd)
             raise
         try:
-            async for chunk in request.stream():
+            async for chunk in _iter_request_stream_bounded(request):
                 if not chunk:
                     continue
                 written += len(chunk)
@@ -3349,7 +3563,6 @@ async def admin_add_player_list_entry(
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     proxy: Annotated[ProxyPort, Depends(get_proxy)],
-    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
@@ -3382,16 +3595,14 @@ async def admin_add_player_list_entry(
     allow_offline_flag = bool(entry_dict.pop("allow_offline_uuid", False))
     target_label = str(entry_dict.get("name") or entry_dict.get("ip") or "")
 
-    # F-15: Resolve real online UUIDv4 from Game Proxy -> usercache.json before writing,
-    # and refuse silent offline UUIDv3 derivation in online/Velocity proxy mode unless opted in.
+    # SRV-05: Resolve verified online UUIDv4 strictly from the live Game Proxy; never
+    # trust Host-writable usercache.json for ops, whitelist, or banned-players.
     if typed_name in ("whitelist", "ops", "banned-players") and not str(
         entry_dict.get("uuid") or ""
     ).strip():
         resolved_uuid = await _resolve_online_player_uuid(
             username=target_label,
             proxy=proxy,
-            admin_files=admin_files,
-            snapshot_store=snapshot_store,
         )
         if resolved_uuid is not None:
             entry_dict["uuid"] = resolved_uuid
@@ -3414,6 +3625,17 @@ async def admin_add_player_list_entry(
             result="error",
             detail=exc.code,
         )
+        if exc.code == "UUID_REQUIRED":
+            raise AdminApiError(
+                status.HTTP_400_BAD_REQUEST,
+                (
+                    "Player is currently offline on the Game Proxy; supply the verified "
+                    "Mojang UUID explicitly (Host-writable usercache.json is not trusted "
+                    "for ops, whitelist, or banned-players), or set allow_offline_uuid=true "
+                    "for offline-mode servers."
+                ),
+                code="UUID_REQUIRED",
+            ) from exc
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
@@ -3609,7 +3831,9 @@ async def admin_console_command(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Relay a validated single-line console command (``<= 512 B``, 15/60s) to the active Host."""
-    allowed, retry_after = console_limiter.allow(f"admin_console:{client_ip}")
+    allowed, retry_after = console_limiter.allow(
+        f"admin_console:{normalize_rate_limit_ip(client_ip)}"
+    )
     if not allowed:
         await _audit(
             audit_log,
@@ -3772,6 +3996,7 @@ async def admin_create_peer(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -3788,6 +4013,7 @@ async def admin_create_peer(
     except PeerValidationError as exc:
         raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
 
+    ws_hub.register_known_peer(record.peer_id)
     await _audit(
         audit_log,
         action="peer.create",
@@ -3799,18 +4025,79 @@ async def admin_create_peer(
     return {"peer": record.to_dict(), "token": raw_token}
 
 
+async def _fence_peer_connections(
+    *,
+    peer_id: str,
+    reason: str,
+    ws_close_reason: str,
+    request: Request,
+    settings: ServerSettings,
+    session_store: SessionStore,
+    proxy: ProxyPort,
+    event_bus: EventBus,
+    ws_hub: WsHub,
+) -> tuple[bool, bool, int]:
+    """Fence any active Host lease owned by ``peer_id`` and disconnect its WS + SSE streams."""
+    fenced_host = False
+    detail = await session_store.get_active_session_detail()
+    if detail["is_locked"] and detail["host_id"] == peer_id:
+        prev_epoch = int(detail["host_epoch"])
+        new_epoch = await session_store.force_release_and_bump_epoch(
+            reason=reason,
+            expected_epoch=prev_epoch,
+            expected_host_id=peer_id,
+        )
+        if new_epoch > prev_epoch:
+            fenced_host = True
+            ws_hub.demote_host(peer_id, expected_epoch=prev_epoch)
+            if settings.proxy_enabled:
+                with contextlib.suppress(ProxyError):
+                    await proxy.move_all_to_server(settings.limbo_server)
+            await ws_hub.release_host_slot(peer_id, prev_epoch)
+            event_payload = {
+                "host_id": peer_id,
+                "host_epoch": new_epoch,
+                "reason": reason,
+                "forced": True,
+                "ts": utc_now_iso(),
+            }
+            event_id = event_bus.publish("session_released", event_payload, channel="world")
+            record_recent_event(
+                request.app.state,
+                event_id=event_id,
+                event="session_released",
+                data=event_payload,
+            )
+
+    kicked_ws = await ws_hub.disconnect_peer(
+        peer_id,
+        code=4403,
+        reason=ws_close_reason,
+    )
+    kicked_sse = event_bus.disconnect_peer(peer_id)
+    return fenced_host, kicked_ws, kicked_sse
+
+
 @router.post(
     f"{ROUTE_ADMIN_API_PREFIX}/peers/{{peer_id}}/rotate",
     status_code=status.HTTP_200_OK,
 )
 async def admin_rotate_peer(
     peer_id: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
     peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
-    """Rotate a peer's secret token, invalidating the prior credential immediately."""
+    """Rotate a peer's secret token, fencing any active Host lock and terminating live WS/SSE."""
+    prior_record = await peer_registry.get_peer(peer_id)
+    reactivated_from_revoked = bool(prior_record is not None and not prior_record.active)
     try:
         record, raw_token = await peer_registry.rotate_peer(peer_id)
     except PeerNotFoundError as exc:
@@ -3818,15 +4105,37 @@ async def admin_rotate_peer(
     except PeerValidationError as exc:
         raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
 
+    ws_hub.register_known_peer(record.peer_id)
+    fenced_host, kicked_ws, kicked_sse = await _fence_peer_connections(
+        peer_id=record.peer_id,
+        reason="peer_rotated",
+        ws_close_reason="Peer credentials rotated.",
+        request=request,
+        settings=settings,
+        session_store=session_store,
+        proxy=proxy,
+        event_bus=event_bus,
+        ws_hub=ws_hub,
+    )
     await _audit(
         audit_log,
         action="peer.rotate",
         target=record.peer_id,
         client_ip=client_ip,
         result="ok",
-        detail=f"role={record.role}",
+        detail=(
+            f"role={record.role} fenced_host={fenced_host} kicked_ws={kicked_ws} "
+            f"kicked_sse={kicked_sse} reactivated_from_revoked={reactivated_from_revoked}"
+        ),
     )
-    return {"peer": record.to_dict(), "token": raw_token}
+    return {
+        "peer": record.to_dict(),
+        "token": raw_token,
+        "fenced_host": fenced_host,
+        "kicked_ws": kicked_ws,
+        "kicked_sse": kicked_sse,
+        "reactivated_from_revoked": reactivated_from_revoked,
+    }
 
 
 @router.delete(
@@ -3846,7 +4155,7 @@ async def admin_revoke_peer(
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
-    """Revoke ``peer_id``, immediately fence any active Host lock, and disconnect WS (F-01)."""
+    """Revoke ``peer_id``, immediately fence any active Host lock, and disconnect WS/SSE (F-01)."""
     try:
         record = await peer_registry.revoke_peer(peer_id)
     except PeerNotFoundError as exc:
@@ -3854,41 +4163,17 @@ async def admin_revoke_peer(
     except PeerValidationError as exc:
         raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
 
-    fenced_host = False
-    detail = await session_store.get_active_session_detail()
-    if detail["is_locked"] and detail["host_id"] == record.peer_id:
-        prev_epoch = int(detail["host_epoch"])
-        new_epoch = await session_store.force_release_and_bump_epoch(
-            reason="peer_revoked",
-            expected_epoch=prev_epoch,
-            expected_host_id=record.peer_id,
-        )
-        if new_epoch > prev_epoch:
-            fenced_host = True
-            ws_hub.demote_host(record.peer_id, expected_epoch=prev_epoch)
-            if settings.proxy_enabled:
-                with contextlib.suppress(ProxyError):
-                    await proxy.move_all_to_server(settings.limbo_server)
-            await ws_hub.release_host_slot(record.peer_id, prev_epoch)
-            event_payload = {
-                "host_id": record.peer_id,
-                "host_epoch": new_epoch,
-                "reason": "peer_revoked",
-                "forced": True,
-                "ts": utc_now_iso(),
-            }
-            event_id = event_bus.publish("session_released", event_payload, channel="world")
-            record_recent_event(
-                request.app.state,
-                event_id=event_id,
-                event="session_released",
-                data=event_payload,
-            )
-
-    kicked_ws = await ws_hub.disconnect_peer(
-        record.peer_id,
-        code=4403,
-        reason="Peer credentials revoked.",
+    ws_hub.unregister_known_peer(record.peer_id)
+    fenced_host, kicked_ws, kicked_sse = await _fence_peer_connections(
+        peer_id=record.peer_id,
+        reason="peer_revoked",
+        ws_close_reason="Peer credentials revoked.",
+        request=request,
+        settings=settings,
+        session_store=session_store,
+        proxy=proxy,
+        event_bus=event_bus,
+        ws_hub=ws_hub,
     )
     await _audit(
         audit_log,
@@ -3896,13 +4181,17 @@ async def admin_revoke_peer(
         target=record.peer_id,
         client_ip=client_ip,
         result="ok",
-        detail=f"fenced_host={fenced_host} kicked_ws={kicked_ws}",
+        detail=f"fenced_host={fenced_host} kicked_ws={kicked_ws} kicked_sse={kicked_sse}",
     )
     return {
         "peer": record.to_dict(),
         "fenced_host": fenced_host,
         "kicked_ws": kicked_ws,
+        "kicked_sse": kicked_sse,
     }
+
+
+_FRPS_FORBIDDEN_PROXY_HEADERS: tuple[str, ...] = ("x-forwarded-for", "forwarded", "x-real-ip")
 
 
 def _is_loopback_peer(request: Request) -> bool:
@@ -3916,7 +4205,58 @@ def _is_loopback_peer(request: Request) -> bool:
     return addr.is_loopback
 
 
-@router.post("/internal/frps/hook", status_code=status.HTTP_200_OK, include_in_schema=False)
+def _verify_frps_caller_identity(
+    content: Mapping[str, Any],
+    expected_host_id: str,
+) -> str | None:
+    """Validate optional frps ``metas`` / ``user`` identity claims against ``expected_host_id``."""
+    metas = content.get("metas")
+    if metas is not None:
+        if not isinstance(metas, Mapping):
+            return "Malformed frps metas payload."
+        if "peerhost_host_id" in metas:
+            raw_meta_host = metas.get("peerhost_host_id")
+            if not isinstance(raw_meta_host, str) or raw_meta_host.strip() != expected_host_id:
+                return "Caller metas.peerhost_host_id does not match allocated Host slot."
+
+    user_field = content.get("user")
+    if user_field is not None:
+        if isinstance(user_field, Mapping):
+            user_metas = user_field.get("metas")
+            if user_metas is not None:
+                if not isinstance(user_metas, Mapping):
+                    return "Malformed frps user.metas payload."
+                if "peerhost_host_id" in user_metas:
+                    raw_u_meta = user_metas.get("peerhost_host_id")
+                    if (
+                        not isinstance(raw_u_meta, str)
+                        or raw_u_meta.strip() != expected_host_id
+                    ):
+                        return (
+                            "Caller user.metas.peerhost_host_id does not match allocated Host slot."
+                        )
+            raw_user_name = user_field.get("user")
+            if raw_user_name is not None:
+                if not isinstance(raw_user_name, str):
+                    return "Malformed frps user.user field."
+                user_name = raw_user_name.strip()
+                if user_name and user_name != expected_host_id:
+                    return "Caller user identity does not match allocated Host slot."
+        elif isinstance(user_field, str):
+            user_name = user_field.strip()
+            if user_name and user_name != expected_host_id:
+                return "Caller user identity does not match allocated Host slot."
+        else:
+            return "Malformed frps user field."
+    return None
+
+
+@router.post(
+    "/internal/frps/hook",
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False,
+    dependencies=[Depends(check_rate_limit("internal_frps_hook"))],
+)
 async def internal_frps_hook(
     request: Request,
     settings: Annotated[ServerSettings, Depends(get_settings)],
@@ -3924,18 +4264,25 @@ async def internal_frps_hook(
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     x_hook_secret: Annotated[str | None, Header(alias="X-PeerHost-Hook-Secret")] = None,
 ) -> dict[str, Any]:
-    """Loopback-only ``frps`` HTTP plugin authorization hook for ``NewProxy`` (F-10)."""
+    """Loopback-only ``frps`` HTTP plugin authorization hook for ``NewProxy`` (SRV-01)."""
     if not _is_loopback_peer(request):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="frps hook is restricted to loopback callers.",
         )
-    expected_secret = settings.frps_hook_secret.strip()
-    if expected_secret and (
-        not isinstance(x_hook_secret, str)
-        or not hmac.compare_digest(
-            x_hook_secret.encode("utf-8"), expected_secret.encode("utf-8")
+    if any(header in request.headers for header in _FRPS_FORBIDDEN_PROXY_HEADERS):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="frps hook rejects reverse-proxied requests carrying forwarded headers.",
         )
+    expected_secret = settings.frps_hook_secret.strip()
+    if not expected_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="frps hook secret is not configured; refusing fail-open authorization.",
+        )
+    if not isinstance(x_hook_secret, str) or not hmac.compare_digest(
+        x_hook_secret.encode("utf-8"), expected_secret.encode("utf-8")
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -3962,18 +4309,30 @@ async def internal_frps_hook(
             "reject": True,
             "reject_reason": f"Port {raw_port} is not an active allocated Host slot.",
         }
-    if proxy_name and slot.slot_name != proxy_name:
+    if not proxy_name or slot.slot_name != proxy_name:
         return {
             "reject": True,
-            "reject_reason": "proxy_name does not match allocated Host slot.",
+            "reject_reason": "proxy_name must be non-empty and match the allocated Host slot.",
         }
 
+    identity_error = _verify_frps_caller_identity(content, slot.host_id)
+    if identity_error is not None:
+        return {"reject": True, "reject_reason": identity_error}
+
     session_detail = await session_store.get_active_session_detail()
-    if session_detail["is_locked"] and session_detail["host_id"] == slot.host_id:
+    if (
+        session_detail["is_locked"]
+        and session_detail["host_id"] == slot.host_id
+        and int(session_detail["host_epoch"]) == slot.epoch
+    ):
         return {"reject": False, "unchange": True}
     # Also permit a slot pre-allocated for the current PROMOTING handoff target.
     handoff = ws_hub.handoff_state
-    if handoff.phase == "PROMOTING" and handoff.target_host_id == slot.host_id:
+    if (
+        handoff.phase == "PROMOTING"
+        and handoff.target_host_id == slot.host_id
+        and (handoff.target_epoch is None or handoff.target_epoch == slot.epoch)
+    ):
         return {"reject": False, "unchange": True}
 
     return {"reject": True, "reject_reason": "Slot does not belong to active or promoting Host."}
@@ -4048,28 +4407,51 @@ async def admin_export_client_logs(
     q: Annotated[str | None, Query(max_length=200)] = None,
 ) -> StreamingResponse:
     """Export matching client diagnostic logs as downloadable NDJSON (``.jsonl``)."""
+    line_iter = client_logs.iter_jsonl(
+        peer_id=peer_id,
+        level=level,
+        min_level=min_level,
+        session_id=session_id,
+        request_id=request_id,
+        q=q,
+        max_rows=max_rows,
+    )
+
+    def _next_batch() -> list[bytes]:
+        return [
+            line.encode("utf-8")
+            for line in itertools.islice(line_iter, _CLIENT_LOG_EXPORT_BATCH_SIZE)
+        ]
+
+    def _close_iter() -> None:
+        close_fn = getattr(line_iter, "close", None)
+        if callable(close_fn):
+            close_fn()
+
     try:
-        lines = await anyio.to_thread.run_sync(
-            lambda: list(
-                client_logs.iter_jsonl(
-                    peer_id=peer_id,
-                    level=level,
-                    min_level=min_level,
-                    session_id=session_id,
-                    request_id=request_id,
-                    q=q,
-                    max_rows=max_rows,
-                )
-            )
-        )
+        first_batch = await anyio.to_thread.run_sync(_next_batch)
     except ValueError as exc:
+        await anyio.to_thread.run_sync(_close_iter)
         raise AdminApiError(
             status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR"
         ) from exc
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(_close_iter)
+        raise
 
     async def _yield_lines() -> AsyncIterator[bytes]:
-        for line in lines:
-            yield line.encode("utf-8")
+        try:
+            batch = first_batch
+            while batch:
+                for raw_line in batch:
+                    yield raw_line
+                if len(batch) < _CLIENT_LOG_EXPORT_BATCH_SIZE:
+                    break
+                batch = await anyio.to_thread.run_sync(_next_batch)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(_close_iter)
 
     return StreamingResponse(
         _yield_lines(),

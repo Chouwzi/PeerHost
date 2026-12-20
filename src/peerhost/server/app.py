@@ -80,6 +80,7 @@ from peerhost.shared.protocol import (
     ROUTE_WORLD_BLOBS_BATCH,
     ROUTE_WORLD_BLOBS_FETCH,
     ROUTE_WORLD_BLOBS_MISSING,
+    ROUTE_WORLD_CLIENT_LOGS,
     ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
     ROUTE_WORLD_SESSION,
@@ -108,8 +109,9 @@ _RECENT_EVENTS_MAXLEN: int = 50
 _DEFAULT_ADMIN_STATIC_DIR: Path = (Path(__file__).resolve().parent / "static").resolve()
 
 _DEFAULT_BODY_LIMIT_BYTES: int = 64 * 1024
+_CLIENT_LOGS_BODY_LIMIT_BYTES: int = 256 * 1024
 _BLOBS_JSON_BODY_LIMIT_BYTES: int = 512 * 1024
-_SNAPSHOT_COMMIT_BODY_LIMIT_BYTES: int = 32 * 1024 * 1024
+_SNAPSHOT_COMMIT_BODY_LIMIT_BYTES: int = 8 * 1024 * 1024
 _ADMIN_FILE_CONTENT_BODY_LIMIT_BYTES: int = 3 * 1024 * 1024
 _ADMIN_UPLOAD_CHUNK_BODY_LIMIT_BYTES: int = 5 * 1024 * 1024
 _ADMIN_ADDON_BODY_LIMIT_BYTES: int = 256 * 1024 * 1024
@@ -177,6 +179,8 @@ def _resolve_body_limit(
     """Resolve the pre-auth HTTP request body-size cap in bytes for ``(method, path)``."""
     if method == "POST" and path == ROUTE_WORLD_SNAPSHOTS:
         return _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES
+    if method == "POST" and path == ROUTE_WORLD_CLIENT_LOGS:
+        return _CLIENT_LOGS_BODY_LIMIT_BYTES
     if method == "POST" and path in (ROUTE_WORLD_BLOBS_MISSING, ROUTE_WORLD_BLOBS_FETCH):
         return _BLOBS_JSON_BODY_LIMIT_BYTES
     if method == "PUT" and path == f"{ROUTE_ADMIN_API_PREFIX}/files/content":
@@ -740,9 +744,9 @@ async def _monitor_sessions(
     """Background task periodically sweeping expired Lease Locks and publishing SSE alerts."""
     while True:
         try:
-            expired, expired_host_id, epoch = await session_store.sweep_expired_detail()
-            if expired:
-                ws_hub: WsHub | None = getattr(application.state, "ws_hub", None)
+            expired_sessions = await session_store.drain_expired_sessions()
+            ws_hub: WsHub | None = getattr(application.state, "ws_hub", None)
+            for expired_host_id, epoch in expired_sessions:
                 if ws_hub is not None:
                     ws_hub.demote_host(expired_host_id, expected_epoch=epoch)
                     if expired_host_id is not None:
@@ -760,6 +764,15 @@ async def _monitor_sessions(
                     event="session_expired",
                     data=payload,
                 )
+            if ws_hub is not None and ws_hub.slot_allocator.active_slots():
+                detail = await session_store.get_active_session_detail()
+                active_host_id = (
+                    detail["host_id"]
+                    if detail["is_locked"] and isinstance(detail["host_id"], str)
+                    else None
+                )
+                active_epoch = int(detail["host_epoch"])
+                await ws_hub.reconcile_stale_slots(active_host_id, active_epoch)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -876,6 +889,12 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         persisted_revoked = await anyio.to_thread.run_sync(audit_log.load_active_revoked_jtis)
         if persisted_revoked:
             application.state.admin_auth.load_revoked_jtis(persisted_revoked)
+        startup_peer_registry: PeerRegistryStore | None = getattr(
+            application.state, "peer_registry", None
+        )
+        if startup_peer_registry is not None and startup_peer_registry.db_path.exists():
+            registered_peers = await startup_peer_registry.list_peers()
+            ws_hub.seed_known_peers(p.peer_id for p in registered_peers if p.active)
 
         # Threat model T2: seed monotonic host_epoch from persisted snapshot history.
         max_snap_epoch = await snapshot_store.max_epoch()

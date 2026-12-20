@@ -7,8 +7,10 @@ overrides, and environment mapping.
 
 from __future__ import annotations
 
+import base64
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,10 +37,14 @@ ENV_PYTHON_EMBED_SHA256: str = "PEERHOST_PYTHON_EMBED_SHA256"
 ENV_GET_PIP_SHA256: str = "PEERHOST_GET_PIP_SHA256"
 ENV_REQUIRE_PINNED_RUNTIME_HASHES: str = "PEERHOST_REQUIRE_PINNED_RUNTIME_HASHES"
 ENV_JAVA_VERSION: str = "PEERHOST_JAVA_VERSION"
+ENV_MANIFEST_PUBLIC_KEY: str = "PEERHOST_MANIFEST_PUBLIC_KEY"
+ENV_REQUIRE_SIGNED_MANIFEST: str = "PEERHOST_REQUIRE_SIGNED_MANIFEST"
+ENV_REQUIRE_PIP_HASHES: str = "PEERHOST_REQUIRE_PIP_HASHES"
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 _FORBIDDEN_SECRET_CHARS = ("\x00", "\r", "\n")
+_URLSAFE_B64_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 
 
 def _validate_api_key(value: str) -> str:
@@ -47,6 +53,60 @@ def _validate_api_key(value: str) -> str:
     if any(ch in value for ch in _FORBIDDEN_SECRET_CHARS):
         raise ValueError("api_key must not contain null bytes or newline characters.")
     return value.strip()
+
+
+def decode_ed25519_public_key_bytes(value: str) -> bytes:
+    """Decode a 32-byte raw Ed25519 public key from 64-char hex or base64/urlsafe-base64."""
+    if not isinstance(value, str):
+        raise ValueError("Ed25519 public key must be a string.")
+    if any(ch in value for ch in _FORBIDDEN_SECRET_CHARS):
+        raise ValueError("Ed25519 public key must not contain control characters.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Ed25519 public key must not be empty.")
+    if len(cleaned) == 64:
+        try:
+            raw_hex = bytes.fromhex(cleaned)
+        except ValueError:
+            raw_hex = b""
+        if len(raw_hex) == 32:
+            return raw_hex
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    try:
+        raw_std = base64.b64decode(padded.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raw_std = b""
+    if len(raw_std) == 32:
+        return raw_std
+    if _URLSAFE_B64_RE.fullmatch(padded) is not None:
+        try:
+            raw_url = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            raw_url = b""
+        if len(raw_url) == 32:
+            return raw_url
+    raise ValueError(
+        "Invalid Ed25519 public key: expected 32 raw bytes encoded as 64-char hex or base64."
+    )
+
+
+def validate_optional_ed25519_public_key(
+    value: str | None,
+    *,
+    name: str = "manifest_public_key",
+) -> str | None:
+    """Validate an optional Ed25519 public key string (hex or base64)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a hex or base64 Ed25519 public key string.")
+    if any(ch in value for ch in _FORBIDDEN_SECRET_CHARS):
+        raise ValueError(f"{name} must not contain control characters.")
+    normalized = value.strip()
+    if not normalized:
+        return None
+    decode_ed25519_public_key_bytes(normalized)
+    return normalized
 
 
 def validate_optional_sha256(value: str | None, *, name: str = "sha256") -> str | None:
@@ -183,6 +243,9 @@ class LauncherConfig:
     get_pip_sha256: str | None = None
     require_pinned_runtime_hashes: bool = False
     java_version: str | None = None
+    manifest_public_key: str | None = None
+    require_signed_manifest: bool = False
+    require_pip_hashes: bool = False
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     transfer_timeout: float = DEFAULT_TRANSFER_TIMEOUT
@@ -211,6 +274,17 @@ class LauncherConfig:
             "get_pip_sha256",
             validate_optional_sha256(self.get_pip_sha256, name="get_pip_sha256"),
         )
+        object.__setattr__(
+            self,
+            "manifest_public_key",
+            validate_optional_ed25519_public_key(
+                self.manifest_public_key, name="manifest_public_key"
+            ),
+        )
+        if not isinstance(self.require_signed_manifest, bool):
+            raise ValueError("require_signed_manifest must be a boolean.")
+        if not isinstance(self.require_pip_hashes, bool):
+            raise ValueError("require_pip_hashes must be a boolean.")
         if self.java_version is not None:
             object.__setattr__(self, "java_version", validate_java_version(self.java_version))
         for field_name in ("request_timeout", "connect_timeout", "transfer_timeout"):
@@ -287,6 +361,9 @@ class LauncherConfig:
         java_version: str | None = None,
         launcher_sha256: str | None = None,
         require_pinned_launcher_hash: bool | None = None,
+        manifest_public_key: str | None = None,
+        require_signed_manifest: bool | None = None,
+        require_pip_hashes: bool | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> LauncherConfig:
         """Load configuration from explicit overrides, environment variables, and ``launcher.json``.
@@ -378,6 +455,30 @@ class LauncherConfig:
             raw_file,
             "java_version",
         )
+        resolved_manifest_pub_key = _pick_str(
+            manifest_public_key,
+            env,
+            ENV_MANIFEST_PUBLIC_KEY,
+            raw_file,
+            "manifest_public_key",
+            default=None,
+        )
+        resolved_require_signed_manifest = _pick_bool(
+            require_signed_manifest,
+            env,
+            ENV_REQUIRE_SIGNED_MANIFEST,
+            raw_file,
+            "require_signed_manifest",
+            default=False,
+        )
+        resolved_require_pip_hashes = _pick_bool(
+            require_pip_hashes,
+            env,
+            ENV_REQUIRE_PIP_HASHES,
+            raw_file,
+            "require_pip_hashes",
+            default=False,
+        )
 
         return cls(
             server_url=resolved_server_url or "",
@@ -390,6 +491,9 @@ class LauncherConfig:
             get_pip_sha256=resolved_get_pip_sha,
             require_pinned_runtime_hashes=resolved_require_runtime_hashes,
             java_version=resolved_java_version,
+            manifest_public_key=resolved_manifest_pub_key,
+            require_signed_manifest=resolved_require_signed_manifest,
+            require_pip_hashes=resolved_require_pip_hashes,
             request_timeout=_pick_float(raw_file, "request_timeout", DEFAULT_REQUEST_TIMEOUT),
             connect_timeout=_pick_float(raw_file, "connect_timeout", DEFAULT_CONNECT_TIMEOUT),
             transfer_timeout=_pick_float(raw_file, "transfer_timeout", DEFAULT_TRANSFER_TIMEOUT),
@@ -408,12 +512,17 @@ __all__ = [
     "ENV_GET_PIP_SHA256",
     "ENV_JAVA_VERSION",
     "ENV_LAUNCHER_SHA256",
+    "ENV_MANIFEST_PUBLIC_KEY",
     "ENV_PYTHON_EMBED_SHA256",
     "ENV_REQUIRE_PINNED_LAUNCHER_HASH",
     "ENV_REQUIRE_PINNED_RUNTIME_HASHES",
+    "ENV_REQUIRE_PIP_HASHES",
+    "ENV_REQUIRE_SIGNED_MANIFEST",
     "ENV_SERVER_URL",
     "LOCALHOST_HOSTS",
     "LauncherConfig",
+    "decode_ed25519_public_key_bytes",
+    "validate_optional_ed25519_public_key",
     "validate_optional_sha256",
     "validate_server_url",
 ]

@@ -38,7 +38,7 @@ from peerhost.server.config import ServerSettings
 from peerhost.server.event_bus import EventBus
 from peerhost.server.peer_registry import AuthPrincipal
 from peerhost.server.proxy import ProxyError
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import (
     AdminMaintenanceError,
     EpochStaleError,
@@ -152,6 +152,7 @@ async def claim_session(
     response_model=SessionHeartbeatResponse,
 )
 async def heartbeat_session(
+    request: Request,
     response: Response,
     token: Annotated[str, Depends(require_bearer_token)],
     client_ip: Annotated[str, Depends(get_client_ip)],
@@ -161,8 +162,15 @@ async def heartbeat_session(
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> SessionHeartbeatResponse:
     """Atomically verify the Host Bearer JWT and extend the active Lease Lock."""
+    revoked_jti_limiter: RateLimiter | None = getattr(
+        request.app.state, "revoked_jti_limiter", None
+    )
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
 
     def _check_jti_limit(active_claims: VerifiedToken) -> None:
@@ -180,10 +188,20 @@ async def heartbeat_session(
     except RateLimitExceededError as exc:
         raise_rate_limited(exc.retry_after)
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -210,8 +228,15 @@ async def initiate_session_handoff(
     header_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> HandoffStateResponse | JSONResponse:
     """Initiate a coordinated zero-data-loss Lease Lock handoff as the active Host."""
+    revoked_jti_limiter: RateLimiter | None = getattr(
+        request.app.state, "revoked_jti_limiter", None
+    )
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
     enforce_jti_rate_limit(rate_limiter, "session_handoff", verified.jti)
     payload = await parse_optional_json_model(request, HandoffRequest)
@@ -238,10 +263,20 @@ async def initiate_session_handoff(
             caller_verified=verified,
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except HandoffUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -332,12 +367,21 @@ async def release_session(
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> Response:
     """Atomically verify the Host Bearer JWT and release the active Lease Lock."""
+    revoked_jti_limiter: RateLimiter | None = getattr(
+        request.app.state, "revoked_jti_limiter", None
+    )
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
 
     def _check_release_limit(_active_claims: VerifiedToken) -> None:
-        allowed, retry_after = rate_limiter.allow(f"session_release:{client_ip}")
+        allowed, retry_after = rate_limiter.allow(
+            f"session_release:{normalize_rate_limit_ip(client_ip)}"
+        )
         if not allowed:
             raise RateLimitExceededError(retry_after)
 
@@ -351,10 +395,20 @@ async def release_session(
     except RateLimitExceededError as exc:
         raise_rate_limited(exc.retry_after)
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),

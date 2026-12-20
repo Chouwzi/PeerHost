@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fnmatch
 import hashlib
 import inspect
@@ -72,7 +73,6 @@ from peerhost.shared.files import (
     EMPTY_BLAKE3,
     HASH_CHUNK_SIZE,
     StatCache,
-    async_sha256_file,
     blake3_bytes,
     is_valid_blake3,
     is_valid_sha256,
@@ -101,6 +101,7 @@ _default_logger = logging.getLogger(__name__)
 
 DEFAULT_DOWNLOAD_MAX_RETRIES: int = 3
 DEFAULT_WATCH_DEBOUNCE_MS: int = 300
+DEFAULT_MAX_SYNC_RAM_BYTES: int = 256 * 1024 * 1024  # 256 MiB aggregate RAM cap for snapshot blobs
 _MAX_RETRY_AFTER_SECONDS: float = 30.0
 _MAX_FETCH_BATCH_EST_BYTES: int = 32 * 1024 * 1024  # 32 MiB (< 64 MiB PHB1 wire cap)
 _MAX_COLD_ARCHIVE_ZSTD_WINDOW: int = 16 * 1024 * 1024  # 16 MiB
@@ -285,12 +286,26 @@ def _import_blake3() -> Any:
     return blake3
 
 
-def _read_regular_bytes_nofollow(resolved_root: Path, normalized_rel: str) -> bytes | None:
-    """Read a regular non-symlink file strictly under ``resolved_root``, or return ``None``."""
+def _is_server_managed(policy: SyncPolicy, rel_path: str) -> bool:
+    """Return ``True`` when ``rel_path`` is server-owned (manifest-included, non-uploadable)."""
+    checker = getattr(policy, "is_server_managed", None)
+    if callable(checker):
+        return bool(checker(rel_path))
+    return policy.should_include_in_manifest(rel_path) and not policy.can_upload(rel_path)[0]
+
+
+def _read_regular_bytes_nofollow(
+    resolved_root: Path,
+    normalized_rel: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+) -> bytes | None:
+    """Read a bounded regular non-symlink file strictly under ``resolved_root``, or ``None``."""
     safe_target = resolve_within(resolved_root, normalized_rel, reject_symlinks=True)
     if has_symlink_component(resolved_root, normalized_rel):
         raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
     try:
         fd = os.open(safe_target, flags)
     except FileNotFoundError:
@@ -302,6 +317,12 @@ def _read_regular_bytes_nofollow(resolved_root: Path, normalized_rel: str) -> by
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
+        if st.st_size > max_bytes:
+            raise PayloadTooLargeError(
+                f"Local file '{normalized_rel}' ({st.st_size} B) exceeds max_bytes={max_bytes}."
+            )
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         handle = os.fdopen(fd, "rb")
         transferred = True
     finally:
@@ -309,7 +330,167 @@ def _read_regular_bytes_nofollow(resolved_root: Path, normalized_rel: str) -> by
             with contextlib.suppress(OSError):
                 os.close(fd)
     with handle:
-        return handle.read()
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise PayloadTooLargeError(
+            f"Local file '{normalized_rel}' grew past max_bytes={max_bytes} while reading."
+        )
+    return data
+
+
+class _BoundedBlobStore:
+    """Snapshot blob store keeping RAM strictly within ``max_ram_bytes`` via temp spill files."""
+
+    def __init__(
+        self,
+        *,
+        max_ram_bytes: int,
+        max_blob_bytes: int,
+        spill_parent: Path | None = None,
+    ) -> None:
+        self._max_ram_bytes = max(1, max_ram_bytes)
+        self._max_blob_bytes = max(1, max_blob_bytes)
+        self._spill_parent = spill_parent
+        self._ram_blobs: dict[str, bytes] = {}
+        self._ram_bytes: int = 0
+        self._spilled: dict[str, Path] = {}
+        self._spill_dir: Path | None = None
+
+    @property
+    def ram_bytes(self) -> int:
+        return self._ram_bytes
+
+    @property
+    def spilled_count(self) -> int:
+        return len(self._spilled)
+
+    def __contains__(self, digest: object) -> bool:
+        return isinstance(digest, str) and (digest in self._ram_blobs or digest in self._spilled)
+
+    def keys(self) -> set[str]:
+        return set(self._ram_blobs) | set(self._spilled)
+
+    def _ensure_spill_dir(self) -> Path:
+        if self._spill_dir is not None:
+            return self._spill_dir
+        parent = self._spill_parent
+        if parent is not None:
+            if parent.is_symlink():
+                parent = None
+            else:
+                parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                if parent.is_symlink():
+                    parent = None
+        raw_dir = (
+            tempfile.mkdtemp(dir=parent, prefix=".ph-sync-spill-")
+            if parent is not None
+            else tempfile.mkdtemp(prefix=".ph-sync-spill-")
+        )
+        spill_dir = Path(raw_dir)
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.chmod(spill_dir, 0o700)
+        self._spill_dir = spill_dir
+        return spill_dir
+
+    def put(self, digest: str, data: bytes) -> None:
+        if digest == EMPTY_BLAKE3 or digest in self._ram_blobs or digest in self._spilled:
+            return
+        if not is_valid_blake3(digest):
+            raise IntegrityError(f"Refusing to store blob with invalid BLAKE3 digest: {digest!r}.")
+        size = len(data)
+        if size > self._max_blob_bytes:
+            raise PayloadTooLargeError(
+                f"Snapshot blob '{digest}' ({size} B) exceeds "
+                f"max_blob_bytes={self._max_blob_bytes}."
+            )
+        if self._ram_bytes + size <= self._max_ram_bytes:
+            self._ram_blobs[digest] = data
+            self._ram_bytes += size
+            return
+
+        spill_dir = self._ensure_spill_dir()
+        spill_path = spill_dir / f"{digest}.blob"
+        open_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(spill_path, open_flags, 0o600)
+        transferred = False
+        try:
+            handle = os.fdopen(fd, "wb")
+            transferred = True
+        finally:
+            if not transferred:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        try:
+            with handle:
+                handle.write(data)
+        except BaseException:
+            unlink_quietly(spill_path)
+            raise
+        self._spilled[digest] = spill_path
+
+    def get(self, digest: str) -> bytes:
+        if digest == EMPTY_BLAKE3:
+            return b""
+        ram_payload = self._ram_blobs.get(digest)
+        if ram_payload is not None:
+            return ram_payload
+        spill_path = self._spilled.get(digest)
+        if spill_path is None:
+            raise IntegrityError(f"Missing required snapshot blob '{digest}'.")
+        if self._spill_dir is None or self._spill_dir.is_symlink() or spill_path.is_symlink():
+            raise IntegrityError(f"Spilled snapshot blob '{digest}' path is unsafe.")
+        nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
+        try:
+            fd = os.open(spill_path, flags)
+        except OSError as exc:
+            raise IntegrityError(
+                f"Unable to read spilled snapshot blob '{digest}': {exc}"
+            ) from exc
+        transferred = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise IntegrityError(f"Spilled snapshot blob '{digest}' is not a regular file.")
+            if st.st_size > self._max_blob_bytes:
+                raise PayloadTooLargeError(
+                    f"Spilled snapshot blob '{digest}' ({st.st_size} B) exceeds limit."
+                )
+            if nonblock_flag and hasattr(os, "set_blocking"):
+                os.set_blocking(fd, True)
+            handle = os.fdopen(fd, "rb")
+            transferred = True
+        finally:
+            if not transferred:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        with handle:
+            data = handle.read(self._max_blob_bytes + 1)
+        if len(data) > self._max_blob_bytes:
+            raise PayloadTooLargeError(f"Spilled snapshot blob '{digest}' exceeded size limit.")
+        actual = blake3_bytes(data) if data else EMPTY_BLAKE3
+        if not verify_blake3(actual, digest):
+            raise IntegrityError(f"Spilled snapshot blob '{digest}' failed BLAKE3 verification.")
+        return data
+
+    def cleanup(self) -> None:
+        spilled_paths = list(self._spilled.values())
+        self._spilled.clear()
+        self._ram_blobs.clear()
+        self._ram_bytes = 0
+        for path in spilled_paths:
+            unlink_quietly(path)
+        spill_dir = self._spill_dir
+        self._spill_dir = None
+        if spill_dir is not None:
+            with contextlib.suppress(OSError):
+                spill_dir.rmdir()
 
 
 def _atomic_write_target_bytes(
@@ -717,18 +898,29 @@ def _verify_cold_entry_against_spec(
         # Server cold archives stream canonically compacted .mca files, whereas snapshots of
         # fragmented Host regions may record the larger uncompacted byte size and digest.
         if written <= spec.size_bytes:
-            try:
-                raw_mca = staged_path.read_bytes()
-            except OSError as exc:
-                raise IntegrityError(
-                    f"Cold archive anvil_mca entry '{normalized_rel}' is unreadable: {exc}"
-                ) from exc
             if not spec.chunks:
                 # F-17: Fragmented empty .mca (size_bytes >= 8192, chunks=[]) compacts to an
                 # exact 8192-byte zeroed Anvil header on cold-clone export.
-                if written == 8192 and raw_mca == (b"\x00" * 8192):
+                if written != 8192:
+                    raise IntegrityError(
+                        f"Cold archive anvil_mca entry '{normalized_rel}' size/BLAKE3 mismatch "
+                        f"(expected 8192-byte empty header, got {written})."
+                    )
+                try:
+                    raw_mca = staged_path.read_bytes()
+                except OSError as exc:
+                    raise IntegrityError(
+                        f"Cold archive anvil_mca entry '{normalized_rel}' is unreadable: {exc}"
+                    ) from exc
+                if raw_mca == (b"\x00" * 8192):
                     return
             else:
+                try:
+                    raw_mca = staged_path.read_bytes()
+                except OSError as exc:
+                    raise IntegrityError(
+                        f"Cold archive anvil_mca entry '{normalized_rel}' is unreadable: {exc}"
+                    ) from exc
                 try:
                     parsed = split_mca_chunks(raw_mca, max_bytes=max_file_bytes)
                 except AnvilFormatError as exc:
@@ -1161,7 +1353,7 @@ def _prune_stale_local_files(
             continue
         if policy.is_host_credential_path(rel_path):
             continue
-        is_protected = policy.is_restricted(rel_path) or policy.is_readonly(rel_path)
+        is_protected = _is_server_managed(policy, rel_path)
         if only_protected and not is_protected:
             continue
         if preserve_protected and is_protected:
@@ -1225,6 +1417,7 @@ class SyncEngine:
         max_upload_bytes: int | None = None,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
         max_manifest_entries: int = DEFAULT_MAX_MANIFEST_ENTRIES,
+        max_sync_ram_bytes: int = DEFAULT_MAX_SYNC_RAM_BYTES,
         allow_world_cloudflared: bool = False,
         expected_epoch: int | None = None,
         epoch_provider: Callable[[], int | None] | None = None,
@@ -1263,6 +1456,12 @@ class SyncEngine:
             or max_manifest_entries < 1
         ):
             raise ValueError("max_manifest_entries must be >= 1.")
+        if (
+            isinstance(max_sync_ram_bytes, bool)
+            or not isinstance(max_sync_ram_bytes, int)
+            or max_sync_ram_bytes < 1
+        ):
+            raise ValueError("max_sync_ram_bytes must be >= 1.")
         if expected_epoch is not None and (
             isinstance(expected_epoch, bool)
             or not isinstance(expected_epoch, int)
@@ -1284,6 +1483,7 @@ class SyncEngine:
         self._max_upload_bytes = max_upload_bytes
         self._max_download_bytes = max_download_bytes
         self._max_manifest_entries = max_manifest_entries
+        self._max_sync_ram_bytes = max_sync_ram_bytes
         self._allow_world_cloudflared = bool(allow_world_cloudflared)
         self._expected_epoch: int | None = expected_epoch
         self._epoch_provider = epoch_provider
@@ -1294,6 +1494,14 @@ class SyncEngine:
         self._upload_accepts_epoch = _supports_kwarg(
             coordinator.upload_world_file,
             "expected_epoch",
+        )
+        self._upload_accepts_file_obj = _supports_kwarg(
+            coordinator.upload_world_file,
+            "file_obj",
+        )
+        self._upload_accepts_content_length = _supports_kwarg(
+            coordinator.upload_world_file,
+            "content_length",
         )
         self._upload_semaphore = asyncio.Semaphore(sync_concurrency)
         self._in_flight: set[str] = set()
@@ -1408,7 +1616,10 @@ class SyncEngine:
 
     def update_policy(self, config: WorldSyncConfigResponse) -> SyncPolicy:
         """Derive and apply the active :class:`SyncPolicy` from server config."""
-        self._policy = SyncPolicy.from_server_config(config)
+        new_policy = SyncPolicy.from_server_config(config)
+        if new_policy != self._policy:
+            self._policy = new_policy
+            self.invalidate_protected_manifest_cache()
         self._max_upload_bytes = config.max_upload_bytes
         return self._policy
 
@@ -1917,7 +2128,7 @@ class SyncEngine:
 
                 if not policy.should_include_in_manifest(normalized_rel):
                     continue
-                if not (policy.is_restricted(normalized_rel) or policy.is_readonly(normalized_rel)):
+                if not _is_server_managed(policy, normalized_rel):
                     continue
 
                 if not is_valid_sha256(entry.hash):
@@ -2319,15 +2530,47 @@ class SyncEngine:
                     unlink_quietly(tmp_archive)
 
     @staticmethod
-    def _load_optional_cache_blob(cache_dir: Path | None, blob_hash: str) -> bytes | None:
+    def _load_optional_cache_blob(
+        cache_dir: Path | None,
+        blob_hash: str,
+        *,
+        max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+    ) -> bytes | None:
         if cache_dir is None or not is_valid_blake3(blob_hash):
             return None
-        candidate = cache_dir / "blobs" / blob_hash[:2] / blob_hash
+        blobs_root = cache_dir / "blobs"
+        bucket_dir = blobs_root / blob_hash[:2]
+        candidate = bucket_dir / blob_hash
         try:
-            if candidate.is_symlink() or not candidate.is_file():
-                return None
-            data = candidate.read_bytes()
+            for comp in (cache_dir, blobs_root, bucket_dir, candidate):
+                if comp.is_symlink():
+                    return None
+            nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
+            fd = os.open(candidate, flags)
         except OSError:
+            return None
+        transferred = False
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                return None
+            if nonblock_flag and hasattr(os, "set_blocking"):
+                os.set_blocking(fd, True)
+            handle = os.fdopen(fd, "rb")
+            transferred = True
+        except OSError:
+            return None
+        finally:
+            if not transferred:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        try:
+            with handle:
+                data = handle.read(max_bytes + 1)
+        except OSError:
+            return None
+        if len(data) > max_bytes:
             return None
         actual = blake3_bytes(data) if data else EMPTY_BLAKE3
         return data if verify_blake3(actual, blob_hash) else None
@@ -2505,14 +2748,26 @@ class SyncEngine:
             validated_specs.append((normalized_rel, target, spec))
 
         resolved_cache_dir: Path | None = None
+        spill_parent: Path | None = None
         if cache_dir is not None:
             expanded = cache_dir.expanduser()
             if not expanded.is_symlink():
                 resolved_cache_dir = expanded.resolve()
+                if (
+                    resolved_cache_dir != self._watch_dir
+                    and not resolved_cache_dir.is_relative_to(self._watch_dir)
+                    and not self._watch_dir.is_relative_to(resolved_cache_dir)
+                ):
+                    spill_parent = resolved_cache_dir
+
+        blob_store = _BoundedBlobStore(
+            max_ram_bytes=self._max_sync_ram_bytes,
+            max_blob_bytes=self._max_download_bytes,
+            spill_parent=spill_parent,
+        )
 
         def _inspect_local_and_plan() -> tuple[
             list[tuple[str, Path, SnapshotFileSpec]],
-            dict[str, bytes],
             set[str],
             set[str],
             dict[str, int],
@@ -2522,7 +2777,6 @@ class SyncEngine:
             int,
         ]:
             to_materialize: list[tuple[str, Path, SnapshotFileSpec]] = []
-            local_blobs: dict[str, bytes] = {}
             needed_blobs: set[str] = set()
             zstd_wanted: set[str] = set()
             size_hints: dict[str, int] = {}
@@ -2532,7 +2786,7 @@ class SyncEngine:
             skipped_count = 0
 
             # Pre-collect all blob hashes referenced by this snapshot so local reuse only
-            # retains relevant payloads in RAM.
+            # retains relevant payloads up to the aggregate RAM cap (spilling excess to disk).
             referenced_hashes: set[str] = set()
             for _, _, spec in validated_specs:
                 if spec.mode == "whole":
@@ -2551,7 +2805,20 @@ class SyncEngine:
 
             for normalized_rel, target, spec in validated_specs:
                 try:
-                    local_data = _read_regular_bytes_nofollow(self._watch_dir, normalized_rel)
+                    local_data = _read_regular_bytes_nofollow(
+                        self._watch_dir,
+                        normalized_rel,
+                        max_bytes=self._max_download_bytes,
+                    )
+                except PayloadTooLargeError as exc:
+                    self._log.warning(
+                        "[Sync] Local file %r exceeds max_download_bytes=%d; "
+                        "skipping local reuse and replacing from snapshot: %s",
+                        normalized_rel,
+                        self._max_download_bytes,
+                        exc,
+                    )
+                    local_data = None
                 except PathTraversalError as exc:
                     self._log.error("[Sync] Rejected symlinked path %r: %s", normalized_rel, exc)
                     failed_local.append(normalized_rel)
@@ -2580,13 +2847,15 @@ class SyncEngine:
                     if (
                         spec.size_bytes > 0
                         and target_hash != EMPTY_BLAKE3
-                        and target_hash not in local_blobs
+                        and target_hash not in blob_store
                     ):
                         cached_blob = self._load_optional_cache_blob(
-                            resolved_cache_dir, target_hash
+                            resolved_cache_dir,
+                            target_hash,
+                            max_bytes=self._max_download_bytes,
                         )
                         if cached_blob is not None:
-                            local_blobs[target_hash] = cached_blob
+                            blob_store.put(target_hash, cached_blob)
                         else:
                             needed_blobs.add(target_hash)
                     to_materialize.append((normalized_rel, target, spec))
@@ -2630,18 +2899,20 @@ class SyncEngine:
                                 skipped_count += 1
                                 continue
                             for b_hash, b_bytes in local_split.blobs.items():
-                                if b_hash in referenced_hashes and b_hash not in local_blobs:
-                                    local_blobs[b_hash] = b_bytes
+                                if b_hash in referenced_hashes and b_hash not in blob_store:
+                                    blob_store.put(b_hash, b_bytes)
 
                     for chunk in spec.chunks:
                         if chunk.payload_size == 0 or chunk.blob_hash == EMPTY_BLAKE3:
                             continue
-                        if chunk.blob_hash not in local_blobs:
+                        if chunk.blob_hash not in blob_store:
                             cached_blob = self._load_optional_cache_blob(
-                                resolved_cache_dir, chunk.blob_hash
+                                resolved_cache_dir,
+                                chunk.blob_hash,
+                                max_bytes=self._max_download_bytes,
                             )
                             if cached_blob is not None:
-                                local_blobs[chunk.blob_hash] = cached_blob
+                                blob_store.put(chunk.blob_hash, cached_blob)
                             else:
                                 needed_blobs.add(chunk.blob_hash)
                                 if should_zstd_compress_chunk(chunk.compression_type):
@@ -2669,18 +2940,20 @@ class SyncEngine:
                             local_fb = None
                         if local_fb is not None:
                             for b_hash, b_bytes in local_fb.blobs.items():
-                                if b_hash in referenced_hashes and b_hash not in local_blobs:
-                                    local_blobs[b_hash] = b_bytes
+                                if b_hash in referenced_hashes and b_hash not in blob_store:
+                                    blob_store.put(b_hash, b_bytes)
 
                     for chunk in spec.chunks:
                         if chunk.payload_size == 0 or chunk.blob_hash == EMPTY_BLAKE3:
                             continue
-                        if chunk.blob_hash not in local_blobs:
+                        if chunk.blob_hash not in blob_store:
                             cached_blob = self._load_optional_cache_blob(
-                                resolved_cache_dir, chunk.blob_hash
+                                resolved_cache_dir,
+                                chunk.blob_hash,
+                                max_bytes=self._max_download_bytes,
                             )
                             if cached_blob is not None:
-                                local_blobs[chunk.blob_hash] = cached_blob
+                                blob_store.put(chunk.blob_hash, cached_blob)
                             else:
                                 needed_blobs.add(chunk.blob_hash)
                     to_materialize.append((normalized_rel, target, spec))
@@ -2689,10 +2962,9 @@ class SyncEngine:
                 failed_local.append(normalized_rel)
 
             # Remove any blob satisfied by a later local file reuse.
-            needed_blobs.difference_update(local_blobs.keys())
+            needed_blobs.difference_update(blob_store.keys())
             return (
                 to_materialize,
-                local_blobs,
                 needed_blobs,
                 zstd_wanted,
                 size_hints,
@@ -2702,54 +2974,15 @@ class SyncEngine:
                 skipped_count,
             )
 
-        (
-            to_materialize,
-            local_blobs,
-            needed_blobs,
-            zstd_wanted,
-            size_hints,
-            failed_local,
-            unchanged_hashes,
-            unchanged_sizes,
-            skipped_count,
-        ) = await anyio.to_thread.run_sync(_inspect_local_and_plan)
-
-        report.skipped += skipped_count
-        report.failed.extend(failed_local)
-        report.manifest_hashes.update(unchanged_hashes)
-        self._known_server_hashes.update(unchanged_hashes)
-        self._known_server_sizes.update(unchanged_sizes)
-        report.total_candidates = len(to_materialize)
-
-        fetched_blobs: dict[str, bytes] = {}
-        ordered_needed = sorted(needed_blobs)
-        if ordered_needed:
-            est_total = sum(size_hints.get(h, 0) for h in ordered_needed)
-            self._progress.on_phase(phase_name, est_total)
-            try:
-                for batch in self._plan_fetch_batches(ordered_needed, size_hints):
-                    batch_zstd = [h for h in batch if h in zstd_wanted]
-                    got = await self._fetch_blob_batch_with_retry(
-                        coordinator,
-                        batch,
-                        zstd_hashes=batch_zstd,
-                        token=token,
-                    )
-                    for h, payload in got.items():
-                        fetched_blobs[h] = payload
-                        report.bytes_transferred += len(payload)
-                        self._progress.on_advance(h[:12], len(payload))
-            finally:
-                self._progress.on_complete(phase_name)
+        def _store_fetched_batch(batch_map: dict[str, bytes]) -> int:
+            total = 0
+            for h, payload in batch_map.items():
+                blob_store.put(h, payload)
+                total += len(payload)
+            return total
 
         def _get_blob(digest: str) -> bytes:
-            if digest == EMPTY_BLAKE3:
-                return b""
-            if digest in local_blobs:
-                return local_blobs[digest]
-            if digest in fetched_blobs:
-                return fetched_blobs[digest]
-            raise IntegrityError(f"Missing required snapshot blob '{digest}'.")
+            return blob_store.get(digest)
 
         def _assemble_and_write(
             normalized_rel: str,
@@ -2825,27 +3058,80 @@ class SyncEngine:
                 allow_world_cloudflared=self._allow_world_cloudflared,
             )
 
-        for normalized_rel, target, spec in to_materialize:
-            self._in_flight.add(normalized_rel)
+        try:
+            (
+                to_materialize,
+                needed_blobs,
+                zstd_wanted,
+                size_hints,
+                failed_local,
+                unchanged_hashes,
+                unchanged_sizes,
+                skipped_count,
+            ) = await anyio.to_thread.run_sync(_inspect_local_and_plan)
+
+            report.skipped += skipped_count
+            report.failed.extend(failed_local)
+            report.manifest_hashes.update(unchanged_hashes)
+            self._known_server_hashes.update(unchanged_hashes)
+            self._known_server_sizes.update(unchanged_sizes)
+            report.total_candidates = len(to_materialize)
+
+            ordered_needed = sorted(needed_blobs)
+            if ordered_needed:
+                est_total = sum(size_hints.get(h, 0) for h in ordered_needed)
+                self._progress.on_phase(phase_name, est_total)
+                try:
+                    for batch in self._plan_fetch_batches(ordered_needed, size_hints):
+                        batch_zstd = [h for h in batch if h in zstd_wanted]
+                        got = await self._fetch_blob_batch_with_retry(
+                            coordinator,
+                            batch,
+                            zstd_hashes=batch_zstd,
+                            token=token,
+                        )
+                        advances = [(h[:12], len(payload)) for h, payload in got.items()]
+                        batch_bytes = await anyio.to_thread.run_sync(_store_fetched_batch, got)
+                        got.clear()
+                        report.bytes_transferred += batch_bytes
+                        for short_h, sz in advances:
+                            self._progress.on_advance(short_h, sz)
+                finally:
+                    self._progress.on_complete(phase_name)
+
+            for normalized_rel, target, spec in to_materialize:
+                self._in_flight.add(normalized_rel)
+                try:
+                    st, sha_hex = await anyio.to_thread.run_sync(
+                        _assemble_and_write, normalized_rel, target, spec
+                    )
+                except (
+                    AnvilFormatError,
+                    IntegrityError,
+                    PayloadTooLargeError,
+                    PathTraversalError,
+                    OSError,
+                ) as exc:
+                    self._log.error(
+                        "[Sync] Failed assembling snapshot file %s: %s",
+                        normalized_rel,
+                        exc,
+                    )
+                    report.failed.append(normalized_rel)
+                else:
+                    self._stat_cache.set(normalized_rel, st.st_mtime_ns, st.st_size, sha_hex)
+                    self._known_server_hashes[normalized_rel] = sha_hex
+                    self._known_server_sizes[normalized_rel] = st.st_size
+                    report.manifest_hashes[normalized_rel] = sha_hex
+                    report.downloaded += 1
+                finally:
+                    self._in_flight.discard(normalized_rel)
+        finally:
             try:
-                st, sha_hex = await anyio.to_thread.run_sync(
-                    _assemble_and_write, normalized_rel, target, spec
-                )
-            except (AnvilFormatError, IntegrityError, PathTraversalError, OSError) as exc:
-                self._log.error(
-                    "[Sync] Failed assembling snapshot file %s: %s",
-                    normalized_rel,
-                    exc,
-                )
-                report.failed.append(normalized_rel)
-            else:
-                self._stat_cache.set(normalized_rel, st.st_mtime_ns, st.st_size, sha_hex)
-                self._known_server_hashes[normalized_rel] = sha_hex
-                self._known_server_sizes[normalized_rel] = st.st_size
-                report.manifest_hashes[normalized_rel] = sha_hex
-                report.downloaded += 1
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(blob_store.cleanup)
             finally:
-                self._in_flight.discard(normalized_rel)
+                blob_store.cleanup()
 
         if mirror:
             removed = await anyio.to_thread.run_sync(
@@ -2989,21 +3275,24 @@ class SyncEngine:
         file_hash: str,
         token: str,
         epoch: int | None,
+        *,
+        file_obj: BinaryIO | None = None,
+        content_length: int | None = None,
     ) -> Any:
+        upload_fn: Any = self._coordinator.upload_world_file
+        kwargs: dict[str, Any] = {}
         if epoch is not None and self._upload_accepts_epoch:
-            upload_fn: Any = self._coordinator.upload_world_file
-            return await upload_fn(
-                normalized_rel,
-                target,
-                file_hash,
-                token,
-                expected_epoch=epoch,
-            )
-        return await self._coordinator.upload_world_file(
+            kwargs["expected_epoch"] = epoch
+        if file_obj is not None and self._upload_accepts_file_obj:
+            kwargs["file_obj"] = file_obj
+            if content_length is not None and self._upload_accepts_content_length:
+                kwargs["content_length"] = content_length
+        return await upload_fn(
             normalized_rel,
             target,
             file_hash,
             token,
+            **kwargs,
         )
 
     async def upload_file(
@@ -3017,8 +3306,9 @@ class SyncEngine:
     ) -> bool:
         """Upload a single local World file with bounded retries and fresh per-attempt hashing.
 
-        Re-computes SHA-256 **inside** the retry loop so HTTP 400 integrity mismatches
-        caused by concurrent Minecraft saves retry with an up-to-date digest.
+        Re-computes SHA-256 **inside** the retry loop from the exact open file descriptor
+        passed to the upload transport so mid-upload symlink swaps are impossible and HTTP 400
+        integrity mismatches caused by concurrent Minecraft saves retry with an up-to-date digest.
         Retries transient HTTP ``429`` (honoring ``Retry-After``), HTTP ``408`` / network
         errors, HTTP ``5xx``, and transient file lock ``PermissionError`` (e.g. WinError 32).
         Marks concurrent or mid-upload mutations in ``_dirty_while_in_flight`` and
@@ -3043,10 +3333,7 @@ class SyncEngine:
         allowed, reason = self._policy.can_upload(normalized_rel)
         if not allowed:
             self._log.debug("[Upload] Blocked by policy (%s): %s", normalized_rel, reason)
-            if revert_on_policy_violation and (
-                self._policy.is_restricted(normalized_rel)
-                or self._policy.is_readonly(normalized_rel)
-            ):
+            if revert_on_policy_violation and _is_server_managed(self._policy, normalized_rel):
                 await self.revert_file(normalized_rel)
             return False
 
@@ -3061,6 +3348,72 @@ class SyncEngine:
             except OSError:
                 return None
             return st if stat.S_ISREG(st.st_mode) else None
+
+        def _open_and_hash_single_fd() -> tuple[os.stat_result, str, int, BinaryIO] | None:
+            if has_symlink_component(self._watch_dir, normalized_rel):
+                raise PathTraversalError(f"Path contains a symlink component: {normalized_rel!r}")
+            safe_target = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
+            if safe_target != target:
+                raise PathTraversalError(f"Path escaped watch_dir: {normalized_rel!r}")
+            nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+            open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
+            try:
+                fd = os.open(safe_target, open_flags)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                if getattr(exc, "errno", None) == errno.ELOOP:
+                    raise PathTraversalError(
+                        f"Path contains a symlink component: {normalized_rel!r}"
+                    ) from exc
+                raise
+            transferred = False
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+                if self._max_upload_bytes is not None and st.st_size > self._max_upload_bytes:
+                    raise PayloadTooLargeError(
+                        f"File '{normalized_rel}' ({st.st_size} B) exceeds "
+                        f"max_upload_bytes={self._max_upload_bytes}."
+                    )
+                if nonblock_flag and hasattr(os, "set_blocking"):
+                    os.set_blocking(fd, True)
+                hasher = hashlib.sha256()
+                total_read = 0
+                while True:
+                    chunk = os.read(fd, HASH_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    total_read += len(chunk)
+                    if (
+                        self._max_upload_bytes is not None
+                        and total_read > self._max_upload_bytes
+                    ):
+                        raise PayloadTooLargeError(
+                            f"File '{normalized_rel}' exceeded "
+                            f"max_upload_bytes={self._max_upload_bytes} while hashing."
+                        )
+                    hasher.update(chunk)
+                os.lseek(fd, 0, os.SEEK_SET)
+                handle = os.fdopen(fd, "rb")
+                transferred = True
+                return st, hasher.hexdigest(), total_read, handle
+            finally:
+                if not transferred:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+        async def _close_upload_handle(handle: BinaryIO | None) -> None:
+            if handle is not None and not handle.closed:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        with contextlib.suppress(OSError):
+                            await anyio.to_thread.run_sync(handle.close)
+                finally:
+                    if not handle.closed:
+                        with contextlib.suppress(OSError):
+                            handle.close()
 
         try:
             initial_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
@@ -3090,205 +3443,213 @@ class SyncEngine:
                     for attempt in range(self._upload_max_retries):
                         if self._epoch_halted:
                             return uploaded_any
+                        upload_handle: BinaryIO | None = None
+                        handle_to_close: BinaryIO | None = None
                         try:
-                            before_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
-                            if before_stat is None:
+                            try:
+                                opened = await anyio.to_thread.run_sync(_open_and_hash_single_fd)
+                            except PayloadTooLargeError as exc:
+                                self._log.warning("[Upload] Skipping %s: %s", normalized_rel, exc)
                                 return uploaded_any
-                            if (
-                                self._max_upload_bytes is not None
-                                and before_stat.st_size > self._max_upload_bytes
-                            ):
-                                self._log.warning(
-                                    "[Upload] Skipping %s (%d B exceeds max_upload_bytes=%d).",
-                                    normalized_rel,
-                                    before_stat.st_size,
-                                    self._max_upload_bytes,
-                                )
-                                return uploaded_any
-
-                            # Always hash freshly inside the retry loop to avoid stale digests.
-                            file_hash = await async_sha256_file(target)
-                            if await anyio.to_thread.run_sync(
-                                has_symlink_component, self._watch_dir, normalized_rel
-                            ):
-                                self._log.warning(
-                                    "[Upload] Aborting upload for symlinked path: %s",
-                                    normalized_rel,
-                                )
-                                return uploaded_any
-                        except (FileNotFoundError, PathTraversalError) as exc:
-                            self._log.debug(
-                                "[Upload] File unavailable (%s): %s",
-                                normalized_rel,
-                                exc,
-                            )
-                            return uploaded_any
-                        except OSError as exc:
-                            if _is_transient_permission_error(exc):
+                            except (FileNotFoundError, PathTraversalError) as exc:
                                 self._log.debug(
-                                    "[Upload] Locked file %s during hash (attempt %d/%d): %s",
+                                    "[Upload] File unavailable (%s): %s",
                                     normalized_rel,
-                                    attempt + 1,
-                                    self._upload_max_retries,
                                     exc,
                                 )
-                                if attempt + 1 < self._upload_max_retries:
-                                    delay = self._permission_retry_delay(attempt)
-                                    if delay > 0:
-                                        await asyncio.sleep(delay)
-                                    continue
                                 return uploaded_any
-                            self._log.debug(
-                                "[Upload] File unavailable (%s): %s",
-                                normalized_rel,
-                                exc,
-                            )
-                            return uploaded_any
+                            except OSError as exc:
+                                if _is_transient_permission_error(exc):
+                                    self._log.debug(
+                                        "[Upload] Locked file %s during hash (attempt %d/%d): %s",
+                                        normalized_rel,
+                                        attempt + 1,
+                                        self._upload_max_retries,
+                                        exc,
+                                    )
+                                    if attempt + 1 < self._upload_max_retries:
+                                        delay = self._permission_retry_delay(attempt)
+                                        if delay > 0:
+                                            await asyncio.sleep(delay)
+                                        continue
+                                    return uploaded_any
+                                self._log.debug(
+                                    "[Upload] File unavailable (%s): %s",
+                                    normalized_rel,
+                                    exc,
+                                )
+                                return uploaded_any
 
-                        if effective_known_hash is not None and verify_sha256(
-                            file_hash, effective_known_hash
-                        ):
-                            self._stat_cache.set(
-                                normalized_rel,
-                                before_stat.st_mtime_ns,
-                                before_stat.st_size,
-                                file_hash,
-                            )
-                            return uploaded_any
+                            if opened is None:
+                                return uploaded_any
+                            before_stat, file_hash, hashed_size, upload_handle = opened
 
-                        epoch = self._current_expected_epoch(expected_epoch)
-                        try:
-                            await self._call_upload_world_file(
-                                normalized_rel,
-                                target,
-                                file_hash,
-                                token,
-                                epoch,
-                            )
-                            after_stat = await anyio.to_thread.run_sync(_stat_regular_no_symlink)
-                            if (
-                                after_stat is not None
-                                and after_stat.st_mtime_ns == before_stat.st_mtime_ns
-                                and after_stat.st_size == before_stat.st_size
+                            if effective_known_hash is not None and verify_sha256(
+                                file_hash, effective_known_hash
                             ):
                                 self._stat_cache.set(
                                     normalized_rel,
                                     before_stat.st_mtime_ns,
-                                    before_stat.st_size,
+                                    hashed_size,
                                     file_hash,
                                 )
-                            elif after_stat is None:
-                                self._stat_cache.invalidate(normalized_rel)
-                                if self._active_watch_ctx is not None:
-                                    self._deleted_while_in_flight.add(normalized_rel)
-                            else:
-                                self._stat_cache.invalidate(normalized_rel)
-                                self._dirty_while_in_flight.add(normalized_rel)
-                            self._known_server_hashes[normalized_rel] = file_hash
-                            self._known_server_sizes[normalized_rel] = before_stat.st_size
-                            self._log.debug("[Upload] Uploaded %s", normalized_rel)
-                            uploaded_any = True
-                            pass_uploaded = True
-                            break
-                        except UnauthorizedError:
-                            fatal_stop = True
-                            raise
-                        except EpochStaleError as exc:
-                            fatal_stop = True
-                            self._log.warning(
-                                "[Upload] Epoch stale uploading %s (server epoch=%d); halting.",
-                                normalized_rel,
-                                exc.current_epoch,
-                            )
-                            ctx = self._active_watch_ctx
-                            self._handle_epoch_stale(
-                                exc,
-                                stop_event=ctx.stop_event if ctx is not None else None,
-                                on_epoch_stale=ctx.on_epoch_stale if ctx is not None else None,
-                            )
-                            raise
-                        except ForbiddenError:
-                            self._log.warning(
-                                "[Upload] Server rejected protected file: %s",
-                                normalized_rel,
-                            )
-                            if revert_on_policy_violation:
-                                await self.revert_file(normalized_rel)
-                            return uploaded_any
-                        except PayloadTooLargeError as exc:
-                            self._log.error(
-                                "[Upload] File too large (%s): %s", normalized_rel, exc
-                            )
-                            return uploaded_any
-                        except RateLimitedError as exc:
-                            self._log.warning(
-                                "[Upload] Rate limited uploading %s (attempt %d/%d, "
-                                "retry_after=%s): %s",
-                                normalized_rel,
-                                attempt + 1,
-                                self._upload_max_retries,
-                                exc.retry_after,
-                                exc,
-                            )
-                            if attempt + 1 < self._upload_max_retries:
-                                delay = self._retry_after_delay(exc.retry_after, attempt)
-                                if delay > 0:
-                                    await asyncio.sleep(delay)
-                        except IntegrityError:
-                            self._stat_cache.invalidate(normalized_rel)
-                            self._log.warning(
-                                "[Upload] Integrity mismatch for %s (attempt %d/%d); re-hashing.",
-                                normalized_rel,
-                                attempt + 1,
-                                self._upload_max_retries,
-                            )
-                            if (
-                                attempt + 1 < self._upload_max_retries
-                                and self._retry_base_delay > 0
-                            ):
-                                await asyncio.sleep(
-                                    min(self._retry_base_delay * (attempt + 1), 5.0)
+                                return uploaded_any
+
+                            if not self._upload_accepts_file_obj:
+                                handle_to_close = upload_handle
+                                upload_handle = None
+                                await _close_upload_handle(handle_to_close)
+
+                            epoch = self._current_expected_epoch(expected_epoch)
+                            try:
+                                try:
+                                    await self._call_upload_world_file(
+                                        normalized_rel,
+                                        target,
+                                        file_hash,
+                                        token,
+                                        epoch,
+                                        file_obj=upload_handle,
+                                        content_length=hashed_size,
+                                    )
+                                finally:
+                                    handle_to_close = upload_handle
+                                    upload_handle = None
+                                    await _close_upload_handle(handle_to_close)
+                                after_stat = await anyio.to_thread.run_sync(
+                                    _stat_regular_no_symlink
                                 )
-                        except (ServerError, NetworkError) as exc:
-                            self._log.warning(
-                                "[Upload] Transient error uploading %s (attempt %d/%d): %s",
-                                normalized_rel,
-                                attempt + 1,
-                                self._upload_max_retries,
-                                exc,
-                            )
-                            if (
-                                attempt + 1 < self._upload_max_retries
-                                and self._retry_base_delay > 0
-                            ):
-                                delay = min(self._retry_base_delay * (2**attempt), 10.0)
-                                await asyncio.sleep(delay)
-                        except FileNotFoundError as exc:
-                            self._log.debug("[Upload] Vanished file %s: %s", normalized_rel, exc)
-                            return uploaded_any
-                        except OSError as exc:
-                            if _is_transient_permission_error(exc):
-                                self._log.debug(
-                                    "[Upload] Locked file %s during upload (attempt %d/%d): %s",
+                                if (
+                                    after_stat is not None
+                                    and after_stat.st_ino == before_stat.st_ino
+                                    and after_stat.st_mtime_ns == before_stat.st_mtime_ns
+                                    and after_stat.st_size == hashed_size
+                                ):
+                                    self._stat_cache.set(
+                                        normalized_rel,
+                                        before_stat.st_mtime_ns,
+                                        hashed_size,
+                                        file_hash,
+                                    )
+                                elif after_stat is None:
+                                    self._stat_cache.invalidate(normalized_rel)
+                                    if self._active_watch_ctx is not None:
+                                        self._deleted_while_in_flight.add(normalized_rel)
+                                else:
+                                    self._stat_cache.invalidate(normalized_rel)
+                                    self._dirty_while_in_flight.add(normalized_rel)
+                                self._known_server_hashes[normalized_rel] = file_hash
+                                self._known_server_sizes[normalized_rel] = hashed_size
+                                self._log.debug("[Upload] Uploaded %s", normalized_rel)
+                                uploaded_any = True
+                                pass_uploaded = True
+                                break
+                            except UnauthorizedError:
+                                fatal_stop = True
+                                raise
+                            except EpochStaleError as exc:
+                                fatal_stop = True
+                                self._log.warning(
+                                    "[Upload] Epoch stale uploading %s (server epoch=%d); halting.",
+                                    normalized_rel,
+                                    exc.current_epoch,
+                                )
+                                ctx = self._active_watch_ctx
+                                self._handle_epoch_stale(
+                                    exc,
+                                    stop_event=ctx.stop_event if ctx is not None else None,
+                                    on_epoch_stale=ctx.on_epoch_stale if ctx is not None else None,
+                                )
+                                raise
+                            except ForbiddenError:
+                                self._log.warning(
+                                    "[Upload] Server rejected protected file: %s",
+                                    normalized_rel,
+                                )
+                                if revert_on_policy_violation:
+                                    await self.revert_file(normalized_rel)
+                                return uploaded_any
+                            except PayloadTooLargeError as exc:
+                                self._log.error(
+                                    "[Upload] File too large (%s): %s", normalized_rel, exc
+                                )
+                                return uploaded_any
+                            except RateLimitedError as exc:
+                                self._log.warning(
+                                    "[Upload] Rate limited uploading %s (attempt %d/%d, "
+                                    "retry_after=%s): %s",
+                                    normalized_rel,
+                                    attempt + 1,
+                                    self._upload_max_retries,
+                                    exc.retry_after,
+                                    exc,
+                                )
+                                if attempt + 1 < self._upload_max_retries:
+                                    delay = self._retry_after_delay(exc.retry_after, attempt)
+                                    if delay > 0:
+                                        await asyncio.sleep(delay)
+                            except IntegrityError:
+                                self._stat_cache.invalidate(normalized_rel)
+                                self._log.warning(
+                                    "[Upload] Integrity mismatch for %s (attempt %d/%d); "
+                                    "re-hashing.",
+                                    normalized_rel,
+                                    attempt + 1,
+                                    self._upload_max_retries,
+                                )
+                                if (
+                                    attempt + 1 < self._upload_max_retries
+                                    and self._retry_base_delay > 0
+                                ):
+                                    await asyncio.sleep(
+                                        min(self._retry_base_delay * (attempt + 1), 5.0)
+                                    )
+                            except (ServerError, NetworkError) as exc:
+                                self._log.warning(
+                                    "[Upload] Transient error uploading %s (attempt %d/%d): %s",
                                     normalized_rel,
                                     attempt + 1,
                                     self._upload_max_retries,
                                     exc,
                                 )
-                                if attempt + 1 < self._upload_max_retries:
-                                    delay = self._permission_retry_delay(attempt)
-                                    if delay > 0:
-                                        await asyncio.sleep(delay)
-                                    continue
-                            self._log.debug(
-                                "[Upload] OS error reading %s: %s", normalized_rel, exc
-                            )
-                            return uploaded_any
-                        except CoordinatorError as exc:
-                            self._log.error(
-                                "[Upload] Unexpected error for %s: %s", normalized_rel, exc
-                            )
-                            return uploaded_any
+                                if (
+                                    attempt + 1 < self._upload_max_retries
+                                    and self._retry_base_delay > 0
+                                ):
+                                    delay = min(self._retry_base_delay * (2**attempt), 10.0)
+                                    await asyncio.sleep(delay)
+                            except FileNotFoundError as exc:
+                                self._log.debug(
+                                    "[Upload] Vanished file %s: %s", normalized_rel, exc
+                                )
+                                return uploaded_any
+                            except OSError as exc:
+                                if _is_transient_permission_error(exc):
+                                    self._log.debug(
+                                        "[Upload] Locked file %s during upload (attempt %d/%d): %s",
+                                        normalized_rel,
+                                        attempt + 1,
+                                        self._upload_max_retries,
+                                        exc,
+                                    )
+                                    if attempt + 1 < self._upload_max_retries:
+                                        delay = self._permission_retry_delay(attempt)
+                                        if delay > 0:
+                                            await asyncio.sleep(delay)
+                                        continue
+                                self._log.debug(
+                                    "[Upload] OS error reading %s: %s", normalized_rel, exc
+                                )
+                                return uploaded_any
+                            except CoordinatorError as exc:
+                                self._log.error(
+                                    "[Upload] Unexpected error for %s: %s", normalized_rel, exc
+                                )
+                                return uploaded_any
+                        finally:
+                            handle_to_close = upload_handle
+                            upload_handle = None
+                            await _close_upload_handle(handle_to_close)
 
                     if not pass_uploaded:
                         self._log.error(
@@ -3774,9 +4135,7 @@ class SyncEngine:
                 return False
             if self._is_excluded_path(normalized_rel):
                 return False
-            if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(
-                normalized_rel
-            ):
+            if _is_server_managed(self._policy, normalized_rel):
                 # F-21: Pass deletions through too so _handle_watch_changes reverts them.
                 return True
             return True
@@ -3818,9 +4177,7 @@ class SyncEngine:
             if self._is_excluded_path(normalized_rel):
                 continue
 
-            if self._policy.is_restricted(normalized_rel) or self._policy.is_readonly(
-                normalized_rel
-            ):
+            if _is_server_managed(self._policy, normalized_rel):
                 verb = "deleted" if change == Change.deleted else "modified"
                 self._log.warning(
                     "[Sync] Protected file %s locally; scheduling revert: %s",
@@ -3962,6 +4319,7 @@ class SyncEngine:
 
 __all__ = [
     "DEFAULT_DOWNLOAD_MAX_RETRIES",
+    "DEFAULT_MAX_SYNC_RAM_BYTES",
     "DEFAULT_WATCH_DEBOUNCE_MS",
     "NullProgressSink",
     "ProgressSink",

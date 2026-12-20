@@ -2123,8 +2123,9 @@ class TestDifferentialReviewFailoverRegressions:
         res2 = await asyncio.wait_for(h2, timeout=2.0)
         assert res2.phase == "ABORT"
         assert hub.slot_allocator.get(promote2["slot_name"]) is None
-        assert hub.slot_allocator.get(intruder_slot.slot_name) is None
-        assert ("unregister_server", (intruder_slot.slot_name,)) in proxy.calls
+        # CR-S-04: Scoped abort fencing preserves unrelated active host-c session & slot.
+        assert hub.slot_allocator.get(intruder_slot.slot_name) is not None
+        assert ("unregister_server", (intruder_slot.slot_name,)) not in proxy.calls
 
         ws_a.push_disconnect()
         ws_b.push_disconnect()

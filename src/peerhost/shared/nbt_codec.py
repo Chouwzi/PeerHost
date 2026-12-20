@@ -82,6 +82,7 @@ _PROTECTED_VANILLA_ENTITIES: frozenset[str] = frozenset(
         "minecraft:zombie_villager",
         "minecraft:wandering_trader",
         "minecraft:iron_golem",
+        "minecraft:snow_golem",
         "minecraft:allay",
         "minecraft:sniffer",
         "minecraft:happy_ghast",
@@ -525,17 +526,30 @@ class _NbtReader:
         self._pos += length
         return raw.decode("utf-8", errors="replace")
 
-    def read_int_array(self) -> list[int]:
+    def read_int_array_prefix(self, limit: int) -> tuple[int, ...]:
+        """Read up to ``limit`` leading int32 values from ``TAG_Int_Array`` and skip the rest."""
         count = self.read_i32()
         if count < 0:
             raise NbtFormatError(f"Negative TAG_Int_Array length: {count}.")
         byte_len = count * 4
         self._ensure(byte_len)
-        if count == 0:
-            return []
-        vals = list(struct.unpack_from(f">{count}i", self._view, self._pos))
+        take = min(count, limit) if limit > 0 else 0
+        if take == 0:
+            vals: tuple[int, ...] = ()
+        else:
+            vals = tuple(int(v) for v in struct.unpack_from(f">{take}i", self._view, self._pos))
         self._pos += byte_len
         return vals
+
+    def skip_int_array_non_empty(self) -> bool:
+        """Skip a ``TAG_Int_Array`` in O(1) time/RAM and return whether it has ``count > 0``."""
+        count = self.read_i32()
+        if count < 0:
+            raise NbtFormatError(f"Negative TAG_Int_Array length: {count}.")
+        byte_len = count * 4
+        self._ensure(byte_len)
+        self._pos += byte_len
+        return count > 0
 
     def read_long_array(self) -> list[int]:
         count = self.read_i32()
@@ -565,6 +579,22 @@ class _NbtReader:
         if count * min_size > self._len - self._pos:
             raise NbtFormatError("NBT TAG_List element count exceeds remaining input bytes.")
         return elem_type, count
+
+    def skip_list_elements(self, elem_type: int, count: int, depth: int) -> None:
+        """Skip ``count`` ``TAG_List`` elements using an O(1) jump for fixed-size primitives."""
+        if count < 0:
+            raise NbtFormatError(f"Negative TAG_List length: {count}.")
+        if count == 0:
+            return
+        elem_fixed = _FIXED_TAG_SIZES.get(elem_type)
+        if elem_fixed is not None:
+            self._ensure(count * elem_fixed)
+            self._pos += count * elem_fixed
+            return
+        if elem_type not in _MIN_TAG_SIZES:
+            raise NbtFormatError(f"Invalid NBT list element tag id {elem_type} for non-empty list.")
+        for _ in range(count):
+            self.skip_payload(elem_type, depth)
 
     def open_root_compound(self) -> str:
         root_type = self.read_u8()
@@ -608,13 +638,7 @@ class _NbtReader:
             return
         if tag_id == _TAG_LIST:
             elem_type, count = self.read_list_header(depth)
-            elem_fixed = _FIXED_TAG_SIZES.get(elem_type)
-            if elem_fixed is not None:
-                self._ensure(count * elem_fixed)
-                self._pos += count * elem_fixed
-                return
-            for _ in range(count):
-                self.skip_payload(elem_type, depth + 1)
+            self.skip_list_elements(elem_type, count, depth + 1)
             return
         if tag_id == _TAG_COMPOUND:
             self._check_depth(depth)
@@ -637,6 +661,8 @@ def _maybe_decompress_nbt_file(raw_bytes: bytes | bytearray | memoryview) -> byt
         raise NbtDecompressionLimitError(
             f"Raw NBT payload ({len(view)}) exceeds maximum {MAX_RAW_NBT_BYTES} bytes."
         )
+    if isinstance(raw_bytes, bytes):
+        return raw_bytes
     return view.tobytes()
 
 
@@ -648,8 +674,7 @@ def _maybe_decompress_nbt_file(raw_bytes: bytes | bytearray | memoryview) -> byt
 def _read_palette_list(reader: _NbtReader, palette: set[str], depth: int) -> None:
     elem_type, count = reader.read_list_header(depth)
     if elem_type != _TAG_COMPOUND:
-        for _ in range(count):
-            reader.skip_payload(elem_type, depth + 1)
+        reader.skip_list_elements(elem_type, count, depth + 1)
         return
     for _ in range(count):
         reader._check_depth(depth + 1)
@@ -680,8 +705,7 @@ def _read_block_states_compound(reader: _NbtReader, palette: set[str], depth: in
 def _read_sections_list(reader: _NbtReader, palette: set[str], depth: int) -> None:
     elem_type, count = reader.read_list_header(depth)
     if elem_type != _TAG_COMPOUND:
-        for _ in range(count):
-            reader.skip_payload(elem_type, depth + 1)
+        reader.skip_list_elements(elem_type, count, depth + 1)
         return
     for _ in range(count):
         reader._check_depth(depth + 1)
@@ -726,8 +750,7 @@ def _scan_chunk_compound(
             elem_type, count = reader.read_list_header(depth + 1)
             if count > 0:
                 has_block_entities = True
-            for _ in range(count):
-                reader.skip_payload(elem_type, depth + 2)
+            reader.skip_list_elements(elem_type, count, depth + 2)
         elif name in ("sections", "Sections") and child_type == _TAG_LIST:
             _read_sections_list(reader, palette, depth + 1)
         elif allow_level_descent and name == "Level" and child_type == _TAG_COMPOUND:
@@ -766,11 +789,12 @@ def _is_protected_entity_id(entity_id: str) -> bool:
     lowered = entity_id.strip().lower()
     if not lowered:
         return False
-    if lowered in _PROTECTED_VANILLA_ENTITIES:
+    normalized = lowered if ":" in lowered else f"minecraft:{lowered}"
+    if normalized in _PROTECTED_VANILLA_ENTITIES:
         return True
-    if ":" in lowered and not lowered.startswith("minecraft:"):
+    if not normalized.startswith("minecraft:"):
         return True
-    local = lowered.split(":", 1)[1] if ":" in lowered else lowered
+    local = normalized.split(":", 1)[1]
     return (
         local.endswith("_boat")
         or local.endswith("_raft")
@@ -788,6 +812,22 @@ def _compound_is_non_empty(reader: _NbtReader, depth: int) -> bool:
         non_empty = True
         _ = reader.read_string()
         reader.skip_payload(child_type, depth + 1)
+
+
+def _equipment_has_protected_slot(reader: _NbtReader, depth: int) -> bool:
+    """Return ``True`` if MC 1.21.5+ ``equipment`` contains non-empty ``saddle`` or ``body``."""
+    reader._check_depth(depth)
+    protected = False
+    while True:
+        child_type = reader.read_u8()
+        if child_type == _TAG_END:
+            return protected
+        slot_name = reader.read_string()
+        if slot_name in ("saddle", "body") and child_type == _TAG_COMPOUND:
+            if _compound_is_non_empty(reader, depth + 1):
+                protected = True
+        else:
+            reader.skip_payload(child_type, depth + 1)
 
 
 def _scan_entity_compound(reader: _NbtReader, depth: int) -> bool:
@@ -811,14 +851,26 @@ def _scan_entity_compound(reader: _NbtReader, depth: int) -> bool:
             elif child_type == _TAG_COMPOUND:
                 if _compound_is_non_empty(reader, depth + 1):
                     protected = True
+            elif child_type == _TAG_LIST:
+                elem_type, count = reader.read_list_header(depth + 1)
+                if count > 0:
+                    protected = True
+                reader.skip_list_elements(elem_type, count, depth + 2)
             else:
                 reader.skip_payload(child_type, depth + 1)
-        elif name in ("PersistenceRequired", "Tame", "Saddle", "ChestedHorse") and (
-            child_type == _TAG_BYTE
-        ):
+        elif name in (
+            "PersistenceRequired",
+            "Tame",
+            "Saddle",
+            "ChestedHorse",
+            "FromBucket",
+        ) and child_type == _TAG_BYTE:
             if reader.read_i8() != 0:
                 protected = True
-        elif name in ("Owner", "SaddleItem", "Leash", "leash"):
+        elif name == "equipment" and child_type == _TAG_COMPOUND:
+            if _equipment_has_protected_slot(reader, depth + 1):
+                protected = True
+        elif name in ("Owner", "OwnerUUID", "SaddleItem", "Leash", "leash"):
             if child_type == _TAG_STRING:
                 if reader.read_string().strip():
                     protected = True
@@ -826,7 +878,7 @@ def _scan_entity_compound(reader: _NbtReader, depth: int) -> bool:
                 if _compound_is_non_empty(reader, depth + 1):
                     protected = True
             elif child_type == _TAG_INT_ARRAY:
-                if reader.read_int_array():
+                if reader.skip_int_array_non_empty():
                     protected = True
             else:
                 reader.skip_payload(child_type, depth + 1)
@@ -840,8 +892,7 @@ def _scan_entity_compound(reader: _NbtReader, depth: int) -> bool:
 def _scan_entities_list(reader: _NbtReader, depth: int) -> bool:
     elem_type, count = reader.read_list_header(depth)
     if elem_type != _TAG_COMPOUND:
-        for _ in range(count):
-            reader.skip_payload(elem_type, depth + 1)
+        reader.skip_list_elements(elem_type, count, depth + 1)
         return False
     protected = False
     for _ in range(count):
@@ -886,7 +937,7 @@ def _read_spawn_pos_compound(reader: _NbtReader, depth: int) -> tuple[int, int] 
             return spawn_chunk
         name = reader.read_string()
         if name == "pos" and child_type == _TAG_INT_ARRAY:
-            coords = reader.read_int_array()
+            coords = reader.read_int_array_prefix(3)
             if len(coords) >= 3:
                 spawn_chunk = (coords[0] >> 4, coords[2] >> 4)
         else:
@@ -999,7 +1050,7 @@ def _read_ticket_compound(
             ticket_type = reader.read_string().strip().lower()
         elif name == "chunk_pos":
             if child_type == _TAG_INT_ARRAY:
-                arr = reader.read_int_array()
+                arr = reader.read_int_array_prefix(2)
                 if len(arr) >= 2:
                     pos = (arr[0], arr[1])
             elif child_type == _TAG_LONG:
@@ -1007,11 +1058,13 @@ def _read_ticket_compound(
             elif child_type == _TAG_LIST:
                 elem_type, count = reader.read_list_header(depth + 1)
                 if elem_type == _TAG_INT and count >= 2:
-                    vals = [reader.read_i32() for _ in range(count)]
-                    pos = (vals[0], vals[1])
+                    cx = reader.read_i32()
+                    cz = reader.read_i32()
+                    pos = (cx, cz)
+                    if count > 2:
+                        reader.skip_list_elements(_TAG_INT, count - 2, depth + 2)
                 else:
-                    for _ in range(count):
-                        reader.skip_payload(elem_type, depth + 2)
+                    reader.skip_list_elements(elem_type, count, depth + 2)
             else:
                 reader.skip_payload(child_type, depth + 1)
         else:
@@ -1021,8 +1074,7 @@ def _read_ticket_compound(
 def _read_tickets_list(reader: _NbtReader, depth: int) -> set[tuple[int, int]]:
     elem_type, count = reader.read_list_header(depth)
     if elem_type != _TAG_COMPOUND:
-        for _ in range(count):
-            reader.skip_payload(elem_type, depth + 1)
+        reader.skip_list_elements(elem_type, count, depth + 1)
         return set()
     coords: set[tuple[int, int]] = set()
     for _ in range(count):

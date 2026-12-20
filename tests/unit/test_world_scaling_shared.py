@@ -8,6 +8,8 @@ import json
 import struct
 import subprocess
 import sys
+import time
+import tracemalloc
 import types
 import zlib
 from typing import Any
@@ -918,6 +920,417 @@ class TestNbtCodec:
         # Malformed truncated input raises NbtCodecError / NbtFormatError
         with pytest.raises(NbtCodecError):
             parse_chunk_tickets_forced(b"\x0a\x00\x05abc")
+
+    def test_parse_entities_protected_signals_mc_1_13_through_26_1(self) -> None:
+        # 1) CustomName as non-empty TAG_List (MC 1.21.5+ rich text components)
+        styled_name_list = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:cow"),
+                _nbt_list(
+                    "CustomName",
+                    _TAG_COMPOUND,
+                    [
+                        _nbt_compound(
+                            [
+                                _nbt_string("text", "Bessie"),
+                                _nbt_string("color", "gold"),
+                            ]
+                        )
+                    ],
+                ),
+            ]
+        )
+        # 2) MC 1.21.5+ equipment.saddle and equipment.body
+        equip_saddle = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:horse"),
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "equipment",
+                    _nbt_compound(
+                        [
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "saddle",
+                                _nbt_compound([_nbt_string("id", "minecraft:saddle")]),
+                            )
+                        ]
+                    ),
+                ),
+            ]
+        )
+        equip_body = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:wolf"),
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "equipment",
+                    _nbt_compound(
+                        [
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "body",
+                                _nbt_compound([_nbt_string("id", "minecraft:wolf_armor")]),
+                            )
+                        ]
+                    ),
+                ),
+            ]
+        )
+        # 3) MC 1.13-1.15 OwnerUUID (string and int-array)
+        owner_uuid_str = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:wolf"),
+                _nbt_string("OwnerUUID", "123e4567-e89b-12d3-a456-426614174000"),
+            ]
+        )
+        owner_uuid_ints = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:cat"),
+                _nbt_int_array("OwnerUUID", [1, 2, 3, 4]),
+            ]
+        )
+        # 4) FromBucket=1 (bucketed aquatic pet)
+        from_bucket = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:axolotl"),
+                _nbt_byte("FromBucket", 1),
+            ]
+        )
+        # 5) Un-namespaced vanilla IDs & minecraft:snow_golem
+        snow_golem_ns = _nbt_compound([_nbt_string("id", "minecraft:snow_golem")])
+        snow_golem_bare = _nbt_compound([_nbt_string("id", "snow_golem")])
+        villager_bare = _nbt_compound([_nbt_string("id", "villager")])
+        boat_bare = _nbt_compound([_nbt_string("id", "boat")])
+
+        for entity in (
+            styled_name_list,
+            equip_saddle,
+            equip_body,
+            owner_uuid_str,
+            owner_uuid_ints,
+            from_bucket,
+            snow_golem_ns,
+            snow_golem_bare,
+            villager_bare,
+            boat_bare,
+        ):
+            raw = _nbt_root([_nbt_list("Entities", _TAG_COMPOUND, [entity])])
+            assert parse_entities_have_protected(raw) is True
+
+        # Negative controls: must NOT falsely mark wild mobs as protected.
+        wild_gear = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:zombie"),
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "equipment",
+                    _nbt_compound(
+                        [
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "mainhand",
+                                _nbt_compound([_nbt_string("id", "minecraft:iron_sword")]),
+                            ),
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "head",
+                                _nbt_compound([_nbt_string("id", "minecraft:iron_helmet")]),
+                            ),
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "chest",
+                                _nbt_compound([_nbt_string("id", "minecraft:leather_chestplate")]),
+                            ),
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "legs",
+                                _nbt_compound([_nbt_string("id", "minecraft:leather_leggings")]),
+                            ),
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "feet",
+                                _nbt_compound([_nbt_string("id", "minecraft:leather_boots")]),
+                            ),
+                            _nbt_named(_TAG_COMPOUND, "saddle", _nbt_compound([])),
+                            _nbt_named(_TAG_COMPOUND, "body", _nbt_compound([])),
+                        ]
+                    ),
+                ),
+            ]
+        )
+        empty_custom_name_list = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:cow"),
+                _nbt_list("CustomName", _TAG_COMPOUND, []),
+            ]
+        )
+        empty_owner_uuid = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:wolf"),
+                _nbt_string("OwnerUUID", ""),
+                _nbt_int_array("Owner", []),
+            ]
+        )
+        wild_fish = _nbt_compound(
+            [
+                _nbt_string("id", "minecraft:cod"),
+                _nbt_byte("FromBucket", 0),
+            ]
+        )
+        bare_cow = _nbt_compound([_nbt_string("id", "cow")])
+
+        for entity in (
+            wild_gear,
+            empty_custom_name_list,
+            empty_owner_uuid,
+            wild_fish,
+            bare_cow,
+        ):
+            raw = _nbt_root([_nbt_list("Entities", _TAG_COMPOUND, [entity])])
+            assert parse_entities_have_protected(raw) is False
+
+    def test_crafted_large_tag_list_and_int_array_o1_cpu_and_ram(self) -> None:
+        # 1) 4 MiB TAG_List(TAG_Byte) inside block_entities, sections, palette, Entities, tickets
+        byte_count = 4 * 1024 * 1024
+        byte_list_payload = struct.pack(">Bi", _TAG_BYTE, byte_count) + (b"\x01" * byte_count)
+
+        chunk_be_nbt = _nbt_root(
+            [
+                _nbt_long("InhabitedTime", 10),
+                _nbt_named(_TAG_LIST, "block_entities", byte_list_payload),
+            ]
+        )
+        t0 = time.perf_counter()
+        info = parse_chunk_prune_metadata(chunk_be_nbt)
+        elapsed_be = time.perf_counter() - t0
+        assert info.has_block_entities is True
+        assert info.inhabited_time == 10
+        assert elapsed_be < 0.25
+
+        # Also check non-compound sections, palette, Entities, CustomName, tickets, chunk_pos.
+        chunk_sec_nbt = _nbt_root([_nbt_named(_TAG_LIST, "sections", byte_list_payload)])
+        t0 = time.perf_counter()
+        assert parse_chunk_prune_metadata(chunk_sec_nbt).palette_blocks == frozenset()
+        assert (time.perf_counter() - t0) < 0.25
+
+        chunk_pal_nbt = _nbt_root(
+            [
+                _nbt_list(
+                    "sections",
+                    _TAG_COMPOUND,
+                    [_nbt_compound([_nbt_named(_TAG_LIST, "palette", byte_list_payload)])],
+                )
+            ]
+        )
+        t0 = time.perf_counter()
+        assert parse_chunk_prune_metadata(chunk_pal_nbt).palette_blocks == frozenset()
+        assert (time.perf_counter() - t0) < 0.25
+
+        ent_bad_list = _nbt_root([_nbt_named(_TAG_LIST, "Entities", byte_list_payload)])
+        t0 = time.perf_counter()
+        assert parse_entities_have_protected(ent_bad_list) is False
+        assert (time.perf_counter() - t0) < 0.25
+
+        ent_name_bytes = _nbt_root(
+            [
+                _nbt_list(
+                    "Entities",
+                    _TAG_COMPOUND,
+                    [
+                        _nbt_compound(
+                            [
+                                _nbt_string("id", "minecraft:cow"),
+                                _nbt_named(_TAG_LIST, "CustomName", byte_list_payload),
+                            ]
+                        )
+                    ],
+                )
+            ]
+        )
+        t0 = time.perf_counter()
+        assert parse_entities_have_protected(ent_name_bytes) is True
+        assert (time.perf_counter() - t0) < 0.25
+
+        tkt_bad_list = _nbt_root(
+            [
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "data",
+                    _nbt_compound([_nbt_named(_TAG_LIST, "tickets", byte_list_payload)]),
+                )
+            ]
+        )
+        t0 = time.perf_counter()
+        assert parse_chunk_tickets_forced(tkt_bad_list) == set()
+        assert (time.perf_counter() - t0) < 0.25
+
+        tkt_bad_pos = _nbt_root(
+            [
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "data",
+                    _nbt_compound(
+                        [
+                            _nbt_list(
+                                "tickets",
+                                _TAG_COMPOUND,
+                                [
+                                    _nbt_compound(
+                                        [
+                                            _nbt_string("type", "minecraft:forced"),
+                                            _nbt_named(_TAG_LIST, "chunk_pos", byte_list_payload),
+                                        ]
+                                    )
+                                ],
+                            )
+                        ]
+                    ),
+                )
+            ]
+        )
+        t0 = time.perf_counter()
+        assert parse_chunk_tickets_forced(tkt_bad_pos) == set()
+        assert (time.perf_counter() - t0) < 0.25
+
+        # 2) 1M-element (4 MiB) TAG_List(TAG_Int) in chunk_pos: must read only 2 ints & skip rest.
+        int_count = 1_000_000
+        int_list_body = (
+            struct.pack(">Biii", _TAG_INT, int_count, -1, -2) + b"\x00" * ((int_count - 2) * 4)
+        )
+        ticket_list_pos = _nbt_root(
+            [
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "data",
+                    _nbt_compound(
+                        [
+                            _nbt_list(
+                                "tickets",
+                                _TAG_COMPOUND,
+                                [
+                                    _nbt_compound(
+                                        [
+                                            _nbt_string("type", "minecraft:forced"),
+                                            _nbt_named(_TAG_LIST, "chunk_pos", int_list_body),
+                                        ]
+                                    )
+                                ],
+                            )
+                        ]
+                    ),
+                )
+            ]
+        )
+        tracemalloc.start()
+        try:
+            t0 = time.perf_counter()
+            forced = parse_chunk_tickets_forced(ticket_list_pos)
+            elapsed_list_pos = time.perf_counter() - t0
+            _, peak_list_pos = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert forced == {(-1, -2)}
+        assert elapsed_list_pos < 0.25
+        assert peak_list_pos < 2 * 1024 * 1024
+
+        # 3) 1M-element (4 MiB) TAG_Int_Array in Owner, Data.spawn.pos, and chunk_pos: O(1) RAM.
+        int_arr_body = struct.pack(">iiii", int_count, -17, 64, -1) + (
+            b"\x00" * ((int_count - 3) * 4)
+        )
+
+        owner_big_nbt = _nbt_root(
+            [
+                _nbt_list(
+                    "Entities",
+                    _TAG_COMPOUND,
+                    [
+                        _nbt_compound(
+                            [
+                                _nbt_string("id", "minecraft:wolf"),
+                                _nbt_named(_TAG_INT_ARRAY, "Owner", int_arr_body),
+                            ]
+                        )
+                    ],
+                )
+            ]
+        )
+        tracemalloc.start()
+        try:
+            t0 = time.perf_counter()
+            has_prot = parse_entities_have_protected(owner_big_nbt)
+            elapsed_owner = time.perf_counter() - t0
+            _, peak_owner = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert has_prot is True
+        assert elapsed_owner < 0.25
+        assert peak_owner < 2 * 1024 * 1024
+
+        spawn_big_nbt = _nbt_root(
+            [
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "Data",
+                    _nbt_compound(
+                        [
+                            _nbt_named(
+                                _TAG_COMPOUND,
+                                "spawn",
+                                _nbt_compound([_nbt_named(_TAG_INT_ARRAY, "pos", int_arr_body)]),
+                            )
+                        ]
+                    ),
+                )
+            ]
+        )
+        tracemalloc.start()
+        try:
+            t0 = time.perf_counter()
+            spawn = parse_level_dat_spawn(spawn_big_nbt)
+            elapsed_spawn = time.perf_counter() - t0
+            _, peak_spawn = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert spawn == (-2, -1)
+        assert elapsed_spawn < 0.25
+        assert peak_spawn < 2 * 1024 * 1024
+
+        ticket_arr_nbt = _nbt_root(
+            [
+                _nbt_named(
+                    _TAG_COMPOUND,
+                    "data",
+                    _nbt_compound(
+                        [
+                            _nbt_list(
+                                "tickets",
+                                _TAG_COMPOUND,
+                                [
+                                    _nbt_compound(
+                                        [
+                                            _nbt_string("type", "minecraft:forced"),
+                                            _nbt_named(_TAG_INT_ARRAY, "chunk_pos", int_arr_body),
+                                        ]
+                                    )
+                                ],
+                            )
+                        ]
+                    ),
+                )
+            ]
+        )
+        tracemalloc.start()
+        try:
+            t0 = time.perf_counter()
+            forced_arr = parse_chunk_tickets_forced(ticket_arr_nbt)
+            elapsed_arr = time.perf_counter() - t0
+            _, peak_arr = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert forced_arr == {(-17, 64)}
+        assert elapsed_arr < 0.25
+        assert peak_arr < 2 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------

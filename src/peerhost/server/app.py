@@ -13,6 +13,8 @@ import contextlib
 import json
 import logging
 import os
+import secrets
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
@@ -24,6 +26,7 @@ import anyio
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from starlette.requests import HTTPConnection
 
 from peerhost import __version__
 from peerhost.server.admin_auth import AdminAuthService
@@ -37,11 +40,13 @@ from peerhost.server.api import (
 from peerhost.server.api.admin import AdminApiError
 from peerhost.server.api.deps import (
     get_telemetry_context_section,
+    is_https_request,
     record_recent_event,
     utc_now_iso,
 )
 from peerhost.server.audit_log import AuditLogStore
 from peerhost.server.auth import TokenService
+from peerhost.server.client_logs import ClientLogStore
 from peerhost.server.config import (
     ServerSettings,
     apply_admin_settings_overrides,
@@ -51,6 +56,7 @@ from peerhost.server.config import (
 from peerhost.server.distribution import ClientDistributionStore
 from peerhost.server.election import StandbyElection
 from peerhost.server.event_bus import EventBus
+from peerhost.server.peer_registry import PeerRegistryStore
 from peerhost.server.proxy import (
     GateConnectRpcAdapter,
     NullProxyAdapter,
@@ -65,11 +71,16 @@ from peerhost.server.tunnel import ApiTunnelManager
 from peerhost.server.world_store import WorldStore
 from peerhost.server.ws_hub import WS_MAX_FRAME_BYTES, WsHub
 from peerhost.shared.files import StatCache, read_json
+from peerhost.shared.logging_utils import NonBlockingJsonlLogWriter, request_id_var
 from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, SyncPolicy
 from peerhost.shared.protocol import (
+    REQUEST_ID_HEADER,
     ROUTE_ADMIN_API_PREFIX,
     ROUTE_ADMIN_PREFIX,
     ROUTE_WORLD_BLOBS_BATCH,
+    ROUTE_WORLD_BLOBS_FETCH,
+    ROUTE_WORLD_BLOBS_MISSING,
+    ROUTE_WORLD_CLIENT_LOGS,
     ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
     ROUTE_WORLD_SESSION,
@@ -97,13 +108,18 @@ _CONSOLE_RATE_LIMIT_WINDOW_SECONDS: int = 60
 _RECENT_EVENTS_MAXLEN: int = 50
 _DEFAULT_ADMIN_STATIC_DIR: Path = (Path(__file__).resolve().parent / "static").resolve()
 
-_DEFAULT_BODY_LIMIT_BYTES: int = 4 * 1024 * 1024
-_SNAPSHOT_COMMIT_BODY_LIMIT_BYTES: int = 32 * 1024 * 1024
+_DEFAULT_BODY_LIMIT_BYTES: int = 64 * 1024
+_CLIENT_LOGS_BODY_LIMIT_BYTES: int = 256 * 1024
+_BLOBS_JSON_BODY_LIMIT_BYTES: int = 512 * 1024
+_SNAPSHOT_COMMIT_BODY_LIMIT_BYTES: int = 8 * 1024 * 1024
 _ADMIN_FILE_CONTENT_BODY_LIMIT_BYTES: int = 3 * 1024 * 1024
 _ADMIN_UPLOAD_CHUNK_BODY_LIMIT_BYTES: int = 5 * 1024 * 1024
 _ADMIN_ADDON_BODY_LIMIT_BYTES: int = 256 * 1024 * 1024
 _FALLBACK_BATCH_WIRE_LIMIT_BYTES: int = 64 * 1024 * 1024
 _FALLBACK_WORLD_UPLOAD_LIMIT_BYTES: int = 100 * 1024 * 1024
+_DEFAULT_BODY_IDLE_TIMEOUT_SECONDS: float = 5.0
+_DEFAULT_BODY_TOTAL_TIMEOUT_SECONDS: float = 15.0
+_HSTS_HEADER_VALUE: bytes = b"max-age=31536000; includeSubDomains"
 
 _ASGIApp = Callable[
     [
@@ -130,6 +146,31 @@ class _BodyTooLargeError(Exception):
         return payload
 
 
+class _BodyReadTimeoutError(Exception):
+    """Internal ASGI guard error raised when a non-streaming request body stalls (F-06)."""
+
+    def __init__(self, *, is_admin_api: bool = False) -> None:
+        self.is_admin_api = is_admin_api
+        super().__init__("Request body read timed out.")
+
+    def to_response_body(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"detail": str(self)}
+        if self.is_admin_api:
+            payload["code"] = "REQUEST_TIMEOUT"
+        return payload
+
+
+def _is_streaming_upload_route(method: str, path: str) -> bool:
+    """Return ``True`` for large binary streaming routes that manage their own chunk timeouts."""
+    if method == "POST" and path == ROUTE_WORLD_BLOBS_BATCH:
+        return True
+    if method in ("POST", "PUT") and path == f"{ROUTE_ADMIN_API_PREFIX}/files/upload/chunk":
+        return True
+    if method == "POST" and path.startswith(f"{ROUTE_ADMIN_API_PREFIX}/addons/"):
+        return True
+    return method == "POST" and path.startswith(f"{ROUTE_WORLD_FILES}/")
+
+
 def _resolve_body_limit(
     method: str,
     path: str,
@@ -138,6 +179,10 @@ def _resolve_body_limit(
     """Resolve the pre-auth HTTP request body-size cap in bytes for ``(method, path)``."""
     if method == "POST" and path == ROUTE_WORLD_SNAPSHOTS:
         return _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES
+    if method == "POST" and path == ROUTE_WORLD_CLIENT_LOGS:
+        return _CLIENT_LOGS_BODY_LIMIT_BYTES
+    if method == "POST" and path in (ROUTE_WORLD_BLOBS_MISSING, ROUTE_WORLD_BLOBS_FETCH):
+        return _BLOBS_JSON_BODY_LIMIT_BYTES
     if method == "PUT" and path == f"{ROUTE_ADMIN_API_PREFIX}/files/content":
         return _ADMIN_FILE_CONTENT_BODY_LIMIT_BYTES
     if method == "POST" and path == ROUTE_WORLD_BLOBS_BATCH:
@@ -187,7 +232,7 @@ async def _send_asgi_json(
 
 
 class _RequestGuardMiddleware:
-    """Pure ASGI middleware for fail-closed admin 404 (SEC-09) and pre-auth body caps (SEC-02)."""
+    """Pure ASGI middleware for fail-closed admin 404 (SEC-09) and pre-auth body caps/timeouts."""
 
     def __init__(self, app: _ASGIApp, *, fastapi_app: FastAPI) -> None:
         self._app = app
@@ -227,9 +272,20 @@ class _RequestGuardMiddleware:
                 )
                 return
 
-        # SEC-02: Enforce per-route pre-auth HTTP body-size cap dynamically from app.state.settings.
+        # SEC-02 / F-06: Enforce per-route pre-auth HTTP body-size cap and body-read timeouts.
         settings: ServerSettings | None = getattr(self._fastapi_app.state, "settings", None)
         max_bytes = _resolve_body_limit(method, path, settings)
+        enforce_body_timeout = not _is_streaming_upload_route(method, path)
+        idle_timeout = (
+            settings.body_read_idle_timeout_seconds
+            if settings is not None
+            else _DEFAULT_BODY_IDLE_TIMEOUT_SECONDS
+        )
+        total_timeout = (
+            settings.body_read_total_timeout_seconds
+            if settings is not None
+            else _DEFAULT_BODY_TOTAL_TIMEOUT_SECONDS
+        )
 
         for raw_name, raw_value in scope.get("headers", ()):
             if raw_name.lower() == b"content-length":
@@ -246,11 +302,30 @@ class _RequestGuardMiddleware:
 
         received_bytes = 0
         response_started = False
+        body_done = False
+        body_started_mono: float | None = None
         too_large_error: _BodyTooLargeError | None = None
+        timeout_error: _BodyReadTimeoutError | None = None
 
         async def _bounded_receive() -> dict[str, Any]:
-            nonlocal received_bytes, too_large_error
-            message = await receive()
+            nonlocal received_bytes, too_large_error, timeout_error, body_done, body_started_mono
+            if enforce_body_timeout and not body_done:
+                now = time.monotonic()
+                if body_started_mono is None:
+                    body_started_mono = now
+                remaining_total = total_timeout - (now - body_started_mono)
+                if remaining_total <= 0:
+                    timeout_error = _BodyReadTimeoutError(is_admin_api=is_admin_api_route)
+                    raise timeout_error
+                wait_limit = min(idle_timeout, remaining_total)
+                try:
+                    message = await asyncio.wait_for(receive(), timeout=wait_limit)
+                except TimeoutError as exc:
+                    timeout_error = _BodyReadTimeoutError(is_admin_api=is_admin_api_route)
+                    raise timeout_error from exc
+            else:
+                message = await receive()
+
             if message.get("type") == "http.request":
                 chunk = message.get("body", b"")
                 if isinstance(chunk, (bytes, bytearray, memoryview)):
@@ -260,12 +335,14 @@ class _RequestGuardMiddleware:
                             max_bytes, is_admin_api=is_admin_api_route
                         )
                         raise too_large_error
+                if not message.get("more_body", False):
+                    body_done = True
             return message
 
         async def _tracked_send(message: dict[str, Any]) -> None:
             nonlocal response_started
-            if too_large_error is not None and not response_started:
-                # Suppress FastAPI's generic 400 body-parse error so we always return clean 413.
+            if (too_large_error is not None or timeout_error is not None) and not response_started:
+                # Suppress FastAPI's generic 400 body-parse error so we always return 413/408.
                 return
             if message.get("type") == "http.response.start":
                 response_started = True
@@ -277,6 +354,10 @@ class _RequestGuardMiddleware:
             too_large_error = exc
             if response_started:
                 raise
+        except _BodyReadTimeoutError as exc:
+            timeout_error = exc
+            if response_started:
+                raise
 
         if too_large_error is not None and not response_started:
             await _send_asgi_json(
@@ -285,13 +366,21 @@ class _RequestGuardMiddleware:
                 payload=too_large_error.to_response_body(),
                 head_only=(method == "HEAD"),
             )
+        elif timeout_error is not None and not response_started:
+            await _send_asgi_json(
+                send,
+                status_code=status.HTTP_408_REQUEST_TIMEOUT,
+                payload=timeout_error.to_response_body(),
+                head_only=(method == "HEAD"),
+            )
 
 
 class _SecurityHeadersMiddleware:
     """Pure ASGI middleware appending defensive HTTP response headers without buffering."""
 
-    def __init__(self, app: _ASGIApp) -> None:
+    def __init__(self, app: _ASGIApp, *, fastapi_app: FastAPI | None = None) -> None:
         self._app = app
+        self._fastapi_app = fastapi_app
 
     async def __call__(
         self,
@@ -315,12 +404,24 @@ class _SecurityHeadersMiddleware:
         )
         is_world_events_route = path == ROUTE_WORLD_EVENTS
 
+        settings: ServerSettings | None = (
+            getattr(self._fastapi_app.state, "settings", None)
+            if self._fastapi_app is not None
+            else None
+        )
+        if settings is not None:
+            https_active = is_https_request(HTTPConnection(scope), settings)
+        else:
+            https_active = str(scope.get("scheme", "")).lower() == "https"
+
         async def _send_with_headers(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
                 raw_headers: list[tuple[bytes, bytes]] = list(message.get("headers", []))
                 present = {key.lower() for key, _ in raw_headers}
                 if b"x-content-type-options" not in present:
                     raw_headers.append((b"x-content-type-options", b"nosniff"))
+                if https_active and b"strict-transport-security" not in present:
+                    raw_headers.append((b"strict-transport-security", _HSTS_HEADER_VALUE))
                 if is_admin_route:
                     if b"content-security-policy" not in present:
                         raw_headers.append((b"content-security-policy", _ADMIN_CSP))
@@ -341,6 +442,51 @@ class _SecurityHeadersMiddleware:
             await send(message)
 
         await self._app(scope, receive, _send_with_headers)
+
+
+class _RequestIdMiddleware:
+    """Pure ASGI middleware assigning a fresh server-generated ``X-Request-ID`` per HTTP call."""
+
+    _HEADER_BYTES: bytes = REQUEST_ID_HEADER.lower().encode("ascii")
+
+    def __init__(self, app: _ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[[], Awaitable[dict[str, Any]]],
+        send: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        req_id = secrets.token_hex(8)
+        state = scope.get("state")
+        if isinstance(state, dict):
+            state["request_id"] = req_id
+        else:
+            scope["state"] = {"request_id": req_id}
+
+        req_id_bytes = req_id.encode("ascii")
+        ctx_token = request_id_var.set(req_id)
+
+        async def _send_with_req_id(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers: list[tuple[bytes, bytes]] = [
+                    (k, v)
+                    for k, v in message.get("headers", [])
+                    if k.lower() != self._HEADER_BYTES
+                ]
+                raw_headers.append((self._HEADER_BYTES, req_id_bytes))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        try:
+            await self._app(scope, receive, _send_with_req_id)
+        finally:
+            request_id_var.reset(ctx_token)
 
 
 def _env_flag_enabled(name: str) -> bool:
@@ -419,9 +565,21 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_requests=settings.rate_limit_requests,
         window_seconds=settings.rate_limit_window_seconds,
     )
+    revoked_jti_limiter = RateLimiter(
+        max_requests=settings.rate_limit_requests,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
     console_rate_limiter = RateLimiter(
         max_requests=_CONSOLE_RATE_LIMIT_REQUESTS,
         window_seconds=_CONSOLE_RATE_LIMIT_WINDOW_SECONDS,
+    )
+    peer_audit_limiter = RateLimiter(
+        max_requests=30,
+        window_seconds=60,
+    )
+    client_log_limiter = RateLimiter(
+        max_requests=settings.client_log_rate_limit_per_minute,
+        window_seconds=60,
     )
     tunnel_manager = ApiTunnelManager(
         settings.resolved_tunnel_dir,
@@ -461,6 +619,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         suspect_seconds = dead_seconds * 0.5
 
     app.state.head_rev = 0
+    peer_registry = PeerRegistryStore(settings.resolved_meta_dir / "peers.db")
     ws_hub = WsHub(
         session_store,
         election,
@@ -469,18 +628,32 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         slot_allocator=slot_allocator,
         api_key=settings.api_key,
         require_api_key=settings.require_api_key,
+        peer_registry=peer_registry,
+        legacy_api_key_role=settings.legacy_api_key_role,
         auth_failure_limiter=auth_failure_limiter,
+        revoked_jti_limiter=revoked_jti_limiter,
         get_head_rev=lambda: int(getattr(app.state, "head_rev", 0)),
         limbo_server=settings.limbo_server,
         ping_interval_seconds=settings.ws_heartbeat_interval,
         suspect_seconds=suspect_seconds,
         dead_seconds=dead_seconds,
     )
+    audit_log = AuditLogStore(
+        settings.resolved_meta_dir / "audit.db",
+        max_rows=settings.admin_audit_max_rows,
+        event_bus=event_bus,
+    )
+    client_logs = ClientLogStore(
+        settings.resolved_meta_dir / "client_logs.db",
+        max_rows=settings.client_log_max_rows,
+        event_bus=event_bus,
+    )
     admin_auth = AdminAuthService(
         secret_key=settings.secret_key,
         admin_key=settings.admin_key,
         api_key=settings.api_key,
         session_ttl_seconds=settings.admin_session_ttl_seconds,
+        on_revoke_jti=audit_log.record_revoked_jti,
     )
     admin_files = AdminFileStore(
         settings.resolved_world_dir,
@@ -492,11 +665,6 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_world_files=settings.max_world_files,
         is_host_locked=lambda: _is_session_locked_sync(app),
         on_mutated=lambda _rel: app.state.world_store.invalidate_manifest_cache(),
-    )
-    audit_log = AuditLogStore(
-        settings.resolved_meta_dir / "audit.db",
-        max_rows=settings.admin_audit_max_rows,
-        event_bus=event_bus,
     )
 
     telemetry = TelemetryCollector(
@@ -517,7 +685,12 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.distribution_store = distribution_store
     app.state.rate_limiter = rate_limiter
     app.state.auth_failure_limiter = auth_failure_limiter
+    app.state.revoked_jti_limiter = revoked_jti_limiter
     app.state.console_rate_limiter = console_rate_limiter
+    app.state.peer_audit_limiter = peer_audit_limiter
+    app.state.client_log_limiter = client_log_limiter
+    app.state.peer_registry = peer_registry
+    app.state.blob_fetch_semaphore = asyncio.Semaphore(settings.max_concurrent_blob_fetches)
     app.state.tunnel_manager = tunnel_manager
     app.state.event_bus = event_bus
     app.state.snapshot_store = snapshot_store
@@ -528,11 +701,38 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.admin_auth = admin_auth
     app.state.admin_files = admin_files
     app.state.audit_log = audit_log
+    app.state.client_logs = client_logs
     app.state.telemetry = telemetry
     app.state.recent_events = deque(maxlen=_RECENT_EVENTS_MAXLEN)
     app.state.admin_static_dir = _DEFAULT_ADMIN_STATIC_DIR
     app.state.monitor_task = None
+    app.state.gc_task = None
+    app.state.server_log_writer = None
+    app.state.background_tasks = set()
     app.state.initialized = True
+
+
+async def _gc_orphan_blobs_loop(
+    snapshot_store: SnapshotStore,
+    *,
+    interval_seconds: float,
+    grace_seconds: float,
+) -> None:
+    """Background task periodically reclaiming expired orphan CAS blobs (F-09)."""
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            res = await snapshot_store.gc_unreferenced_blobs(grace_seconds=grace_seconds)
+            if res.deleted_blobs > 0:
+                logger.info(
+                    "Auto-GC reclaimed %d orphan blob(s) (%d bytes).",
+                    res.deleted_blobs,
+                    res.reclaimed_bytes,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error while running background orphan blob GC.")
 
 
 async def _monitor_sessions(
@@ -544,9 +744,9 @@ async def _monitor_sessions(
     """Background task periodically sweeping expired Lease Locks and publishing SSE alerts."""
     while True:
         try:
-            expired, expired_host_id, epoch = await session_store.sweep_expired_detail()
-            if expired:
-                ws_hub: WsHub | None = getattr(application.state, "ws_hub", None)
+            expired_sessions = await session_store.drain_expired_sessions()
+            ws_hub: WsHub | None = getattr(application.state, "ws_hub", None)
+            for expired_host_id, epoch in expired_sessions:
                 if ws_hub is not None:
                     ws_hub.demote_host(expired_host_id, expected_epoch=epoch)
                     if expired_host_id is not None:
@@ -564,6 +764,15 @@ async def _monitor_sessions(
                     event="session_expired",
                     data=payload,
                 )
+            if ws_hub is not None and ws_hub.slot_allocator.active_slots():
+                detail = await session_store.get_active_session_detail()
+                active_host_id = (
+                    detail["host_id"]
+                    if detail["is_locked"] and isinstance(detail["host_id"], str)
+                    else None
+                )
+                active_epoch = int(detail["host_epoch"])
+                await ws_hub.reconcile_stale_slots(active_host_id, active_epoch)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -601,6 +810,7 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         world_store: WorldStore = application.state.world_store
         snapshot_store: SnapshotStore = application.state.snapshot_store
         audit_log: AuditLogStore = application.state.audit_log
+        client_logs: ClientLogStore = application.state.client_logs
         admin_files: AdminFileStore = application.state.admin_files
         event_bus: EventBus = application.state.event_bus
         ws_hub: WsHub = application.state.ws_hub
@@ -610,6 +820,26 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         active_settings.resolved_world_dir.mkdir(parents=True, exist_ok=True)
         active_settings.resolved_meta_dir.mkdir(parents=True, exist_ok=True)
         active_settings.resolved_blobs_dir.mkdir(parents=True, exist_ok=True)
+
+        server_logger = logging.getLogger("peerhost.server")
+        prev_server_log_level: int | None = None
+        server_log_writer: NonBlockingJsonlLogWriter | None = None
+        if active_settings.server_log_file_enabled:
+            try:
+                server_log_path = active_settings.resolved_log_dir / "server.jsonl"
+                server_log_writer = await anyio.to_thread.run_sync(
+                    NonBlockingJsonlLogWriter,
+                    server_log_path,
+                )
+            except (OSError, ValueError) as exc:
+                logger.warning("Disabling server JSONL log writer: %s", exc)
+                server_log_writer = None
+            else:
+                if server_logger.level == logging.NOTSET:
+                    prev_server_log_level = server_logger.level
+                    server_logger.setLevel(logging.INFO)
+                server_logger.addHandler(server_log_writer.handler)
+                application.state.server_log_writer = server_log_writer
 
         # Safely load persisted non-secret allowlisted admin settings overrides if present.
         persisted_overrides = await anyio.to_thread.run_sync(
@@ -655,6 +885,16 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         # Open isolated SQLite WAL stores lazily on lifespan startup.
         await snapshot_store.open()
         await anyio.to_thread.run_sync(audit_log.open)
+        await anyio.to_thread.run_sync(client_logs.open)
+        persisted_revoked = await anyio.to_thread.run_sync(audit_log.load_active_revoked_jtis)
+        if persisted_revoked:
+            application.state.admin_auth.load_revoked_jtis(persisted_revoked)
+        startup_peer_registry: PeerRegistryStore | None = getattr(
+            application.state, "peer_registry", None
+        )
+        if startup_peer_registry is not None and startup_peer_registry.db_path.exists():
+            registered_peers = await startup_peer_registry.list_peers()
+            ws_hub.seed_known_peers(p.peer_id for p in registered_peers if p.active)
 
         # Threat model T2: seed monotonic host_epoch from persisted snapshot history.
         max_snap_epoch = await snapshot_store.max_epoch()
@@ -686,6 +926,17 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             name="peerhost-session-monitor",
         )
         application.state.monitor_task = monitor_task
+        gc_task: asyncio.Task[None] | None = None
+        if active_settings.orphan_gc_interval_seconds > 0:
+            gc_task = asyncio.create_task(
+                _gc_orphan_blobs_loop(
+                    snapshot_store,
+                    interval_seconds=active_settings.orphan_gc_interval_seconds,
+                    grace_seconds=active_settings.orphan_gc_grace_seconds,
+                ),
+                name="peerhost-orphan-blob-gc",
+            )
+        application.state.gc_task = gc_task
         await ws_hub.start()
 
         if active_settings.enable_tunnel:
@@ -696,16 +947,42 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         finally:
             logger.info("PeerHost Coordinator Server shutting down.")
             application.state.monitor_task = None
+            application.state.gc_task = None
             if not monitor_task.done():
                 monitor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor_task
+            if gc_task is not None:
+                if not gc_task.done():
+                    gc_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await gc_task
+            bg_tasks: set[asyncio.Task[Any]] = getattr(application.state, "background_tasks", set())
+            for task in list(bg_tasks):
+                if not task.done():
+                    task.cancel()
+            for task in list(bg_tasks):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            bg_tasks.clear()
             await ws_hub.stop()
             event_bus.close_all()
             await proxy.close()
             await snapshot_store.close()
+            await anyio.to_thread.run_sync(client_logs.close)
             await anyio.to_thread.run_sync(audit_log.close)
+            peer_registry: PeerRegistryStore | None = getattr(
+                application.state, "peer_registry", None
+            )
+            if peer_registry is not None:
+                await peer_registry.close()
             await tunnel_manager.stop()
+            if server_log_writer is not None:
+                server_logger.removeHandler(server_log_writer.handler)
+                if prev_server_log_level is not None:
+                    server_logger.setLevel(prev_server_log_level)
+                application.state.server_log_writer = None
+                await anyio.to_thread.run_sync(server_log_writer.close)
 
     docs_enabled = (
         settings.enable_docs
@@ -720,10 +997,11 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
     )
-    # Middleware order (LIFO): _SecurityHeadersMiddleware runs outermost so even
-    # _RequestGuardMiddleware 404/413 responses receive defensive headers.
+    # Middleware order (LIFO): _RequestIdMiddleware runs outermost so every HTTP response
+    # (including 404/408/413 from _RequestGuardMiddleware) gets a server-generated X-Request-ID.
     application.add_middleware(_RequestGuardMiddleware, fastapi_app=application)
-    application.add_middleware(_SecurityHeadersMiddleware)
+    application.add_middleware(_SecurityHeadersMiddleware, fastapi_app=application)
+    application.add_middleware(_RequestIdMiddleware)
 
     if settings is not None:
         _attach_services(application, settings)
@@ -737,6 +1015,16 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
     ) -> JSONResponse:
         return JSONResponse(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            content=exc.to_response_body(),
+        )
+
+    @application.exception_handler(_BodyReadTimeoutError)
+    async def _body_read_timeout_exception_handler(
+        _request: Request,
+        exc: _BodyReadTimeoutError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_408_REQUEST_TIMEOUT,
             content=exc.to_response_body(),
         )
 

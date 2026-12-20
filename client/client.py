@@ -7,6 +7,7 @@ performing any import-time side effects.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import sys
 from collections.abc import Sequence
@@ -14,19 +15,21 @@ from pathlib import Path
 
 
 def _ensure_peerhost_importable() -> None:
+    here = Path(__file__).resolve().parent
+    bundle_dir = here / "peerhost"
+    if bundle_dir.is_dir():
+        here_str = str(here)
+        if not sys.path or sys.path[0] != here_str:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(here_str)
+            sys.path.insert(0, here_str)
+        return
+
     if importlib.util.find_spec("peerhost") is not None:
         return
 
-    here = Path(__file__).resolve().parent
-    bundle_dir = here / "peerhost"
     repo_src_dir = here.parent / "src"
-
-    if bundle_dir.is_dir():
-        candidate = str(here)
-    elif (repo_src_dir / "peerhost").is_dir():
-        candidate = str(repo_src_dir)
-    else:
-        candidate = str(here)
+    candidate = str(repo_src_dir) if (repo_src_dir / "peerhost").is_dir() else str(here)
 
     if candidate not in sys.path:
         sys.path.insert(0, candidate)

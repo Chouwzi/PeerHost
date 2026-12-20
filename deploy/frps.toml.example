@@ -57,4 +57,13 @@ transport.maxPoolCount = 5
 # Avoid leaking internal server state to unauthenticated callers.
 detailedErrorsToClient = false
 
+# SECURITY (F-10): Restrict NewProxy slot binding strictly to active Host slots allocated by
+# the Coordinator via its loopback-only HTTP plugin hook (`POST /internal/frps/hook`).
+# Set PEERHOST_FRPS_HOOK_SECRET on the Coordinator and pass the matching header below:
+# [[httpPlugins]]
+# name = "peerhost-slot-auth"
+# addr = "127.0.0.1:8000"
+# path = "/internal/frps/hook"
+# ops = ["NewProxy"]
+
 # Dashboard (`webServer.port`) is intentionally omitted / disabled — NO public dashboard.

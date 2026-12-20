@@ -2,31 +2,41 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import ipaddress
+import json
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, BinaryIO, NoReturn, cast
+from typing import Annotated, Any, BinaryIO, NoReturn, TypeVar, cast
 
 import anyio
 from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ValidationError
 from starlette.requests import HTTPConnection
 
 from peerhost.server.admin_auth import AdminAuthService
 from peerhost.server.admin_files import AdminFileStore
 from peerhost.server.audit_log import AuditLogStore
 from peerhost.server.auth import TokenService, VerifiedToken
+from peerhost.server.client_logs import ClientLogStore
 from peerhost.server.config import ProxyNetwork, ServerSettings
 from peerhost.server.distribution import ClientDistributionStore
 from peerhost.server.election import StandbyElection
 from peerhost.server.event_bus import EventBus
+from peerhost.server.peer_registry import (
+    AuthPrincipal,
+    PeerRegistryStore,
+    is_peer_token_format,
+)
 from peerhost.server.proxy import ProxyPort
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import (
     EpochStaleError,
     SessionStore,
@@ -107,6 +117,11 @@ def get_auth_failure_limiter(request: Request) -> RateLimiter:
     return cast(RateLimiter, _state_attr(request, "auth_failure_limiter"))
 
 
+def get_revoked_jti_limiter(request: Request) -> RateLimiter:
+    """Return the dedicated :class:`RateLimiter` isolating ``revoked_jti`` keys (F-14)."""
+    return cast(RateLimiter, _state_attr(request, "revoked_jti_limiter"))
+
+
 def get_snapshot_store(request: Request) -> SnapshotStore:
     """Return the bound :class:`SnapshotStore` instance."""
     return cast(SnapshotStore, _state_attr(request, "snapshot_store"))
@@ -155,6 +170,21 @@ def get_telemetry(request: Request) -> TelemetryCollector:
 def get_console_rate_limiter(request: Request) -> RateLimiter:
     """Return the dedicated admin console command :class:`RateLimiter` (15 req / 60s)."""
     return cast(RateLimiter, _state_attr(request, "console_rate_limiter"))
+
+
+def get_peer_registry(request: Request) -> PeerRegistryStore:
+    """Return the bound :class:`PeerRegistryStore` instance."""
+    return cast(PeerRegistryStore, _state_attr(request, "peer_registry"))
+
+
+def get_client_logs(request: Request) -> ClientLogStore:
+    """Return the bound :class:`ClientLogStore` instance."""
+    return cast(ClientLogStore, _state_attr(request, "client_logs"))
+
+
+def get_client_log_limiter(request: Request) -> RateLimiter:
+    """Return the dedicated per-peer rate limiter for ``POST /world/client-logs``."""
+    return cast(RateLimiter, _state_attr(request, "client_log_limiter"))
 
 
 def _parse_ip(raw: str) -> IPAddress | None:
@@ -246,7 +276,7 @@ def get_client_ip(
     return extract_client_ip(request, settings)
 
 
-def is_https_request(request: Request, settings: ServerSettings) -> bool:
+def is_https_request(request: HTTPConnection, settings: ServerSettings) -> bool:
     """Return ``True`` when the request arrived over HTTPS directly or via a trusted proxy."""
     if request.url.scheme.lower() == "https":
         return True
@@ -340,14 +370,17 @@ def record_auth_failure(
     client_ip: str,
     *,
     revoked_jti: str | None = None,
+    revoked_jti_limiter: RateLimiter | None = None,
 ) -> None:
     """Record a failed authentication attempt; raise HTTP 429 once the budget is exceeded."""
+    jti_limiter = revoked_jti_limiter if revoked_jti_limiter is not None else auth_failure_limiter
     if revoked_jti:
-        jti_allowed, jti_retry = auth_failure_limiter.allow(f"revoked_jti:{revoked_jti}")
+        jti_allowed, jti_retry = jti_limiter.allow(f"revoked_jti:{revoked_jti}")
     else:
         jti_allowed, jti_retry = True, 0
 
-    ip_allowed, ip_retry = auth_failure_limiter.allow(f"auth_failure:{client_ip}")
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    ip_allowed, ip_retry = auth_failure_limiter.allow(f"auth_failure:{norm_ip}")
     if not ip_allowed:
         raise_rate_limited(ip_retry)
     if not jti_allowed:
@@ -394,24 +427,67 @@ def require_bearer_token(
     return token
 
 
-def require_api_key(
+async def resolve_api_key_principal(
+    x_api_key: str | None,
+    settings: ServerSettings,
+    peer_registry: PeerRegistryStore | None,
+) -> AuthPrincipal | None:
+    """Resolve an ``X-API-Key`` header into an :class:`AuthPrincipal` (per-peer or legacy)."""
+    if is_peer_token_format(x_api_key):
+        if peer_registry is None:
+            return None
+        return await peer_registry.authenticate_token(x_api_key)
+    if not settings.require_api_key and not settings.api_key:
+        return AuthPrincipal(peer_id=None, role="host", is_legacy=True)
+    if settings.legacy_api_key_role == "disabled":
+        return None
+    if settings.api_key and TokenService.verify_api_key(x_api_key, settings.api_key):
+        return AuthPrincipal(
+            peer_id=None,
+            role=settings.legacy_api_key_role,
+            is_legacy=True,
+        )
+    return None
+
+
+async def require_api_key(
     settings: Annotated[ServerSettings, Depends(get_settings)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
     x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
-) -> None:
-    """Enforce ``X-API-Key`` when ``require_api_key`` is enabled or an API key is configured."""
-    if not settings.require_api_key and not settings.api_key:
-        return
-    allowed, retry_after = auth_failure_limiter.check(f"auth_failure:{client_ip}")
+) -> AuthPrincipal:
+    """Enforce ``X-API-Key`` (per-peer ``phk_`` token or legacy key) and return principal."""
+    if (
+        not settings.require_api_key
+        and not settings.api_key
+        and not is_peer_token_format(x_api_key)
+    ):
+        return AuthPrincipal(peer_id=None, role="host", is_legacy=True)
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    allowed, retry_after = auth_failure_limiter.check(f"auth_failure:{norm_ip}")
     if not allowed:
         raise_rate_limited(retry_after)
-    if not TokenService.verify_api_key(x_api_key, settings.api_key):
+    principal = await resolve_api_key_principal(x_api_key, settings, peer_registry)
+    if principal is None:
         record_auth_failure(auth_failure_limiter, client_ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key.",
         )
+    return principal
+
+
+async def require_host_api_key(
+    principal: Annotated[AuthPrincipal, Depends(require_api_key)],
+) -> AuthPrincipal:
+    """Require an authenticated caller with ``host`` RBAC role (F-01)."""
+    if principal.role != "host":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Authenticated peer does not have 'host' privileges.",
+        )
+    return principal
 
 
 def decode_and_check_revoked_bearer(
@@ -419,6 +495,8 @@ def decode_and_check_revoked_bearer(
     session_store: SessionStore,
     auth_failure_limiter: RateLimiter,
     client_ip: str,
+    *,
+    revoked_jti_limiter: RateLimiter | None = None,
 ) -> VerifiedToken:
     """Cryptographically decode ``token`` and reject throttled revoked JTIs without locking."""
     try:
@@ -431,7 +509,8 @@ def decode_and_check_revoked_bearer(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    jti_allowed, jti_retry = auth_failure_limiter.check(f"revoked_jti:{verified.jti}")
+    jti_limiter = revoked_jti_limiter if revoked_jti_limiter is not None else auth_failure_limiter
+    jti_allowed, jti_retry = jti_limiter.check(f"revoked_jti:{verified.jti}")
     if not jti_allowed:
         raise_rate_limited(jti_retry)
     return verified
@@ -442,11 +521,16 @@ async def require_host_session(
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    revoked_jti_limiter: Annotated[RateLimiter, Depends(get_revoked_jti_limiter)],
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> tuple[str, VerifiedToken]:
     """Verify the Bearer JWT once atomically against the active Lease Lock and optional epoch."""
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
     try:
         active_claims = await session_store.verify_active_host_claims(
@@ -455,10 +539,20 @@ async def require_host_session(
             verified=verified,
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -479,12 +573,16 @@ async def require_read_auth(
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    revoked_jti_limiter: Annotated[RateLimiter, Depends(get_revoked_jti_limiter)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
     x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
-) -> None:
-    """Authorize read routes via ``X-API-Key`` or active Bearer JWT unless anonymous."""
+) -> AuthPrincipal | None:
+    """Authorize read routes via per-peer/legacy ``X-API-Key`` or active Bearer JWT."""
     if settings.allow_anonymous_read:
-        return
+        if is_peer_token_format(x_api_key):
+            return await peer_registry.authenticate_token(x_api_key)
+        return None
 
     revoked_jti: str | None = None
     token = extract_bearer_token(authorization)
@@ -494,27 +592,111 @@ async def require_read_auth(
         except SessionUnauthorizedError:
             verified = None
         if verified is not None:
-            jti_allowed, _ = auth_failure_limiter.check(f"revoked_jti:{verified.jti}")
+            jti_allowed, _ = revoked_jti_limiter.check(f"revoked_jti:{verified.jti}")
             if jti_allowed:
                 try:
-                    await session_store.verify_active_host(token, verified=verified)
-                    return
+                    active_subject = await session_store.verify_active_host(
+                        token, verified=verified
+                    )
+                    return AuthPrincipal(peer_id=active_subject, role="host", is_legacy=False)
                 except (SessionUnauthorizedError, EpochStaleError):
                     revoked_jti = verified.jti
             else:
                 revoked_jti = verified.jti
 
-    ip_allowed, ip_retry = auth_failure_limiter.check(f"auth_failure:{client_ip}")
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    ip_allowed, ip_retry = auth_failure_limiter.check(f"auth_failure:{norm_ip}")
     if not ip_allowed:
         raise_rate_limited(ip_retry)
 
-    if settings.api_key and TokenService.verify_api_key(x_api_key, settings.api_key):
-        return
+    if is_peer_token_format(x_api_key):
+        principal = await peer_registry.authenticate_token(x_api_key)
+        if principal is not None:
+            return principal
+    elif (
+        settings.legacy_api_key_role != "disabled"
+        and settings.api_key
+        and TokenService.verify_api_key(x_api_key, settings.api_key)
+    ):
+        return AuthPrincipal(
+            peer_id=None,
+            role=settings.legacy_api_key_role,
+            is_legacy=True,
+        )
 
-    record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=revoked_jti)
+    record_auth_failure(
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti=revoked_jti,
+        revoked_jti_limiter=revoked_jti_limiter,
+    )
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Authentication required.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def require_client_log_auth(
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    revoked_jti_limiter: Annotated[RateLimiter, Depends(get_revoked_jti_limiter)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> AuthPrincipal:
+    """Authorize ``POST /world/client-logs`` (never permits anonymous callers)."""
+    revoked_jti: str | None = None
+    token = extract_bearer_token(authorization)
+    if token is not None:
+        try:
+            verified = session_store.decode_token(token)
+        except SessionUnauthorizedError:
+            verified = None
+        if verified is not None:
+            jti_allowed, _ = revoked_jti_limiter.check(f"revoked_jti:{verified.jti}")
+            if jti_allowed:
+                try:
+                    active_subject = await session_store.verify_active_host(
+                        token, verified=verified
+                    )
+                    return AuthPrincipal(peer_id=active_subject, role="host", is_legacy=False)
+                except (SessionUnauthorizedError, EpochStaleError):
+                    revoked_jti = verified.jti
+            else:
+                revoked_jti = verified.jti
+
+    norm_ip = normalize_rate_limit_ip(client_ip)
+    ip_allowed, ip_retry = auth_failure_limiter.check(f"auth_failure:{norm_ip}")
+    if not ip_allowed:
+        raise_rate_limited(ip_retry)
+
+    if is_peer_token_format(x_api_key):
+        principal = await peer_registry.authenticate_token(x_api_key)
+        if principal is not None:
+            return principal
+    elif (
+        settings.legacy_api_key_role != "disabled"
+        and settings.api_key
+        and TokenService.verify_api_key(x_api_key, settings.api_key)
+    ):
+        return AuthPrincipal(
+            peer_id=None,
+            role=settings.legacy_api_key_role,
+            is_legacy=True,
+        )
+
+    record_auth_failure(
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti=revoked_jti,
+        revoked_jti_limiter=revoked_jti_limiter,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Authentication required to submit client logs.",
         headers={"WWW-Authenticate": "Bearer"},
     )
 
@@ -526,7 +708,7 @@ def check_rate_limit(scope: str) -> Callable[..., None]:
         client_ip: Annotated[str, Depends(get_client_ip)],
         rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     ) -> None:
-        allowed, retry_after = rate_limiter.allow(f"{scope}:{client_ip}")
+        allowed, retry_after = rate_limiter.allow(f"{scope}:{normalize_rate_limit_ip(client_ip)}")
         if not allowed:
             raise_rate_limited(retry_after)
 
@@ -546,7 +728,7 @@ def check_download_rate_limit(scope: str) -> Callable[..., None]:
             _MIN_DOWNLOAD_RATE_LIMIT,
         )
         allowed, retry_after = rate_limiter.allow(
-            f"{scope}:{client_ip}",
+            f"{scope}:{normalize_rate_limit_ip(client_ip)}",
             max_requests=download_limit,
         )
         if not allowed:
@@ -687,9 +869,58 @@ def summarize_event_for_admin(event: str, data: Mapping[str, Any]) -> str:
         return f"{action} {target} ({result})".strip()
     if event == "resync_required":
         return "Event stream buffer overflow; view refreshed"
+    if event == "security_alert":
+        host_id = str(data.get("host_id") or "peer")
+        codes = data.get("codes")
+        code_text = (
+            ", ".join(str(c) for c in codes[:3])
+            if isinstance(codes, list) and codes
+            else "nbt"
+        )
+        return f"Security alert ({code_text}) from {host_id}"[:120]
+    if event == "client_log":
+        level = str(data.get("level") or "ERROR")
+        peer = str(data.get("peer_id") or "peer")
+        msg = str(data.get("message") or "")
+        return f"[{level}] {peer}: {msg}"[:120]
     if event == "console_line":
         return str(data.get("line") or "")[:120]
     return event
+
+
+async def record_peer_security_audit(
+    app_state: Any,
+    *,
+    peer_id: str,
+    action: str,
+    target: str = "",
+    client_ip: str = "",
+    result: str = "ok",
+    detail: str = "",
+) -> None:
+    """Append a rate-limited peer security event under ``actor='peer:<id>'`` (F-04)."""
+    audit_log: AuditLogStore | None = getattr(app_state, "audit_log", None)
+    if audit_log is None:
+        return
+    clean_peer = peer_id.strip() or "unknown"
+    limiter: RateLimiter | None = getattr(app_state, "peer_audit_limiter", None)
+    if limiter is not None:
+        allowed, _ = limiter.allow(f"peer_audit:{clean_peer}")
+        if not allowed:
+            return
+    safe_result = result if result in ("ok", "denied", "error") else "ok"
+
+    def _write() -> None:
+        audit_log.record(
+            actor=f"peer:{clean_peer}",
+            action=action,
+            target=target,
+            client_ip=client_ip,
+            result=cast(Any, safe_result),
+            detail=detail,
+        )
+
+    await anyio.to_thread.run_sync(_write)
 
 
 def record_recent_event(
@@ -730,6 +961,88 @@ def get_telemetry_context_section(key: str, default: Any) -> Any:
     return snap.get(key, default)
 
 
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+def get_blob_fetch_semaphore(request: Request) -> asyncio.Semaphore:
+    """Return the bounded ``asyncio.Semaphore`` capping concurrent ``/world/blobs/fetch`` calls."""
+    sem = getattr(request.app.state, "blob_fetch_semaphore", None)
+    if sem is None:
+        sem = asyncio.Semaphore(2)
+        request.app.state.blob_fetch_semaphore = sem
+    return cast(asyncio.Semaphore, sem)
+
+
+async def parse_json_model(
+    request: Request,
+    model_cls: type[_ModelT],
+    *,
+    allow_empty: bool = False,
+) -> _ModelT:
+    """Read and validate a JSON Pydantic body strictly AFTER auth & rate-limit dependencies.
+
+    Runs JSON decoding and Pydantic validation in a worker thread so malformed or large
+    JSON payloads never block the asyncio event loop (F-06 / DRA-01).
+    """
+    raw = await request.body()
+    if not raw.strip():
+        if allow_empty:
+            return model_cls()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"type": "missing", "loc": ["body"], "msg": "Field required", "input": None}],
+        )
+    try:
+        return await anyio.to_thread.run_sync(model_cls.model_validate_json, raw)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=jsonable_encoder(exc.errors(include_url=False)),
+        ) from exc
+
+
+async def parse_optional_json_model(
+    request: Request,
+    model_cls: type[_ModelT],
+) -> _ModelT | None:
+    """Read and validate an optional JSON body strictly AFTER auth & rate-limit dependencies."""
+    raw = await request.body()
+    if not raw.strip():
+        return None
+    try:
+        return await anyio.to_thread.run_sync(model_cls.model_validate_json, raw)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=jsonable_encoder(exc.errors(include_url=False)),
+        ) from exc
+
+
+async def parse_json_dict(request: Request) -> dict[str, Any]:
+    """Read and validate a JSON object body strictly AFTER auth & rate-limit dependencies."""
+    raw = await request.body()
+    if not raw.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"type": "missing", "loc": ["body"], "msg": "Field required", "input": None}],
+        )
+    try:
+        parsed = await anyio.to_thread.run_sync(json.loads, raw)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"type": "json_invalid", "loc": ["body"], "msg": str(exc)}],
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[
+                {"type": "dict_type", "loc": ["body"], "msg": "Input should be a valid object"}
+            ],
+        )
+    return parsed
+
+
 __all__ = [
     "RateLimitExceededError",
     "check_download_rate_limit",
@@ -744,12 +1057,16 @@ __all__ = [
     "get_admin_files",
     "get_audit_log",
     "get_auth_failure_limiter",
+    "get_blob_fetch_semaphore",
     "get_client_ip",
+    "get_client_log_limiter",
+    "get_client_logs",
     "get_console_rate_limiter",
     "get_distribution_store",
     "get_election",
     "get_event_bus",
     "get_expected_origin",
+    "get_peer_registry",
     "get_proxy",
     "get_rate_limiter",
     "get_session_store",
@@ -763,13 +1080,18 @@ __all__ = [
     "iter_binary_io_chunks",
     "iter_fd_chunks",
     "iter_file_chunks",
+    "parse_json_dict",
+    "parse_json_model",
     "parse_optional_epoch_header",
+    "parse_optional_json_model",
     "prepend_first_chunk",
     "raise_rate_limited",
     "record_auth_failure",
+    "record_peer_security_audit",
     "record_recent_event",
     "require_api_key",
     "require_bearer_token",
+    "require_client_log_auth",
     "require_host_session",
     "require_host_token",
     "require_read_auth",

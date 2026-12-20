@@ -2439,7 +2439,7 @@ class TestWaveBStreamingCaps:
         three_entries = {
             "version": "1.0.0",
             "files": [
-                {"path": f"f{i}.py", "hash": digest, "size": 2} for i in range(3)
+                {"path": f"peerhost/f{i}.py", "hash": digest, "size": 2} for i in range(3)
             ],
         }
         count_session = FakeHttpSession(

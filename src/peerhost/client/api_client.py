@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import time
+import zlib
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -65,9 +66,11 @@ from peerhost.shared.protocol import (
     EPOCH_HEADER,
     FILE_HASH_HEADER,
     NODE_ID_HEADER,
+    REQUEST_ID_HEADER,
     ROUTE_WORLD_BLOBS_BATCH,
     ROUTE_WORLD_BLOBS_FETCH,
     ROUTE_WORLD_BLOBS_MISSING,
+    ROUTE_WORLD_CLIENT_LOGS,
     ROUTE_WORLD_CONFIG,
     ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
@@ -79,6 +82,8 @@ from peerhost.shared.protocol import (
     BlobsFetchRequest,
     BlobsMissingRequest,
     BlobsMissingResponse,
+    ClientLogBatchRequest,
+    ClientLogBatchResponse,
     FileUploadResponse,
     HandoffRequest,
     HandoffStateResponse,
@@ -101,10 +106,29 @@ _MAX_ERROR_BODY_BYTES = 8192
 _DEFAULT_MAX_CONTROL_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB
 _DEFAULT_MAX_SSE_EVENT_BYTES = 1 * 1024 * 1024  # 1 MiB
 _MAX_SSE_LINE_BYTES = 256 * 1024  # 256 KiB
+_MAX_SSE_EVENT_ID_CHARS = 64
 _MAX_SESSION_TOKEN_BYTES = 16384  # 16 KiB
+_HTTP_DECOMPRESS_RATIO_FLOOR_BYTES = 64 * 1024  # 64 KiB
+_HTTP_DECOMPRESS_MAX_RATIO = 20
+_HTTP_DECOMPRESS_MAX_GZIP_MEMBERS = 64
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_SSE_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$", re.ASCII)
 
 DownloadSink = BinaryIO | Callable[[bytes], Any]
+
+
+def validate_sse_event_id(raw: str | None, *, strip_whitespace: bool = False) -> str | None:
+    """Return a bounded ASCII-token SSE event ID (<=64 chars), or ``None`` if invalid."""
+    if raw is None or not isinstance(raw, str):
+        return None
+    if _CONTROL_CHAR_RE.search(raw):
+        return None
+    candidate = raw.strip() if strip_whitespace else raw
+    if not candidate or len(candidate) > _MAX_SSE_EVENT_ID_CHARS:
+        return None
+    if _SSE_EVENT_ID_RE.fullmatch(candidate) is None:
+        return None
+    return candidate
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +143,16 @@ class SseEvent:
 class CoordinatorError(Exception):
     """Base domain error raised when communicating with the Coordinator Server."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        request_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.request_id = request_id
 
 
 class IntegrityError(CoordinatorError):
@@ -153,8 +184,9 @@ class EpochStaleError(ConflictError):
         *,
         status_code: int | None = 409,
         current_epoch: int = 0,
+        request_id: str | None = None,
     ) -> None:
-        super().__init__(message, status_code=status_code)
+        super().__init__(message, status_code=status_code, request_id=request_id)
         self.current_epoch = current_epoch
 
 
@@ -171,8 +203,9 @@ class RateLimitedError(CoordinatorError):
         *,
         status_code: int | None = 429,
         retry_after: float | None = None,
+        request_id: str | None = None,
     ) -> None:
-        super().__init__(message, status_code=status_code)
+        super().__init__(message, status_code=status_code, request_id=request_id)
         self.retry_after = retry_after
 
 
@@ -428,27 +461,77 @@ async def _write_chunk_to_sink(dest: DownloadSink, chunk: bytes) -> None:
     await anyio.to_thread.run_sync(dest.write, chunk)
 
 
+def _open_regular_file_nofollow(file_path: Path) -> tuple[BinaryIO, os.stat_result]:
+    """Open ``file_path`` with ``O_NOFOLLOW | O_NONBLOCK`` and return ``(fh, stat)``."""
+    if file_path.is_symlink():
+        raise OSError(f"Refusing symlinked upload source: {file_path}")
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
+    fd = os.open(file_path, flags)
+    transferred = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular upload source: {file_path}")
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+        handle = os.fdopen(fd, "rb")
+        transferred = True
+        return handle, st
+    finally:
+        if not transferred:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+async def _stream_open_file_chunks(
+    handle: BinaryIO,
+    *,
+    expected_size: int | None = None,
+    close_handle: bool = True,
+    chunk_size: int = HASH_CHUNK_SIZE,
+) -> AsyncIterator[bytes]:
+    """Yield chunks from an already-open file object without blocking the event loop."""
+    remaining = expected_size
+    try:
+        while True:
+            if remaining is not None:
+                if remaining <= 0:
+                    break
+                to_read = min(chunk_size, remaining)
+            else:
+                to_read = chunk_size
+            chunk = await anyio.to_thread.run_sync(handle.read, to_read)
+            if not chunk:
+                break
+            if remaining is not None:
+                remaining -= len(chunk)
+            yield chunk
+    finally:
+        if close_handle:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(handle.close)
+            finally:
+                if not handle.closed:
+                    with contextlib.suppress(OSError):
+                        handle.close()
+
+
 async def _stream_file_chunks(
     file_path: Path,
     *,
     chunk_size: int = HASH_CHUNK_SIZE,
 ) -> AsyncIterator[bytes]:
-    """Yield file chunks asynchronously without blocking the event loop."""
-    handle = await anyio.to_thread.run_sync(file_path.open, "rb")
-    try:
-        while True:
-            chunk = await anyio.to_thread.run_sync(handle.read, chunk_size)
-            if not chunk:
-                break
-            yield chunk
-    finally:
-        try:
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(handle.close)
-        finally:
-            if not handle.closed:
-                with contextlib.suppress(OSError):
-                    handle.close()
+    """Yield file chunks asynchronously from a non-symlink regular file without blocking."""
+    handle, st = await anyio.to_thread.run_sync(_open_regular_file_nofollow, file_path)
+    async for chunk in _stream_open_file_chunks(
+        handle,
+        expected_size=st.st_size,
+        close_handle=True,
+        chunk_size=chunk_size,
+    ):
+        yield chunk
 
 
 def _copy_decoded_headers(headers: httpx.Headers) -> list[tuple[str, str]]:
@@ -460,13 +543,38 @@ def _copy_decoded_headers(headers: httpx.Headers) -> list[tuple[str, str]]:
     ]
 
 
+def _parse_content_encoding(response: httpx.Response, *, action: str) -> str:
+    """Validate HTTP ``Content-Encoding``, allowing only empty/identity or single gzip/deflate."""
+    raw_values = response.headers.get_list("content-encoding", split_commas=True)
+    tokens = [tok.strip().lower() for tok in raw_values if tok.strip()]
+    if not tokens:
+        return "identity"
+    if len(tokens) > 1:
+        raise IntegrityError(
+            f"{action} returned stacked Content-Encoding ({', '.join(tokens)}); rejecting.",
+            status_code=response.status_code,
+        )
+    enc = tokens[0]
+    if enc == "identity":
+        return "identity"
+    if enc in ("gzip", "x-gzip"):
+        return "gzip"
+    if enc == "deflate":
+        return "deflate"
+    raise IntegrityError(
+        f"{action} returned unsupported Content-Encoding {enc!r}.",
+        status_code=response.status_code,
+    )
+
+
 def _check_declared_content_length(
     response: httpx.Response,
     *,
     max_bytes: int,
     action: str,
+    encoding: str = "identity",
 ) -> None:
-    if "content-encoding" in response.headers:
+    if encoding != "identity":
         return
     raw_length = response.headers.get("content-length")
     if raw_length is None:
@@ -482,6 +590,288 @@ def _check_declared_content_length(
         )
 
 
+async def _iter_bounded_decoded_chunks(
+    response: httpx.Response,
+    *,
+    max_bytes: int | None,
+    action: str,
+    truncate: bool,
+    chunk_size: int = HASH_CHUNK_SIZE,
+) -> AsyncIterator[bytes]:
+    """Stream decoded chunks via ``aiter_raw`` with strict size and decompression-ratio bounds."""
+    encoding = _parse_content_encoding(response, action=action)
+    if not truncate and max_bytes is not None:
+        _check_declared_content_length(
+            response,
+            max_bytes=max_bytes,
+            action=action,
+            encoding=encoding,
+        )
+
+    eff_chunk = max(1, chunk_size)
+
+    # Pre-buffered httpx.Response(content=...) objects (used by MockTransport) already
+    # consumed their ByteStream inside Response.__init__ and hold decoded bytes in _content.
+    if hasattr(response, "_content") and response.is_stream_consumed:
+        body = response.content
+        if encoding in ("gzip", "deflate") and not truncate:
+            raw_len_hdr = response.headers.get("content-length")
+            if raw_len_hdr is not None:
+                try:
+                    wire_len = max(0, int(raw_len_hdr.strip()))
+                except ValueError:
+                    wire_len = None
+                if wire_len is not None:
+                    ratio_cap = max(
+                        _HTTP_DECOMPRESS_RATIO_FLOOR_BYTES,
+                        wire_len * _HTTP_DECOMPRESS_MAX_RATIO,
+                    )
+                    if len(body) > ratio_cap:
+                        raise PayloadTooLargeError(
+                            f"{action} decompressed body exceeded expansion ratio limit "
+                            f"({ratio_cap} bytes for {wire_len}-byte wire payload).",
+                            status_code=response.status_code,
+                        )
+        collected = 0
+        pos = 0
+        body_len = len(body)
+        while pos < body_len:
+            piece = body[pos : pos + eff_chunk]
+            pos += len(piece)
+            if max_bytes is not None and collected + len(piece) > max_bytes:
+                if truncate:
+                    remaining = max_bytes - collected
+                    if remaining > 0:
+                        yield piece[:remaining]
+                    return
+                raise PayloadTooLargeError(
+                    f"{action} response body exceeded maximum allowed size ({max_bytes} bytes).",
+                    status_code=response.status_code,
+                )
+            collected += len(piece)
+            yield piece
+        return
+
+    if encoding == "identity":
+        collected = 0
+        async for raw_chunk in response.aiter_raw(chunk_size=eff_chunk):
+            if not raw_chunk:
+                continue
+            if max_bytes is not None and collected + len(raw_chunk) > max_bytes:
+                if truncate:
+                    remaining = max_bytes - collected
+                    if remaining > 0:
+                        yield raw_chunk[:remaining]
+                    return
+                raise PayloadTooLargeError(
+                    f"{action} response body exceeded maximum allowed size ({max_bytes} bytes).",
+                    status_code=response.status_code,
+                )
+            collected += len(raw_chunk)
+            yield raw_chunk
+        return
+
+    # Single gzip (including RFC 1952 multi-member streams) / deflate bounded
+    # incremental decompression via zlib.decompressobj.
+    wbits = (16 + zlib.MAX_WBITS) if encoding == "gzip" else zlib.MAX_WBITS
+    decompressor = zlib.decompressobj(wbits)
+    tried_raw_deflate = False
+    deflate_committed = encoding != "deflate"
+    deflate_header_buf = bytearray()
+    gzip_members = 1
+    wire_bytes = 0
+    decoded_total = 0
+    max_wire_bytes = (
+        None if max_bytes is None else max_bytes + max(64 * 1024, max_bytes // 10)
+    )
+    raw_chunk_size = min(16 * 1024, eff_chunk)
+
+    def _start_next_gzip_member() -> bool:
+        nonlocal decompressor, gzip_members
+        if truncate and max_bytes is not None and decoded_total >= max_bytes:
+            return False
+        if gzip_members >= _HTTP_DECOMPRESS_MAX_GZIP_MEMBERS:
+            if truncate:
+                return False
+            raise IntegrityError(
+                f"{action} exceeded maximum gzip member count "
+                f"({_HTTP_DECOMPRESS_MAX_GZIP_MEMBERS}).",
+                status_code=response.status_code,
+            )
+        gzip_members += 1
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        return True
+
+    async def _raw_chunks_with_eof() -> AsyncIterator[bytes | None]:
+        async for chunk in response.aiter_raw(chunk_size=raw_chunk_size):
+            if chunk:
+                yield chunk
+        yield None
+
+    async for maybe_chunk in _raw_chunks_with_eof():
+        if maybe_chunk is None:
+            if not deflate_header_buf:
+                break
+            pending = bytes(deflate_header_buf)
+            deflate_header_buf.clear()
+        else:
+            wire_bytes += len(maybe_chunk)
+            if max_wire_bytes is not None and wire_bytes > max_wire_bytes:
+                if truncate:
+                    return
+                raise PayloadTooLargeError(
+                    f"{action} compressed body exceeded wire size limit ({max_wire_bytes} bytes).",
+                    status_code=response.status_code,
+                )
+            if not deflate_committed:
+                deflate_header_buf.extend(maybe_chunk)
+                if len(deflate_header_buf) < 2:
+                    continue
+                pending = bytes(deflate_header_buf)
+                deflate_header_buf.clear()
+            else:
+                if decompressor.eof:
+                    if encoding == "gzip":
+                        if not _start_next_gzip_member():
+                            return
+                    else:
+                        if truncate:
+                            return
+                        raise IntegrityError(
+                            f"{action} contained unexpected trailing data after {encoding} EOF.",
+                            status_code=response.status_code,
+                        )
+                pending = maybe_chunk
+
+        while pending:
+            ratio_cap = max(
+                _HTTP_DECOMPRESS_RATIO_FLOOR_BYTES,
+                wire_bytes * _HTTP_DECOMPRESS_MAX_RATIO,
+            )
+            ratio_remaining = ratio_cap - decoded_total
+            if not truncate and ratio_remaining < 0:
+                raise PayloadTooLargeError(
+                    f"{action} exceeded decompression ratio limit "
+                    f"({ratio_cap} bytes for {wire_bytes}-byte wire payload).",
+                    status_code=response.status_code,
+                )
+
+            step_limit = eff_chunk
+            if max_bytes is not None:
+                remaining = max_bytes - decoded_total
+                if truncate:
+                    if remaining <= 0:
+                        return
+                    step_limit = min(step_limit, remaining)
+                else:
+                    step_limit = min(step_limit, max(1, remaining + 1))
+            if not truncate:
+                step_limit = min(step_limit, max(1, ratio_remaining + 1))
+
+            try:
+                out = decompressor.decompress(pending, step_limit)
+                deflate_committed = True
+            except zlib.error as exc:
+                if (
+                    encoding == "deflate"
+                    and not deflate_committed
+                    and not tried_raw_deflate
+                    and decoded_total == 0
+                ):
+                    tried_raw_deflate = True
+                    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                    try:
+                        out = decompressor.decompress(pending, step_limit)
+                        deflate_committed = True
+                    except zlib.error as raw_exc:
+                        raise IntegrityError(
+                            f"{action} returned malformed deflate stream.",
+                            status_code=response.status_code,
+                        ) from raw_exc
+                else:
+                    raise IntegrityError(
+                        f"{action} returned malformed {encoding} stream.",
+                        status_code=response.status_code,
+                    ) from exc
+
+            next_pending = decompressor.unconsumed_tail
+            if out:
+                if max_bytes is not None and decoded_total + len(out) > max_bytes:
+                    if truncate:
+                        remaining = max_bytes - decoded_total
+                        if remaining > 0:
+                            yield out[:remaining]
+                        return
+                    raise PayloadTooLargeError(
+                        f"{action} response body exceeded maximum allowed size "
+                        f"({max_bytes} bytes).",
+                        status_code=response.status_code,
+                    )
+                decoded_total += len(out)
+                if not truncate and decoded_total > ratio_cap:
+                    raise PayloadTooLargeError(
+                        f"{action} exceeded decompression ratio limit "
+                        f"({ratio_cap} bytes for {wire_bytes}-byte wire payload).",
+                        status_code=response.status_code,
+                    )
+                yield out
+                if truncate and max_bytes is not None and decoded_total >= max_bytes:
+                    return
+
+            if decompressor.eof:
+                unused = decompressor.unused_data
+                if unused:
+                    if encoding == "gzip":
+                        if not _start_next_gzip_member():
+                            return
+                        pending = unused
+                        continue
+                    if not truncate:
+                        raise IntegrityError(
+                            f"{action} contained unexpected trailing data after {encoding} EOF.",
+                            status_code=response.status_code,
+                        )
+                break
+            if not out and len(next_pending) >= len(pending):
+                raise IntegrityError(
+                    f"{action} {encoding} stream stalled without producing output.",
+                    status_code=response.status_code,
+                )
+            pending = next_pending
+
+    if not truncate:
+        try:
+            tail = decompressor.flush()
+        except zlib.error as exc:
+            raise IntegrityError(
+                f"{action} returned malformed {encoding} stream trailer.",
+                status_code=response.status_code,
+            ) from exc
+        if tail:
+            if max_bytes is not None and decoded_total + len(tail) > max_bytes:
+                raise PayloadTooLargeError(
+                    f"{action} response body exceeded maximum allowed size ({max_bytes} bytes).",
+                    status_code=response.status_code,
+                )
+            decoded_total += len(tail)
+            ratio_cap = max(
+                _HTTP_DECOMPRESS_RATIO_FLOOR_BYTES,
+                wire_bytes * _HTTP_DECOMPRESS_MAX_RATIO,
+            )
+            if decoded_total > ratio_cap:
+                raise PayloadTooLargeError(
+                    f"{action} exceeded decompression ratio limit "
+                    f"({ratio_cap} bytes for {wire_bytes}-byte wire payload).",
+                    status_code=response.status_code,
+                )
+            yield tail
+        if wire_bytes > 0 and not decompressor.eof:
+            raise IntegrityError(
+                f"{action} returned truncated {encoding} stream.",
+                status_code=response.status_code,
+            )
+
+
 async def _read_bounded_bytes(
     response: httpx.Response,
     *,
@@ -489,27 +879,17 @@ async def _read_bounded_bytes(
     action: str,
     truncate: bool,
 ) -> bytes:
-    """Stream up to ``max_bytes`` decoded bytes from ``response``."""
-    if not truncate:
-        _check_declared_content_length(response, max_bytes=max_bytes, action=action)
+    """Stream up to ``max_bytes`` safely decoded bytes from ``response``."""
     chunks: list[bytes] = []
-    collected = 0
     chunk_size = min(HASH_CHUNK_SIZE, max(1, max_bytes))
-    async for chunk in response.aiter_bytes(chunk_size=chunk_size):
-        if not chunk:
-            continue
-        if collected + len(chunk) > max_bytes:
-            if truncate:
-                remaining = max_bytes - collected
-                if remaining > 0:
-                    chunks.append(chunk[:remaining])
-                break
-            raise PayloadTooLargeError(
-                f"{action} response body exceeded maximum allowed size ({max_bytes} bytes).",
-                status_code=response.status_code,
-            )
+    async for chunk in _iter_bounded_decoded_chunks(
+        response,
+        max_bytes=max_bytes,
+        action=action,
+        truncate=truncate,
+        chunk_size=chunk_size,
+    ):
         chunks.append(chunk)
-        collected += len(chunk)
     return b"".join(chunks)
 
 
@@ -594,35 +974,51 @@ def _extract_epoch_stale(response: httpx.Response) -> int | None:
     return raw_epoch
 
 
+def _extract_request_id(headers: httpx.Headers) -> str | None:
+    """Extract a bounded, control-char-free ``X-Request-ID`` header if present."""
+    raw = headers.get(REQUEST_ID_HEADER)
+    if not raw:
+        return None
+    cleaned = sanitize_terminal_text(raw, allow_newlines=False).strip()
+    if not cleaned:
+        return None
+    return cleaned[:64]
+
+
 def _raise_for_status(response: httpx.Response, *, action: str) -> None:
     """Map non-success HTTP status codes explicitly to domain exceptions."""
     code = response.status_code
     detail = _extract_error_detail(response)
+    req_id = _extract_request_id(response.headers)
     message = f"{action} failed (HTTP {code}): {detail}"
 
     if code == 400:
-        raise IntegrityError(message, status_code=code)
+        raise IntegrityError(message, status_code=code, request_id=req_id)
     if code == 401:
-        raise UnauthorizedError(message, status_code=code)
+        raise UnauthorizedError(message, status_code=code, request_id=req_id)
     if code == 403:
-        raise ForbiddenError(message, status_code=code)
+        raise ForbiddenError(message, status_code=code, request_id=req_id)
     if code == 404:
-        raise NotFoundError(message, status_code=code)
+        raise NotFoundError(message, status_code=code, request_id=req_id)
     if code == 408:
-        raise NetworkError(message, status_code=code)
+        raise NetworkError(message, status_code=code, request_id=req_id)
     if code == 409:
         stale_epoch = _extract_epoch_stale(response)
         if stale_epoch is not None:
-            raise EpochStaleError(message, status_code=code, current_epoch=stale_epoch)
-        raise ConflictError(message, status_code=code)
+            raise EpochStaleError(
+                message, status_code=code, current_epoch=stale_epoch, request_id=req_id
+            )
+        raise ConflictError(message, status_code=code, request_id=req_id)
     if code == 413:
-        raise PayloadTooLargeError(message, status_code=code)
+        raise PayloadTooLargeError(message, status_code=code, request_id=req_id)
     if code == 429:
         retry_after = _parse_retry_after(response.headers.get("retry-after"))
-        raise RateLimitedError(message, status_code=code, retry_after=retry_after)
+        raise RateLimitedError(
+            message, status_code=code, retry_after=retry_after, request_id=req_id
+        )
     if 500 <= code <= 599:
-        raise ServerError(message, status_code=code)
-    raise CoordinatorError(message, status_code=code)
+        raise ServerError(message, status_code=code, request_id=req_id)
+    raise CoordinatorError(message, status_code=code, request_id=req_id)
 
 
 def _raise_zstd_limit_error(*, ratio_cap: int, size_cap: int, wire_len: int) -> None:
@@ -741,12 +1137,14 @@ def _parse_json_model(
     *,
     action: str,
 ) -> _ModelT:
+    req_id = _extract_request_id(response.headers)
     try:
         data = response.json()
     except ValueError as exc:
         raise CoordinatorError(
             f"{action} returned invalid JSON (HTTP {response.status_code}).",
             status_code=response.status_code,
+            request_id=req_id,
         ) from exc
 
     validator = getattr(model_cls, "model_validate", None)
@@ -758,6 +1156,7 @@ def _parse_json_model(
         raise CoordinatorError(
             f"{action} returned an unexpected response schema.",
             status_code=response.status_code,
+            request_id=req_id,
         ) from exc
     return validated
 
@@ -779,7 +1178,13 @@ async def _iter_bounded_sse_lines(
     pending_cr = False
     first_line = True
     chunk_size = min(HASH_CHUNK_SIZE, max(1, max_line_bytes))
-    async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+    async for chunk in _iter_bounded_decoded_chunks(
+        response,
+        max_bytes=None,
+        action=action,
+        truncate=False,
+        chunk_size=chunk_size,
+    ):
         if not chunk:
             continue
         pos = 0
@@ -853,6 +1258,7 @@ class HttpxCoordinatorAdapter:
         request_timeout: float = 30.0,
         transfer_timeout: float = 300.0,
         allow_insecure_http: bool = False,
+        trust_env: bool = False,
         max_download_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
         max_manifest_bytes: int = DEFAULT_MAX_MANIFEST_BYTES,
         use_http2: bool = True,
@@ -862,6 +1268,7 @@ class HttpxCoordinatorAdapter:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._base_url = validate_server_url(server_url, allow_insecure_http=allow_insecure_http)
+        self._trust_env = bool(trust_env)
         self._api_key = api_key.strip()
         if _CONTROL_CHAR_RE.search(self._api_key):
             raise ValueError("api_key must not contain control characters.")
@@ -920,6 +1327,7 @@ class HttpxCoordinatorAdapter:
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
         self._http2_active: bool = False
+        self._last_request_id: str | None = None
 
     @classmethod
     def from_settings(
@@ -936,6 +1344,7 @@ class HttpxCoordinatorAdapter:
             request_timeout=settings.request_timeout,
             transfer_timeout=settings.transfer_timeout,
             allow_insecure_http=settings.allow_insecure_http,
+            trust_env=settings.trust_env_proxy,
             max_download_bytes=settings.max_download_bytes,
             max_manifest_bytes=settings.max_manifest_bytes,
             use_http2=settings.use_http2,
@@ -959,9 +1368,19 @@ class HttpxCoordinatorAdapter:
         return self._http2_active
 
     @property
+    def last_request_id(self) -> str | None:
+        """Most recent ``X-Request-ID`` received from the Coordinator Server."""
+        return self._last_request_id
+
+    @property
     def limits(self) -> httpx.Limits:
         """Configured pooled connection and keepalive limits."""
         return self._limits
+
+    def _record_request_id(self, headers: httpx.Headers) -> None:
+        req_id = _extract_request_id(headers)
+        if req_id is not None:
+            self._last_request_id = req_id
 
     def _should_enable_http2(self) -> bool:
         if not self._use_http2 or self._transport is not None:
@@ -972,7 +1391,7 @@ class HttpxCoordinatorAdapter:
         return True
 
     def _default_headers(self) -> dict[str, str]:
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {"Accept-Encoding": "identity"}
         if self._api_key:
             headers[API_KEY_HEADER] = self._api_key
         return headers
@@ -995,6 +1414,7 @@ class HttpxCoordinatorAdapter:
             limits=self._limits,
             http2=enable_http2,
             follow_redirects=False,
+            trust_env=self._trust_env,
             transport=self._transport,
         )
         self._http2_active = enable_http2
@@ -1037,6 +1457,7 @@ class HttpxCoordinatorAdapter:
         content: bytes | AsyncIterator[bytes] | None = None,
         timeout: httpx.Timeout | None = None,
         max_response_bytes: int = _DEFAULT_MAX_CONTROL_RESPONSE_BYTES,
+        track_request_id: bool = True,
     ) -> httpx.Response:
         client = await self._ensure_client()
         try:
@@ -1048,6 +1469,8 @@ class HttpxCoordinatorAdapter:
                 content=content,
                 timeout=timeout or self._request_timeout,
             ) as response:
+                if track_request_id:
+                    self._record_request_id(response.headers)
                 safe_headers = _copy_decoded_headers(response.headers)
                 if response.status_code not in expected_statuses:
                     err_body = await _read_bounded_bytes(
@@ -1112,6 +1535,7 @@ class HttpxCoordinatorAdapter:
                 headers=headers,
                 timeout=self._transfer_timeout,
             ) as response:
+                self._record_request_id(response.headers)
                 if response.status_code != 200:
                     err_body = await _read_bounded_bytes(
                         response,
@@ -1126,13 +1550,14 @@ class HttpxCoordinatorAdapter:
                     )
                     _raise_for_status(err_resp, action=action)
 
-                _check_declared_content_length(
+                chunk_size = min(HASH_CHUNK_SIZE, max(1, effective_max))
+                async for chunk in _iter_bounded_decoded_chunks(
                     response,
                     max_bytes=effective_max,
                     action=action,
-                )
-                chunk_size = min(HASH_CHUNK_SIZE, max(1, effective_max))
-                async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+                    truncate=False,
+                    chunk_size=chunk_size,
+                ):
                     if not chunk:
                         continue
                     next_total = total_bytes + len(chunk)
@@ -1297,27 +1722,68 @@ class HttpxCoordinatorAdapter:
         token: str,
         *,
         expected_epoch: int | None = None,
+        file_obj: BinaryIO | None = None,
+        content_length: int | None = None,
     ) -> FileUploadResponse:
         encoded = encode_url_path(relative_path)
         url_path = f"{ROUTE_WORLD_FILES}/{encoded}"
-        file_stat = await anyio.to_thread.run_sync(file_path.stat)
+        auth_headers = self._auth_headers(token)
+        validated_epoch = (
+            _validate_epoch(expected_epoch) if expected_epoch is not None else None
+        )
+
+        owned_handle: BinaryIO | None = None
+        if file_obj is not None:
+            stream_handle = file_obj
+            if content_length is not None:
+                if (
+                    isinstance(content_length, bool)
+                    or not isinstance(content_length, int)
+                    or content_length < 0
+                ):
+                    raise ValueError("content_length must be a non-negative integer.")
+                upload_size = content_length
+            else:
+                st = await anyio.to_thread.run_sync(os.fstat, file_obj.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"Refusing non-regular upload source: {file_path}")
+                upload_size = st.st_size
+        else:
+            opened_handle, file_stat = await anyio.to_thread.run_sync(
+                _open_regular_file_nofollow, file_path
+            )
+            owned_handle = opened_handle
+            stream_handle = opened_handle
+            upload_size = file_stat.st_size
+
         headers: dict[str, str] = {
-            **self._auth_headers(token),
+            **auth_headers,
             FILE_HASH_HEADER: file_hash.lower(),
             "Content-Type": "application/octet-stream",
-            "Content-Length": str(file_stat.st_size),
+            "Content-Length": str(upload_size),
         }
-        if expected_epoch is not None:
-            headers[EPOCH_HEADER] = str(_validate_epoch(expected_epoch))
-        response = await self._request(
-            "POST",
-            url_path,
-            action=f"Upload '{relative_path}'",
-            expected_statuses=(200, 201),
-            headers=headers,
-            content=_stream_file_chunks(file_path, chunk_size=HASH_CHUNK_SIZE),
-            timeout=self._transfer_timeout,
-        )
+        if validated_epoch is not None:
+            headers[EPOCH_HEADER] = str(validated_epoch)
+
+        try:
+            response = await self._request(
+                "POST",
+                url_path,
+                action=f"Upload '{relative_path}'",
+                expected_statuses=(200, 201),
+                headers=headers,
+                content=_stream_open_file_chunks(
+                    stream_handle,
+                    expected_size=upload_size,
+                    close_handle=(owned_handle is not None),
+                    chunk_size=HASH_CHUNK_SIZE,
+                ),
+                timeout=self._transfer_timeout,
+            )
+        finally:
+            if owned_handle is not None and not owned_handle.closed:
+                with contextlib.suppress(OSError):
+                    await anyio.to_thread.run_sync(owned_handle.close)
         if not response.content:
             return FileUploadResponse(message="Uploaded")
         return _parse_json_model(
@@ -1541,11 +2007,17 @@ class HttpxCoordinatorAdapter:
         if token:
             headers.update(self._auth_headers(token))
         if last_event_id is not None:
-            raw_id = str(last_event_id).strip()
-            if _CONTROL_CHAR_RE.search(raw_id):
+            raw_str = str(last_event_id)
+            if _CONTROL_CHAR_RE.search(raw_str):
                 raise ValueError("last_event_id must not contain control characters.")
-            if raw_id:
-                headers["Last-Event-ID"] = raw_id
+            cleaned_id = raw_str.strip()
+            if cleaned_id:
+                valid_id = validate_sse_event_id(cleaned_id, strip_whitespace=False)
+                if valid_id is None:
+                    raise ValueError(
+                        "last_event_id must be <= 64 ASCII token characters without whitespace."
+                    )
+                headers["Last-Event-ID"] = valid_id
 
         action = "Stream world events"
         client = await self._ensure_client()
@@ -1556,6 +2028,7 @@ class HttpxCoordinatorAdapter:
                 headers=headers,
                 timeout=self._sse_timeout,
             ) as response:
+                self._record_request_id(response.headers)
                 if response.status_code != 200:
                     err_body = await _read_bounded_bytes(
                         response,
@@ -1606,8 +2079,10 @@ class HttpxCoordinatorAdapter:
                         event_name = value or "message"
                     elif field == "data":
                         data_lines.append(value)
-                    elif field == "id" and not _CONTROL_CHAR_RE.search(value):
-                        event_id = value
+                    elif field == "id":
+                        valid_in_id = validate_sse_event_id(value, strip_whitespace=False)
+                        if valid_in_id is not None:
+                            event_id = valid_in_id
 
                 if data_lines:
                     yield SseEvent(
@@ -1619,6 +2094,28 @@ class HttpxCoordinatorAdapter:
             raise
         except httpx.HTTPError as exc:
             raise NetworkError(f"{action} network error: {type(exc).__name__}") from exc
+
+    async def send_client_logs(
+        self,
+        batch: ClientLogBatchRequest,
+        *,
+        token: str | None = None,
+    ) -> ClientLogBatchResponse:
+        """Ship a redacted client diagnostic/error log batch to ``POST /world/client-logs``."""
+        headers: dict[str, str] | None = None
+        if token:
+            headers = self._auth_headers(token)
+        response = await self._request(
+            "POST",
+            ROUTE_WORLD_CLIENT_LOGS,
+            action="Send client logs",
+            expected_statuses=(200, 202),
+            headers=headers,
+            json_body=batch.model_dump(mode="json", exclude_none=True),
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=10.0, pool=5.0),
+            track_request_id=False,
+        )
+        return _parse_json_model(response, ClientLogBatchResponse, action="Send client logs")
 
 
 __all__ = [
@@ -1649,4 +2146,5 @@ __all__ = [
     "UnauthorizedError",
     "decode_blob_batch",
     "encode_blob_batch",
+    "validate_sse_event_id",
 ]

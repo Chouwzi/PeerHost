@@ -15,7 +15,7 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,12 +30,30 @@ except ImportError:  # pragma: no cover - optional when client extra is not inst
 logger = logging.getLogger(__name__)
 
 CREATE_TIME_TOLERANCE_SECONDS: float = 1.0
+MAX_PROCESS_STATE_BYTES: int = 64 * 1024  # 64 KiB
+MANAGED_EXE_ALLOWLIST: frozenset[str] = frozenset(
+    {"java", "javaw", "frpc", "rathole", "cloudflared"}
+)
 _JAVA_ENV_VARS: frozenset[str] = frozenset(
     {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"}
 )
 _STRIPPED_ENV_VARS: frozenset[str] = frozenset(
     {"TUNNEL_TOKEN", "RCON_PASSWORD", "FRP_AUTH_TOKEN", "RATHOLE_TOKEN"}
 )
+
+
+def _normalize_exe_name(exe_name: str) -> str:
+    """Normalize an executable path/name to a case-folded basename without ``.exe``."""
+    return Path(exe_name).name.casefold().removesuffix(".exe")
+
+
+def _protected_pids() -> frozenset[int]:
+    """Return PIDs that must never be targeted by orphan cleanup or tree termination."""
+    pids = {os.getpid()}
+    ppid = os.getppid()
+    if ppid > 0:
+        pids.add(ppid)
+    return frozenset(pids)
 
 
 def sanitized_subprocess_env(
@@ -91,48 +109,116 @@ def _terminate_pid_fallback(pid: int, timeout: float) -> None:
             os.kill(pid, sigkill)
 
 
-def terminate_process_tree(pid: int, *, timeout: float = 5.0) -> None:
+def terminate_process_tree(
+    pid: int,
+    *,
+    timeout: float = 5.0,
+    expected_create_time: float | None = None,
+    create_time_tolerance: float = CREATE_TIME_TOLERANCE_SECONDS,
+    expected_exe_name: str | None = None,
+) -> bool:
     """Terminate ``pid`` and all descendant processes gracefully, then force-kill stragglers.
 
-    Ignores boolean or non-positive PIDs, already-exited processes, and access
-    errors. Never shells out to ``taskkill``.
+    Ignores boolean or non-positive PIDs, refuses to target the current or parent
+    process (``os.getpid()`` / ``os.getppid()``), ignores already-exited processes
+    and access errors, and when ``expected_create_time`` or ``expected_exe_name``
+    is supplied, verifies both on the SAME ``psutil.Process`` handle immediately
+    before calling ``terminate()`` and ``kill()`` to eliminate PID-reuse TOCTOU.
+    Never shells out to ``taskkill``.
     """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return
+        return False
+
+    protected = _protected_pids()
+    if pid in protected:
+        logger.warning("Refusing to terminate protected self/parent PID %d.", pid)
+        return False
+
+    require_identity = expected_create_time is not None or expected_exe_name is not None
+    if expected_create_time is not None and (
+        isinstance(expected_create_time, bool)
+        or not isinstance(expected_create_time, (int, float))
+        or not math.isfinite(expected_create_time)
+        or expected_create_time <= 0.0
+    ):
+        return False
+    if (
+        isinstance(create_time_tolerance, bool)
+        or not isinstance(create_time_tolerance, (int, float))
+        or not math.isfinite(create_time_tolerance)
+        or create_time_tolerance <= 0.0
+    ):
+        return False
 
     wait_timeout = max(0.0, timeout)
     if _psutil is None:
+        if require_identity:
+            logger.warning(
+                "Refusing unverified termination for PID %d without psutil installed.", pid
+            )
+            return False
         _terminate_pid_fallback(pid, wait_timeout)
-        return
+        return True
+
+    def _matches_expected_identity(proc: Any) -> bool:
+        if proc.status() == _psutil.STATUS_ZOMBIE:
+            return False
+        if expected_create_time is not None:
+            actual_create_time = proc.create_time()
+            if (
+                not math.isfinite(actual_create_time)
+                or abs(actual_create_time - expected_create_time) >= create_time_tolerance
+            ):
+                return False
+        return not (
+            expected_exe_name is not None and not _exe_names_match(proc.name(), expected_exe_name)
+        )
 
     try:
         parent = _psutil.Process(pid)
-    except (_psutil.NoSuchProcess, _psutil.AccessDenied):
-        return
+        if require_identity and not _matches_expected_identity(parent):
+            return False
+    except (_psutil.NoSuchProcess, _psutil.AccessDenied, _psutil.ZombieProcess):
+        return False
 
     try:
-        children = parent.children(recursive=True)
-    except (_psutil.NoSuchProcess, _psutil.AccessDenied):
+        children = [
+            child for child in parent.children(recursive=True) if child.pid not in protected
+        ]
+    except (_psutil.NoSuchProcess, _psutil.AccessDenied, _psutil.ZombieProcess):
         children = []
 
+    if require_identity:
+        try:
+            if not _matches_expected_identity(parent):
+                return False
+        except (_psutil.NoSuchProcess, _psutil.AccessDenied, _psutil.ZombieProcess):
+            return False
+
     targets = [*children, parent]
+    signaled_any = False
     for proc in targets:
         try:
             proc.terminate()
-        except (_psutil.NoSuchProcess, _psutil.AccessDenied):
+            signaled_any = True
+        except (_psutil.NoSuchProcess, _psutil.AccessDenied, _psutil.ZombieProcess):
             continue
 
     _, alive = _psutil.wait_procs(targets, timeout=wait_timeout)
     if not alive:
-        return
+        return signaled_any
 
     for proc in alive:
         try:
+            if proc is parent and require_identity and not _matches_expected_identity(parent):
+                continue
             proc.kill()
-        except (_psutil.NoSuchProcess, _psutil.AccessDenied):
+            signaled_any = True
+        except (_psutil.NoSuchProcess, _psutil.AccessDenied, _psutil.ZombieProcess):
             continue
 
     _psutil.wait_procs(alive, timeout=min(max(0.5, wait_timeout), 3.0))
+    return signaled_any
 
 
 def _emit_stream_line(raw: bytearray, on_line: Callable[[str], None]) -> None:
@@ -274,8 +360,9 @@ class ProcessTracker:
     """Instance-scoped persistent tracker for orphan subprocess detection and cleanup.
 
     Records ``create_time`` alongside ``pid`` and checks
-    ``abs(proc.create_time() - entry.create_time) < create_time_tolerance`` so
-    reused OS PIDs are never terminated mistakenly.
+    ``abs(proc.create_time() - entry.create_time) < create_time_tolerance`` plus
+    ``allowed_exe_names`` (defaulting to :data:`MANAGED_EXE_ALLOWLIST`) so reused
+    OS PIDs or tampered state files never terminate arbitrary processes.
     """
 
     def __init__(
@@ -283,11 +370,21 @@ class ProcessTracker:
         state_file: Path,
         *,
         create_time_tolerance: float = CREATE_TIME_TOLERANCE_SECONDS,
+        allowed_exe_names: Iterable[str] | None = MANAGED_EXE_ALLOWLIST,
     ) -> None:
         if not math.isfinite(create_time_tolerance) or create_time_tolerance <= 0:
             raise ValueError("create_time_tolerance must be positive.")
+        if allowed_exe_names is None:
+            normalized_allowlist: frozenset[str] | None = None
+        else:
+            if isinstance(allowed_exe_names, (str, bytes, bytearray)):
+                raise TypeError("allowed_exe_names must be an iterable of strings or None.")
+            normalized_allowlist = frozenset(
+                _normalize_exe_name(name) for name in allowed_exe_names if name
+            )
         self._state_file = state_file
         self._tolerance = create_time_tolerance
+        self._allowed_exe_names = normalized_allowlist
         self._lock = threading.Lock()
         self._processes: dict[str, TrackedProcess] = {}
         self._load_state()
@@ -297,6 +394,17 @@ class ProcessTracker:
         """Path to the JSON file storing tracked process entries."""
         return self._state_file
 
+    @property
+    def allowed_exe_names(self) -> frozenset[str] | None:
+        """Normalized allowlist of managed executable names, or ``None`` if unrestricted."""
+        return self._allowed_exe_names
+
+    def _is_exe_allowed(self, exe_name: str) -> bool:
+        if self._allowed_exe_names is None:
+            return True
+        normalized = _normalize_exe_name(exe_name)
+        return bool(normalized) and normalized in self._allowed_exe_names
+
     def tracked(self) -> dict[str, TrackedProcess]:
         """Return a snapshot mapping process logical names to :class:`TrackedProcess`."""
         with self._lock:
@@ -304,8 +412,8 @@ class ProcessTracker:
 
     def _load_state(self) -> None:
         try:
-            raw = read_json(self._state_file, default=None)
-        except json.JSONDecodeError:
+            raw = read_json(self._state_file, default=None, max_bytes=MAX_PROCESS_STATE_BYTES)
+        except (json.JSONDecodeError, UnicodeDecodeError):
             logger.warning("Corrupted process tracker state at %s; resetting.", self._state_file)
             self._processes = {}
             return
@@ -328,7 +436,7 @@ class ProcessTracker:
 
     def _persist_locked(self) -> None:
         payload = {name: entry.to_dict() for name, entry in self._processes.items()}
-        atomic_write_json(self._state_file, payload)
+        atomic_write_json(self._state_file, payload, mode=0o600)
 
     def _query_create_time(self, pid: int) -> float:
         if _psutil is None:
@@ -382,12 +490,14 @@ class ProcessTracker:
         return True
 
     def is_running(self, entry: TrackedProcess) -> bool:
-        """Return ``True`` only if ``entry.pid`` is alive and matches ``create_time`` and name."""
+        """Return ``True`` only if ``entry.pid`` is an allowlisted live orphan matching identity."""
         if (
             isinstance(entry.pid, bool)
             or entry.pid <= 0
+            or entry.pid in _protected_pids()
             or not math.isfinite(entry.create_time)
             or entry.create_time <= 0.0
+            or not self._is_exe_allowed(entry.exe_name)
             or _psutil is None
         ):
             return False
@@ -400,7 +510,10 @@ class ProcessTracker:
                 return False
             if abs(actual_create_time - entry.create_time) >= self._tolerance:
                 return False
-            return _exe_names_match(proc.name(), entry.exe_name)
+            actual_name = proc.name()
+            if not self._is_exe_allowed(actual_name):
+                return False
+            return _exe_names_match(actual_name, entry.exe_name)
         except (_psutil.NoSuchProcess, _psutil.AccessDenied, _psutil.ZombieProcess):
             return False
 
@@ -412,8 +525,24 @@ class ProcessTracker:
         if not entries:
             return []
 
+        protected = _protected_pids()
         terminated: list[TrackedProcess] = []
         for entry in entries:
+            if entry.pid in protected:
+                logger.warning(
+                    "Refusing to terminate protected self/parent PID %d for entry %s.",
+                    entry.pid,
+                    entry.name,
+                )
+                continue
+            if not self._is_exe_allowed(entry.exe_name):
+                logger.warning(
+                    "Refusing to terminate non-allowlisted orphan %s (pid=%d, exe=%s).",
+                    entry.name,
+                    entry.pid,
+                    entry.exe_name,
+                )
+                continue
             if self.is_running(entry):
                 logger.warning(
                     "Terminating orphan process %s (pid=%d, exe=%s).",
@@ -421,8 +550,14 @@ class ProcessTracker:
                     entry.pid,
                     entry.exe_name,
                 )
-                terminate_process_tree(entry.pid, timeout=timeout)
-                terminated.append(entry)
+                if terminate_process_tree(
+                    entry.pid,
+                    timeout=timeout,
+                    expected_create_time=entry.create_time,
+                    create_time_tolerance=self._tolerance,
+                    expected_exe_name=entry.exe_name,
+                ):
+                    terminated.append(entry)
 
         with self._lock:
             changed = False
@@ -438,6 +573,8 @@ class ProcessTracker:
 
 __all__ = [
     "CREATE_TIME_TOLERANCE_SECONDS",
+    "MANAGED_EXE_ALLOWLIST",
+    "MAX_PROCESS_STATE_BYTES",
     "ProcessTracker",
     "TrackedProcess",
     "drain_stream",

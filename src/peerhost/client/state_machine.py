@@ -295,6 +295,12 @@ class StateMachine:
                     task.cancel()
             await asyncio.gather(stop_wait, lost_wait, return_exceptions=True)
 
+    def _is_handoff_promoted_active(self) -> bool:
+        return bool(getattr(self._context, "is_handoff_promoted_active", False))
+
+    def _is_hosting_started(self) -> bool:
+        return bool(getattr(self._context, "is_hosting_started", False))
+
     async def _exit_hosting(
         self,
         *,
@@ -303,7 +309,7 @@ class StateMachine:
         skip_session_release: bool = False,
     ) -> None:
         """Idempotently tear down hosting services whenever leaving :attr:`ClientState.HOSTING`."""
-        if not self._hosting_active:
+        if not self._hosting_active and not self._is_hosting_started():
             return
         self._hosting_active = False
         self._game_restart_attempts = 0
@@ -318,7 +324,7 @@ class StateMachine:
         """Execute a single state handler and apply guaranteed teardown invariants."""
         if self._context.stop_requested.is_set() and self.current_state != ClientState.STOPPING:
             previous_before_stop = self.current_state
-            if self._hosting_active:
+            if self._hosting_active or self._is_hosting_started():
                 await self._exit_hosting(shutdown_access=False)
             self.current_state = ClientState.STOPPING
             await self._notify_transition(previous_before_stop, ClientState.STOPPING)
@@ -329,7 +335,7 @@ class StateMachine:
         try:
             next_state = await handler()
         except asyncio.CancelledError:
-            if self._hosting_active:
+            if self._hosting_active or self._is_hosting_started():
                 await self._exit_hosting(shutdown_access=False)
             raise
         except Exception as exc:
@@ -348,6 +354,33 @@ class StateMachine:
                 offline_mode=offline_mode,
                 skip_session_release=skip_release,
             )
+        elif (
+            (self._hosting_active or self._is_hosting_started())
+            and next_state
+            not in (ClientState.PRE_HOST_SYNC, ClientState.CLAIM_HOST, ClientState.HOSTING)
+        ):
+            if (
+                self._is_handoff_promoted_active()
+                and self._is_hosting_started()
+                and not self._context.hosting_lost.is_set()
+                and next_state in (ClientState.PARTICIPANT, ClientState.DISCOVERY)
+            ):
+                self._log.info(
+                    "[StateMachine] Preserving promoted host: redirecting %s -> PRE_HOST_SYNC.",
+                    next_state.name,
+                )
+                self._fast_promote_pending = True
+                next_state = ClientState.PRE_HOST_SYNC
+            else:
+                if self._context.hosting_lost.is_set():
+                    _, offline_mode, skip_release = self._context.consume_hosting_lost_reason()
+                else:
+                    offline_mode, skip_release = (True, True)
+                await self._exit_hosting(
+                    shutdown_access=(next_state == ClientState.STOPPING),
+                    offline_mode=offline_mode,
+                    skip_session_release=skip_release,
+                )
 
         if next_state != previous:
             self._log.debug("[StateMachine] %s -> %s", previous.name, next_state.name)
@@ -362,7 +395,7 @@ class StateMachine:
             while self.current_state != ClientState.STOPPING:
                 await self.step()
         finally:
-            if self._hosting_active:
+            if self._hosting_active or self._is_hosting_started():
                 await self._exit_hosting(shutdown_access=False)
             self._log.info("[StateMachine] Stopped.")
 
@@ -411,6 +444,27 @@ class StateMachine:
         return ClientState.PRE_HOST_SYNC
 
     async def _handle_participant(self) -> ClientState:
+        if self._is_hosting_started() and self._context.hosting_lost.is_set():
+            reason, offline_mode, skip_release = self._context.consume_hosting_lost_reason()
+            self._fast_promote_pending = False
+            self._log.warning(
+                "[Participant] Active host lease lost (%s); stopping hosting services immediately.",
+                reason or "session signal",
+            )
+            await self._exit_hosting(
+                offline_mode=offline_mode,
+                skip_session_release=skip_release,
+            )
+            return self._demotion_target_state(reason)
+
+        if self._is_handoff_promoted_active() and self._is_hosting_started():
+            self._log.info(
+                "[Participant] Promoted host is already active; advancing to Pre-Host Sync."
+            )
+            self._fast_promote_pending = True
+            self._failover_wakeup_pending = False
+            return ClientState.PRE_HOST_SYNC
+
         self._log.debug("[Participant] Syncing World for updates...")
         report = await self._context.sync_world()
         if not report.success:
@@ -424,6 +478,19 @@ class StateMachine:
         )
         if stopped:
             return ClientState.STOPPING
+
+        if self._is_hosting_started() and self._context.hosting_lost.is_set():
+            reason, offline_mode, skip_release = self._context.consume_hosting_lost_reason()
+            self._fast_promote_pending = False
+            self._log.warning(
+                "[Participant] Active host lease lost (%s); stopping hosting services immediately.",
+                reason or "session signal",
+            )
+            await self._exit_hosting(
+                offline_mode=offline_mode,
+                skip_session_release=skip_release,
+            )
+            return self._demotion_target_state(reason)
 
         if wake_reason == "promote":
             self._log.info("[Participant] Received instant promote signal; preparing takeover.")
@@ -457,6 +524,26 @@ class StateMachine:
         return ClientState.PARTICIPANT
 
     async def _handle_pre_host_sync(self) -> ClientState:
+        if self._is_handoff_promoted_active() and self._is_hosting_started():
+            if self._context.hosting_lost.is_set():
+                reason, offline_mode, skip_release = self._context.consume_hosting_lost_reason()
+                self._fast_promote_pending = False
+                self._log.warning(
+                    "[PreHostSync] Promoted host lease lost before entering HOSTING (%s); "
+                    "stopping hosting services.",
+                    reason or "session signal",
+                )
+                await self._exit_hosting(
+                    offline_mode=offline_mode,
+                    skip_session_release=skip_release,
+                )
+                return self._demotion_target_state(reason)
+            self._log.info(
+                "[PreHostSync] Handoff promotion already synced and started live host; "
+                "skipping redundant sync_world."
+            )
+            return ClientState.CLAIM_HOST
+
         self._log.debug("[PreHostSync] Verifying World integrity with Coordinator...")
         report = await self._context.sync_world()
         if report.success:
@@ -476,6 +563,20 @@ class StateMachine:
         failover_triggered = self._failover_wakeup_pending
         self._fast_promote_pending = False
         self._failover_wakeup_pending = False
+
+        if self._is_hosting_started() and self._context.hosting_lost.is_set():
+            reason, offline_mode, skip_release = self._context.consume_hosting_lost_reason()
+            self._cached_manifest_hashes = None
+            self._log.warning(
+                "[ClaimHost] Promoted host lease lost before entering HOSTING (%s); "
+                "stopping hosting services.",
+                reason or "session signal",
+            )
+            await self._exit_hosting(
+                offline_mode=offline_mode,
+                skip_session_release=skip_release,
+            )
+            return self._demotion_target_state(reason)
 
         if not promoted and not self._should_claim_host():
             self._cached_manifest_hashes = None
@@ -600,6 +701,8 @@ class StateMachine:
         return ClientState.DISCOVERY
 
     async def _handle_error(self) -> ClientState:
+        if self._hosting_active or self._is_hosting_started():
+            await self._exit_hosting(offline_mode=True, skip_session_release=True)
         self._consecutive_errors += 1
         base = max(0.0, self._context.error_backoff_seconds)
         delay = min(base * (2 ** min(self._consecutive_errors - 1, 10)), self._max_error_backoff)

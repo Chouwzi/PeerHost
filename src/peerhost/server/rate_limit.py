@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import threading
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
 
+_MAX_EVICT_EXPIRED_SCAN: int = 64
+
+
+def normalize_rate_limit_ip(raw_ip: str) -> str:
+    """Collapse IPv6 addresses to their ``/64`` prefix and unwrap IPv4-mapped IPv6 (F-14)."""
+    cleaned = raw_ip.strip() if isinstance(raw_ip, str) else ""
+    if not cleaned:
+        return "unknown"
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return cleaned
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        net = ipaddress.IPv6Network((addr, 64), strict=False)
+        return str(net)
+    return str(addr)
+
 
 class RateLimiter:
-    """Thread-safe per-key sliding-window rate limiter with LRU key eviction.
+    """Thread-safe per-key sliding-window rate limiter with O(1) bounded LRU eviction.
 
-    Evicting expired or least-recently-used keys caps memory consumption even
-    when exposed to spoofed client identifiers.
+    Evicting expired or least-recently-used keys caps memory consumption and CPU cost
+    even when exposed to spoofed client identifiers or IPv6 address floods.
     """
 
     def __init__(
@@ -111,9 +131,12 @@ class RateLimiter:
     def _evict_if_full_locked(self, cutoff: float) -> None:
         if len(self._buckets) < self._max_keys:
             return
-        # First scan for and drop all buckets whose timestamps have completely expired.
+        # F-14: Inspect at most _MAX_EVICT_EXPIRED_SCAN oldest buckets (O(1) bounded work)
+        # instead of scanning all 10,000 keys synchronously on every full-table miss.
         expired_keys: list[str] = []
-        for candidate_key, candidate_bucket in self._buckets.items():
+        for scanned, (candidate_key, candidate_bucket) in enumerate(self._buckets.items()):
+            if scanned >= _MAX_EVICT_EXPIRED_SCAN:
+                break
             while candidate_bucket and candidate_bucket[0] <= cutoff:
                 candidate_bucket.popleft()
             if not candidate_bucket:
@@ -121,7 +144,7 @@ class RateLimiter:
         for candidate_key in expired_keys:
             self._buckets.pop(candidate_key, None)
 
-        # If still at capacity, evict the least-recently-used buckets.
+        # If still at capacity, evict the least-recently-used buckets in O(1).
         while len(self._buckets) >= self._max_keys:
             self._buckets.popitem(last=False)
 
@@ -135,4 +158,4 @@ class RateLimiter:
             return len(self._buckets)
 
 
-__all__ = ["RateLimiter"]
+__all__ = ["RateLimiter", "normalize_rate_limit_ip"]

@@ -8,6 +8,7 @@ and cleaned up unconditionally inside ``try/finally`` blocks.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import json
 import logging
@@ -23,10 +24,10 @@ import sys
 import tarfile
 import tempfile
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import requests
 
@@ -62,6 +63,18 @@ PYTHON_EMBED_SHA256: str = "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f
 GET_PIP_URL: str = "https://bootstrap.pypa.io/get-pip.py"
 
 ADOPTIUM_ASSETS_URL_TEMPLATE: str = "https://api.adoptium.net/v3/assets/latest/{version}/hotspot"
+ALLOWED_PYTHON_HOSTS: frozenset[str] = frozenset({"www.python.org"})
+ALLOWED_PIP_HOSTS: frozenset[str] = frozenset({"bootstrap.pypa.io"})
+ALLOWED_ADOPTIUM_METADATA_HOSTS: frozenset[str] = frozenset({"api.adoptium.net", "adoptium.net"})
+ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.adoptium.net",
+        "adoptium.net",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
 DEFAULT_MAX_JDK_BYTES: int = 1024 * 1024 * 1024  # 1 GiB
 DEFAULT_MAX_PYTHON_EMBED_BYTES: int = 128 * 1024 * 1024  # 128 MiB
 DEFAULT_MAX_ARCHIVE_DOWNLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
@@ -69,6 +82,8 @@ DEFAULT_MAX_METADATA_JSON_BYTES: int = 1 * 1024 * 1024  # 1 MiB
 DEFAULT_MAX_REDIRECTS: int = 5
 DEFAULT_METADATA_TIMEOUT: float = 30.0
 DEFAULT_DOWNLOAD_TIMEOUT: tuple[float, float] = (10.0, 600.0)
+_MAX_TAR_EXTENDED_HEADER_BYTES: int = 64 * 1024  # 64 KiB
+_TAR_METADATA_HEADROOM_BYTES: int = 32 * 1024 * 1024  # 32 MiB
 
 _OS_MAP: dict[str, str] = {
     "win32": "windows",
@@ -132,6 +147,16 @@ class AdoptiumAsset:
     size: int | None = None
 
 
+def _new_hardened_session() -> requests.Session:
+    """Create a ``requests.Session`` ignoring proxy/netrc env vars and gzip amplification."""
+    session = requests.Session()
+    session.trust_env = False
+    headers = getattr(session, "headers", None)
+    if isinstance(headers, MutableMapping):
+        headers["Accept-Encoding"] = "identity"
+    return session
+
+
 def _lookup_header_ci(headers: Mapping[str, str], name: str) -> str | None:
     target = name.lower()
     for key, value in headers.items():
@@ -177,7 +202,32 @@ def _ensure_private_dir(path: Path) -> None:
             os.chmod(path, 0o700)
 
 
-def _require_https_url(url: str, *, label: str = "download URL") -> str:
+def _host_matches_allowlist(hostname: str, allowed_hosts: frozenset[str]) -> bool:
+    """Return ``True`` when ``hostname`` matches an entry in ``allowed_hosts`` (exact or suffix)."""
+    folded = hostname.strip().rstrip(".").lower()
+    if not folded:
+        return False
+    for raw_entry in allowed_hosts:
+        cleaned = raw_entry.strip().rstrip(".").lower()
+        if not cleaned:
+            continue
+        if cleaned.startswith("."):
+            suffix = cleaned.lstrip(".")
+            if not suffix:
+                continue
+            if folded.endswith(f".{suffix}") and len(folded) > len(suffix) + 1:
+                return True
+        elif folded == cleaned or folded.endswith(f".{cleaned}"):
+            return True
+    return False
+
+
+def _require_https_url(
+    url: str,
+    *,
+    label: str = "download URL",
+    allowed_hosts: frozenset[str] | None = None,
+) -> str:
     if not isinstance(url, str) or not url or _CONTROL_OR_SPACE_RE.search(url) or "\\" in url:
         raise RuntimeSetupError(f"Refusing invalid {label}: {url!r}.")
     parsed = urllib.parse.urlsplit(url)
@@ -189,6 +239,10 @@ def _require_https_url(url: str, *, label: str = "download URL") -> str:
         _ = parsed.port
     except ValueError as exc:
         raise RuntimeSetupError(f"Refusing {label} with invalid port: {url!r}.") from exc
+    if allowed_hosts is not None and not _host_matches_allowlist(parsed.hostname, allowed_hosts):
+        raise RuntimeSetupError(
+            f"Refusing {label} with disallowed host {parsed.hostname!r}: {url!r}."
+        )
     return url
 
 
@@ -202,9 +256,10 @@ def _get_https_with_redirects(
     timeout: float | tuple[float, float] | None = None,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     label: str = "download URL",
+    allowed_hosts: frozenset[str] | None = None,
 ) -> Any:
     """Perform an HTTPS-only GET with bounded manual redirects and auth-header stripping."""
-    current_url = _require_https_url(url, label=label)
+    current_url = _require_https_url(url, label=label, allowed_hosts=allowed_hosts)
     current_params = params
     safe_headers = _strip_auth_headers(headers)
 
@@ -236,7 +291,9 @@ def _get_https_with_redirects(
                     f"Invalid redirect Location header for {current_url!r}."
                 )
             next_url = urllib.parse.urljoin(current_url, location.strip())
-            current_url = _require_https_url(next_url, label="redirect target URL")
+            current_url = _require_https_url(
+                next_url, label="redirect target URL", allowed_hosts=allowed_hosts
+            )
             current_params = None
             continue
         return response
@@ -329,7 +386,7 @@ def fetch_adoptium_asset(
     }
 
     owns_session = session is None
-    active_session: HttpGetter = requests.Session() if session is None else session
+    active_session: HttpGetter = _new_hardened_session() if session is None else session
     try:
         with _get_https_with_redirects(
             active_session,
@@ -338,6 +395,7 @@ def fetch_adoptium_asset(
             stream=True,
             timeout=timeout,
             label="Adoptium metadata URL",
+            allowed_hosts=ALLOWED_ADOPTIUM_METADATA_HOSTS,
         ) as response:
             response.raise_for_status()
             raw_bytes = _read_response_bytes_bounded(
@@ -376,7 +434,11 @@ def fetch_adoptium_asset(
 
     if not isinstance(link, str) or not link.strip():
         raise RuntimeSetupError("Adoptium asset metadata is missing binary.package.link.")
-    _require_https_url(link, label="Adoptium download link")
+    _require_https_url(
+        link,
+        label="Adoptium download link",
+        allowed_hosts=ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS,
+    )
 
     if not isinstance(checksum, str) or not is_valid_sha256(checksum):
         raise ChecksumMismatchError(
@@ -412,13 +474,14 @@ def download_and_verify(
     max_bytes: int | None = DEFAULT_MAX_ARCHIVE_DOWNLOAD_BYTES,
     chunk_size: int = HASH_CHUNK_SIZE,
     on_progress: ProgressCallback | None = None,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> str:
     """Download ``url`` over HTTPS to a sibling temp file, verify SHA-256, and replace atomically.
 
     Removes the temporary file on any error or checksum mismatch so untrusted bytes
     never reach ``dest_path``.
     """
-    _require_https_url(url)
+    _require_https_url(url, allowed_hosts=allowed_hosts)
     if isinstance(chunk_size, bool) or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer.")
     if max_bytes is not None and (isinstance(max_bytes, bool) or max_bytes < 0):
@@ -441,7 +504,7 @@ def download_and_verify(
         raise PathTraversalError(f"Refusing to overwrite symlink destination: {dest_path}")
 
     owns_session = session is None
-    active_session: HttpGetter = requests.Session() if session is None else session
+    active_session: HttpGetter = _new_hardened_session() if session is None else session
     tmp_path: Path | None = None
     hasher = hashlib.sha256()
     downloaded = 0
@@ -453,6 +516,7 @@ def download_and_verify(
             stream=True,
             timeout=timeout,
             label="download URL",
+            allowed_hosts=allowed_hosts,
         ) as response:
             response.raise_for_status()
             total_size = _parse_content_length(getattr(response, "headers", {}) or {})
@@ -608,6 +672,128 @@ def _cleanup_partial_tar_extraction(created_files: list[Path], created_dirs: lis
             directory.rmdir()
 
 
+class _BoundedGzipStream:
+    """Byte-counting wrapper around ``gzip.GzipFile`` enforcing a hard decompressed ceiling."""
+
+    def __init__(self, raw: gzip.GzipFile, *, max_bytes: int) -> None:
+        self._raw = raw
+        self._max_bytes = max_bytes
+        self._bytes_read = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return int(self._raw.tell())
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self._bytes_read
+        if remaining < 0:
+            raise ValueError(
+                "TAR.GZ decompressed stream exceeds maximum allowed size "
+                f"({self._max_bytes} bytes)."
+            )
+        to_read = remaining + 1 if size < 0 else min(size, remaining + 1)
+        chunk = self._raw.read(to_read)
+        self._bytes_read += len(chunk)
+        if self._bytes_read > self._max_bytes:
+            raise ValueError(
+                "TAR.GZ decompressed stream exceeds maximum allowed size "
+                f"({self._max_bytes} bytes)."
+            )
+        return chunk
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        current = int(self._raw.tell())
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = current + offset
+        else:
+            raise ValueError("Unsupported seek whence for bounded gzip stream.")
+        if target < 0:
+            raise ValueError("Negative seek position.")
+        if target > self._max_bytes:
+            raise ValueError(
+                "TAR.GZ decompressed stream exceeds maximum allowed size "
+                f"({self._max_bytes} bytes)."
+            )
+        if target > current:
+            delta = target - current
+            if self._bytes_read + delta > self._max_bytes:
+                raise ValueError(
+                    "TAR.GZ decompressed stream exceeds maximum allowed size "
+                    f"({self._max_bytes} bytes)."
+                )
+            self._bytes_read += delta
+        return int(self._raw.seek(target, os.SEEK_SET))
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self) -> _BoundedGzipStream:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+
+class _StrictTarInfo(tarfile.TarInfo):
+    """Hardened ``TarInfo`` rejecting XGLTYPE, GNU sparse, and oversized metadata headers."""
+
+    def _proc_member(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type == tarfile.XGLTYPE:
+            raise ValueError("TAR archive contains disallowed global PAX header (XGLTYPE).")
+        if self.type == tarfile.GNUTYPE_SPARSE:
+            raise ValueError("TAR archive contains disallowed GNU sparse member.")
+        if self.type in (
+            tarfile.XHDTYPE,
+            tarfile.SOLARIS_XHDTYPE,
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+        ) and (self.size < 0 or self.size > _MAX_TAR_EXTENDED_HEADER_BYTES):
+            raise ValueError(
+                "TAR archive metadata header exceeds maximum allowed size "
+                f"({_MAX_TAR_EXTENDED_HEADER_BYTES} bytes)."
+            )
+        member: tarfile.TarInfo = super()._proc_member(tarfile_obj)  # type: ignore[misc]
+        pax_headers = getattr(member, "pax_headers", None)
+        if isinstance(pax_headers, Mapping):
+            for key in pax_headers:
+                if isinstance(key, str) and key.startswith("GNU.sparse."):
+                    raise ValueError(
+                        f"TAR archive contains disallowed GNU sparse PAX header: {key!r}."
+                    )
+        if getattr(member, "sparse", None) is not None or member.type == tarfile.GNUTYPE_SPARSE:
+            raise ValueError("TAR archive contains disallowed GNU sparse member.")
+        return member
+
+    def _proc_pax(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type == tarfile.XGLTYPE:
+            raise ValueError("TAR archive contains disallowed global PAX header (XGLTYPE).")
+        if self.size < 0 or self.size > _MAX_TAR_EXTENDED_HEADER_BYTES:
+            raise ValueError(
+                "TAR archive PAX header exceeds maximum allowed size "
+                f"({_MAX_TAR_EXTENDED_HEADER_BYTES} bytes)."
+            )
+        return super()._proc_pax(tarfile_obj)  # type: ignore[misc, no-any-return]
+
+    def _proc_gnusparse_00(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR archive contains disallowed GNU sparse PAX header.")
+
+    def _proc_gnusparse_01(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR archive contains disallowed GNU sparse PAX header.")
+
+    def _proc_gnusparse_10(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR archive contains disallowed GNU sparse PAX header.")
+
+    def _proc_sparse(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR archive contains disallowed GNU sparse member.")
+
+
 def safe_extract_tar_gz(
     archive_path: Path,
     dest_dir: Path,
@@ -618,11 +804,12 @@ def safe_extract_tar_gz(
     """Extract a ``.tar.gz`` archive into ``dest_dir`` without calling ``extractall()``.
 
     Streams entries via ``archive.next()`` (clearing ``archive.members`` each iteration
-    to avoid unbounded metadata buffering), counts directory and root entries toward
-    ``max_files``, pre-validates symlinks before calling ``os.symlink()``, blocks
-    tar-slip traversal, device/FIFO special nodes, hardlinks to symlinks or paths
-    outside ``dest_dir``, extraction through symlink parents, escaping/cyclic symlink
-    chains, and file-count / byte-count bombs.
+    to avoid unbounded metadata buffering), wraps the underlying gzip stream with a
+    hard decompressed byte cap (``max_total_bytes + 32 MiB`` metadata headroom),
+    rejects ``XGLTYPE``/``GNUTYPE_SPARSE``/``GNU.sparse.*`` and oversized extended
+    headers, counts directory and root entries toward ``max_files``, pre-validates
+    symlinks before calling ``os.symlink()``, and blocks tar-slip traversal, special
+    nodes, unsafe hardlinks, and extraction through symlink parents.
     """
     if (
         isinstance(max_total_bytes, bool)
@@ -657,7 +844,17 @@ def safe_extract_tar_gz(
             created_dirs.append(new_dir)
 
     try:
-        with tarfile.open(archive_path, "r:gz") as archive:
+        with (
+            gzip.GzipFile(filename=archive_path, mode="rb") as raw_gz,
+            _BoundedGzipStream(
+                raw_gz, max_bytes=max_total_bytes + _TAR_METADATA_HEADROOM_BYTES
+            ) as bounded_gz,
+            tarfile.open(
+                fileobj=cast(Any, bounded_gz),
+                mode="r:",
+                tarinfo=_StrictTarInfo,
+            ) as archive,
+        ):
             while (member := archive.next()) is not None:
                 try:
                     file_count += 1
@@ -1029,6 +1226,7 @@ def ensure_java_runtime(
             session=session,
             timeout=download_timeout,
             on_progress=on_progress,
+            allowed_hosts=ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS,
         )
 
         tmp_extract = Path(tempfile.mkdtemp(dir=resolved_runtime, prefix=f".jdk-{validated}-ext-"))
@@ -1148,6 +1346,7 @@ def ensure_embedded_python(
             timeout=download_timeout,
             max_bytes=max_extracted_bytes,
             on_progress=on_progress,
+            allowed_hosts=ALLOWED_PYTHON_HOSTS,
         )
 
         safe_extract_zip(
@@ -1158,6 +1357,13 @@ def ensure_embedded_python(
         _enable_embed_site_packages(resolved_runtime)
 
         if install_pip:
+            if get_pip_sha256 is None and not require_pip_sha256:
+                logger.warning(
+                    "SECURITY WARNING: Downloading %s without a pinned SHA-256 "
+                    "(PEERHOST_GET_PIP_SHA256 / get_pip_sha256). Pin get_pip_sha256 in "
+                    "launcher.json for supply-chain integrity.",
+                    get_pip_url,
+                )
             pip_fd, raw_pip = tempfile.mkstemp(
                 dir=resolved_runtime,
                 prefix=".get-pip-",
@@ -1174,6 +1380,7 @@ def ensure_embedded_python(
                 session=session,
                 timeout=download_timeout,
                 max_bytes=32 * 1024 * 1024,
+                allowed_hosts=ALLOWED_PIP_HOSTS,
             )
 
             run_fn = subprocess.run if runner is None else runner
@@ -1200,6 +1407,10 @@ def ensure_embedded_python(
 
 __all__ = [
     "ADOPTIUM_ASSETS_URL_TEMPLATE",
+    "ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS",
+    "ALLOWED_ADOPTIUM_METADATA_HOSTS",
+    "ALLOWED_PIP_HOSTS",
+    "ALLOWED_PYTHON_HOSTS",
     "AdoptiumAsset",
     "ChecksumMismatchError",
     "DEFAULT_DOWNLOAD_TIMEOUT",

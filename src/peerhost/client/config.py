@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import socket
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path, PurePath
 from typing import Any, Literal
@@ -34,6 +35,38 @@ StandbyMode = Literal["off", "warm", "hot_paper"]
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _DISALLOWED_HOST_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WORLD_NAME_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
+
+
+def _canonical_os_symlink_prefixes() -> frozenset[Path]:
+    """Return canonical OS root symlink aliases (e.g. macOS ``/var``, ``/tmp``, ``/etc``)."""
+    aliases: set[Path] = set()
+    if os.name == "posix":
+        for name in ("var", "tmp", "etc"):
+            root_alias = Path(os.sep, name)
+            try:
+                if root_alias.is_symlink() and root_alias.resolve().is_relative_to(
+                    Path(os.sep, "private")
+                ):
+                    aliases.add(root_alias)
+            except OSError:
+                continue
+    try:
+        raw_tmp = Path(os.path.abspath(tempfile.gettempdir()))
+        resolved_tmp = raw_tmp.resolve()
+        if raw_tmp != resolved_tmp:
+            current = Path(raw_tmp.anchor) if raw_tmp.anchor else Path(".")
+            parts = raw_tmp.parts[1:] if raw_tmp.anchor else raw_tmp.parts
+            for part in parts:
+                current = current / part
+                try:
+                    is_sym = current.is_symlink()
+                except OSError:
+                    break
+                if is_sym:
+                    aliases.add(current)
+    except OSError:
+        pass
+    return frozenset(aliases)
 
 
 def default_client_base_dir() -> Path:
@@ -241,6 +274,20 @@ class ClientSettings(BaseSettings):
             "Maximum attempts for downloading a World file or blob batch on transient error."
         ),
     )
+    server_jar_sha256: str | None = Field(
+        default=None,
+        description=(
+            "Optional pinned 64-character hexadecimal SHA-256 digest required before spawning "
+            "the Minecraft server JAR."
+        ),
+    )
+    trust_env_proxy: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in permitting HTTP/WebSocket clients to honor proxy environment "
+            "variables (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY)."
+        ),
+    )
     use_http2: bool = Field(
         default=True,
         description="Enable HTTP/2 multiplexing when the optional 'h2' package is installed.",
@@ -335,8 +382,22 @@ class ClientSettings(BaseSettings):
     frp_tls_trusted_ca_file: str = Field(
         default="",
         description=(
-            "Optional CA certificate file path used by frpc (transport.tls.trustedCaFile) "
+            "CA certificate file path used by frpc (transport.tls.trustedCaFile) "
             "to verify the remote frps TLS certificate."
+        ),
+    )
+    frp_require_trusted_ca: bool = Field(
+        default=True,
+        description=(
+            "Fail closed if frp_tls_trusted_ca_file is unset when starting an frp Host tunnel "
+            "(prevents opportunistic unverified TLS MITM; NV-02)."
+        ),
+    )
+    allow_non_loopback_proxy_backend: bool = Field(
+        default=False,
+        description=(
+            "Explicit unsafe opt-in permitting online-mode=false backend servers to bind "
+            "non-loopback server-ip while proxy_enabled=True (NV-03)."
         ),
     )
 
@@ -354,6 +415,49 @@ class ClientSettings(BaseSettings):
     standby_dummy_world: str = Field(
         default="peerhost_void_standby",
         description="Protected void dummy world name kept loaded during hot_paper standby.",
+    )
+
+    # --- Structured local JSONL logging & remote error diagnostics ---
+    log_dir: Path = Field(
+        default=Path("logs"),
+        description="Local directory for rotated JSONL logs, crash reports, and diagnostic zips.",
+    )
+    log_file_enabled: bool = Field(
+        default=True,
+        description="Write structured redacted JSONL logs to log_dir/client.jsonl.",
+    )
+    log_file_max_bytes: int = Field(
+        default=5 * 1024 * 1024,
+        ge=4096,
+        le=100 * 1024 * 1024,
+        description="Maximum size in bytes per rotated client.jsonl file (default 5 MiB).",
+    )
+    log_file_backup_count: int = Field(
+        default=5,
+        ge=0,
+        le=20,
+        description="Number of rotated client.jsonl backup files retained locally.",
+    )
+    remote_log_enabled: bool = Field(
+        default=True,
+        description="Ship WARNING+ errors and crash reports to POST /world/client-logs.",
+    )
+    remote_log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
+        default="WARNING",
+        description="Minimum log level shipped remotely to Coordinator.",
+    )
+    remote_log_flush_interval: float = Field(
+        default=5.0,
+        ge=0.5,
+        le=300.0,
+        allow_inf_nan=False,
+        description="Seconds between automatic remote diagnostic log batch flushes.",
+    )
+    remote_log_batch_size: int = Field(
+        default=25,
+        ge=1,
+        le=50,
+        description="Maximum log entries shipped per POST /world/client-logs batch.",
     )
 
     @field_validator("host_id", mode="before")
@@ -384,7 +488,7 @@ class ClientSettings(BaseSettings):
             raise ValueError("Secret setting must not contain control characters.")
         return stripped
 
-    @field_validator("cloudflared_sha256", "tunnel_bin_sha256", mode="before")
+    @field_validator("cloudflared_sha256", "tunnel_bin_sha256", "server_jar_sha256", mode="before")
     @classmethod
     def _validate_cloudflared_sha256(cls, value: Any) -> str | None:
         if value is None:
@@ -433,6 +537,14 @@ class ClientSettings(BaseSettings):
             return value.strip().lower()
         return value
 
+    @field_validator("remote_log_level", mode="before")
+    @classmethod
+    def _normalize_remote_log_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip().upper()
+            return "WARNING" if cleaned == "WARN" else cleaned
+        return value
+
     @field_validator("rcon_host", "tunnel_server_addr", mode="before")
     @classmethod
     def _validate_network_endpoint_str(cls, value: Any) -> str:
@@ -462,7 +574,9 @@ class ClientSettings(BaseSettings):
             self.server_url,
             allow_insecure_http=self.allow_insecure_http,
         )
+        raw_base = Path(os.path.abspath(self.base_dir.expanduser()))
         resolved_base = self.base_dir.expanduser().resolve()
+        os_aliases = _canonical_os_symlink_prefixes()
 
         def _resolve_rel(path: Path) -> Path:
             expanded = path.expanduser()
@@ -476,8 +590,131 @@ class ClientSettings(BaseSettings):
                 return Path(os.path.abspath(expanded))
             return Path(os.path.abspath(resolved_base / expanded))
 
+        def _check_parts(
+            start: Path,
+            parts: tuple[str, ...],
+            *,
+            label: str,
+            allow_os_aliases: bool,
+        ) -> None:
+            current = start
+            last_idx = len(parts) - 1
+            for idx, part in enumerate(parts):
+                if not part or part == ".":
+                    continue
+                current = current / part
+                if part == "..":
+                    continue
+                try:
+                    is_sym = current.is_symlink()
+                except OSError:
+                    is_sym = False
+                if is_sym:
+                    if allow_os_aliases and idx < last_idx and current in os_aliases:
+                        continue
+                    raise ValueError(
+                        f"{label} must not reference or traverse a symlink: {current}"
+                    )
+
+        def _check_absolute_candidate(candidate: Path, *, label: str) -> None:
+            start = Path(candidate.anchor) if candidate.anchor else Path(".")
+            parts = candidate.parts[1:] if candidate.anchor else candidate.parts
+            _check_parts(start, parts, label=label, allow_os_aliases=True)
+
+        def _reject_symlink_path(path: Path, *, label: str) -> Path:
+            expanded = path.expanduser()
+            if not expanded.is_absolute():
+                _check_parts(
+                    resolved_base,
+                    expanded.parts,
+                    label=label,
+                    allow_os_aliases=False,
+                )
+                norm_anchored = Path(os.path.abspath(resolved_base / expanded))
+                if norm_anchored.is_relative_to(resolved_base):
+                    rel_parts = norm_anchored.relative_to(resolved_base).parts
+                    _check_parts(
+                        resolved_base,
+                        rel_parts,
+                        label=label,
+                        allow_os_aliases=False,
+                    )
+                else:
+                    _check_absolute_candidate(norm_anchored, label=label)
+                return norm_anchored.resolve()
+
+            norm_anchored = Path(os.path.abspath(expanded))
+            if norm_anchored.is_relative_to(raw_base):
+                if (
+                    len(expanded.parts) >= len(raw_base.parts)
+                    and expanded.parts[: len(raw_base.parts)] == raw_base.parts
+                ):
+                    _check_parts(
+                        resolved_base,
+                        expanded.parts[len(raw_base.parts) :],
+                        label=label,
+                        allow_os_aliases=False,
+                    )
+                elif ".." in expanded.parts:
+                    _check_absolute_candidate(expanded, label=label)
+                rebased_rel = norm_anchored.relative_to(raw_base)
+                _check_parts(
+                    resolved_base,
+                    rebased_rel.parts,
+                    label=label,
+                    allow_os_aliases=False,
+                )
+                return (resolved_base / rebased_rel).resolve()
+
+            if norm_anchored.is_relative_to(resolved_base):
+                if (
+                    len(expanded.parts) >= len(resolved_base.parts)
+                    and expanded.parts[: len(resolved_base.parts)] == resolved_base.parts
+                ):
+                    _check_parts(
+                        resolved_base,
+                        expanded.parts[len(resolved_base.parts) :],
+                        label=label,
+                        allow_os_aliases=False,
+                    )
+                elif ".." in expanded.parts:
+                    _check_absolute_candidate(expanded, label=label)
+                rel_parts = norm_anchored.relative_to(resolved_base).parts
+                _check_parts(
+                    resolved_base,
+                    rel_parts,
+                    label=label,
+                    allow_os_aliases=False,
+                )
+                return norm_anchored.resolve()
+
+            if expanded != norm_anchored:
+                _check_absolute_candidate(expanded, label=label)
+            _check_absolute_candidate(norm_anchored, label=label)
+            return norm_anchored.resolve()
+
         resolved_watch = _resolve_rel(self.watch_dir)
         _validate_safe_watch_dir(resolved_watch)
+
+        resolved_log = _reject_symlink_path(self.log_dir, label="log_dir")
+        if (
+            resolved_log == resolved_watch
+            or resolved_log.is_relative_to(resolved_watch)
+            or resolved_watch.is_relative_to(resolved_log)
+        ):
+            raise ValueError(
+                f"log_dir must be strictly disjoint from watch_dir (got {resolved_log})."
+            )
+
+        resolved_cache = _reject_symlink_path(self.cache_dir, label="cache_dir")
+        if (
+            resolved_cache == resolved_watch
+            or resolved_cache.is_relative_to(resolved_watch)
+            or resolved_watch.is_relative_to(resolved_cache)
+        ):
+            raise ValueError(
+                f"cache_dir must be strictly disjoint from watch_dir (got {resolved_cache})."
+            )
 
         runtime_explicit = (
             "runtime_dir" in self.model_fields_set or "PEERHOST_RUNTIME_DIR" in os.environ
@@ -491,7 +728,8 @@ class ClientSettings(BaseSettings):
         object.__setattr__(self, "server_url", validated_url)
         object.__setattr__(self, "base_dir", resolved_base)
         object.__setattr__(self, "watch_dir", resolved_watch)
-        object.__setattr__(self, "cache_dir", _resolve_rel(self.cache_dir))
+        object.__setattr__(self, "cache_dir", resolved_cache)
+        object.__setattr__(self, "log_dir", resolved_log)
         object.__setattr__(self, "runtime_dir", resolved_runtime)
         if self.tunnel_config_file is not None:
             object.__setattr__(
@@ -530,6 +768,16 @@ class ClientSettings(BaseSettings):
     def process_state_file(self) -> Path:
         """Path where managed child process PIDs and creation times are tracked."""
         return self.cache_dir / "processes.json"
+
+    @property
+    def log_file(self) -> Path:
+        """Path to the primary rotated JSONL client log file."""
+        return self.log_dir / "client.jsonl"
+
+    @property
+    def pending_logs_file(self) -> Path:
+        """Path to the bounded offline disk spool for unsent remote log batches."""
+        return self.cache_dir / "pending_logs.jsonl"
 
     @classmethod
     def load(
@@ -578,7 +826,7 @@ class ClientSettings(BaseSettings):
             if field_name in overrides and overrides[field_name] is not None:
                 merged[field_name] = overrides[field_name]
             elif env_key in os.environ and (
-                field_name not in ("cloudflared_sha256", "tunnel_bin_sha256")
+                field_name not in ("cloudflared_sha256", "tunnel_bin_sha256", "server_jar_sha256")
                 or os.environ[env_key].strip()
             ):
                 # Defer to BaseSettings environment parsing (handles bool/int/float/Path).

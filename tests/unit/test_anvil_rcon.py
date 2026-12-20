@@ -632,6 +632,7 @@ class TestProtocolV3:
             "standby_ranked",
             "console_line",
             "audit_event",
+            "client_log",
             "resync_required",
         )
 

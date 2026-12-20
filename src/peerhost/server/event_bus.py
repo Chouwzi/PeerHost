@@ -13,10 +13,13 @@ import asyncio
 import contextlib
 import re
 import threading
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
+
+from peerhost.server.rate_limit import normalize_rate_limit_ip
 
 EventChannel = Literal["world", "admin"]
 
@@ -24,6 +27,7 @@ DEFAULT_HISTORY_SIZE: int = 500
 DEFAULT_SUBSCRIBER_QUEUE_SIZE: int = 128
 DEFAULT_MAX_SUBSCRIBERS: int = 128
 DEFAULT_MAX_SUBSCRIBERS_PER_IP: int = 16
+DEFAULT_MAX_SUBSCRIBERS_PER_PEER: int = 4
 DEFAULT_MAX_ADMIN_SUBSCRIBERS: int = 32
 DEFAULT_MAX_ADMIN_SUBSCRIBERS_PER_IP: int = 16
 
@@ -60,6 +64,8 @@ class _Subscriber:
     peer_id: str | None
     loop: asyncio.AbstractEventLoop
     queue: asyncio.Queue[BusEvent | None]
+    session_id: str | None = None
+    expires_at: float | None = None
     closed: bool = False
 
 
@@ -152,15 +158,13 @@ def _enqueue_nonblocking(sub: _Subscriber, item: BusEvent) -> None:
 
 
 def _enqueue_close_sentinel(sub: _Subscriber) -> None:
-    """Wake ``sub`` with a ``None`` sentinel so its async iterator exits cleanly."""
+    """Drain any buffered events and wake ``sub`` with ``None`` so it exits immediately."""
     sub.closed = True
-    try:
-        sub.queue.put_nowait(None)
-        return
-    except asyncio.QueueFull:
-        pass
-    with contextlib.suppress(asyncio.QueueEmpty):
-        sub.queue.get_nowait()
+    while True:
+        try:
+            sub.queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
     with contextlib.suppress(asyncio.QueueFull):
         sub.queue.put_nowait(None)
 
@@ -175,6 +179,7 @@ class EventBus:
         queue_size: int = DEFAULT_SUBSCRIBER_QUEUE_SIZE,
         max_subscribers: int = DEFAULT_MAX_SUBSCRIBERS,
         max_per_ip: int = DEFAULT_MAX_SUBSCRIBERS_PER_IP,
+        max_per_peer: int = DEFAULT_MAX_SUBSCRIBERS_PER_PEER,
         max_admin_subscribers: int = DEFAULT_MAX_ADMIN_SUBSCRIBERS,
         max_admin_per_ip: int = DEFAULT_MAX_ADMIN_SUBSCRIBERS_PER_IP,
     ) -> None:
@@ -182,6 +187,7 @@ class EventBus:
         self._queue_size = _validate_positive_int(queue_size, name="queue_size")
         self._max_subscribers = _validate_positive_int(max_subscribers, name="max_subscribers")
         self._max_per_ip = _validate_positive_int(max_per_ip, name="max_per_ip")
+        self._max_per_peer = _validate_positive_int(max_per_peer, name="max_per_peer")
         self._max_admin_subscribers = _validate_positive_int(
             max_admin_subscribers, name="max_admin_subscribers"
         )
@@ -201,6 +207,7 @@ class EventBus:
         self._admin_subscriber_count: int = 0
         self._ip_counts: dict[str, int] = {}
         self._admin_ip_counts: dict[str, int] = {}
+        self._peer_counts: dict[str, int] = {}
 
     @property
     def last_event_id(self) -> int:
@@ -231,6 +238,11 @@ class EventBus:
         return self._max_per_ip
 
     @property
+    def max_per_peer(self) -> int:
+        """Per-peer concurrent SSE subscriber limit for authenticated peer IDs."""
+        return self._max_per_peer
+
+    @property
     def max_admin_subscribers(self) -> int:
         """Dedicated global concurrent admin SSE subscriber limit."""
         return self._max_admin_subscribers
@@ -239,6 +251,50 @@ class EventBus:
     def max_admin_per_ip(self) -> int:
         """Dedicated per-client-IP concurrent admin SSE subscriber limit."""
         return self._max_admin_per_ip
+
+    def _unregister_subscriber_locked(self, sub: _Subscriber) -> bool:
+        """Remove ``sub`` and decrement counters exactly once while holding ``self._lock``."""
+        try:
+            self._subscribers.remove(sub)
+        except ValueError:
+            return False
+        if sub.channel == "admin":
+            self._admin_subscriber_count = max(0, self._admin_subscriber_count - 1)
+            remaining = self._admin_ip_counts.get(sub.client_ip, 0) - 1
+            if remaining <= 0:
+                self._admin_ip_counts.pop(sub.client_ip, None)
+            else:
+                self._admin_ip_counts[sub.client_ip] = remaining
+        else:
+            remaining = self._ip_counts.get(sub.client_ip, 0) - 1
+            if remaining <= 0:
+                self._ip_counts.pop(sub.client_ip, None)
+            else:
+                self._ip_counts[sub.client_ip] = remaining
+        if sub.peer_id is not None:
+            peer_remaining = self._peer_counts.get(sub.peer_id, 0) - 1
+            if peer_remaining <= 0:
+                self._peer_counts.pop(sub.peer_id, None)
+            else:
+                self._peer_counts[sub.peer_id] = peer_remaining
+        return True
+
+    @staticmethod
+    def _signal_close_subscribers(subscribers: list[_Subscriber]) -> None:
+        """Signal shutdown sentinels on each subscriber's owning event loop."""
+        if not subscribers:
+            return
+        try:
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        for sub in subscribers:
+            if running_loop is sub.loop:
+                _enqueue_close_sentinel(sub)
+            else:
+                with contextlib.suppress(RuntimeError):
+                    sub.loop.call_soon_threadsafe(_enqueue_close_sentinel, sub)
 
     def publish(
         self,
@@ -319,20 +375,25 @@ class EventBus:
         *,
         peer_id: str | None = None,
         last_event_id: int | None = None,
+        session_id: str | None = None,
+        expires_at: float | None = None,
+        expiry_check_interval: float = 15.0,
     ) -> AsyncIterator[AsyncIterator[BusEvent]]:
         """Register an SSE subscriber and yield an async iterator of :class:`BusEvent`.
 
         Raises :class:`EventBusCapacityError` immediately on context entry if
-        global (``max_subscribers``) or per-IP (``max_per_ip``) caps are full.
-        When ``last_event_id`` is supplied, replays retained events with
-        ``id > last_event_id`` for the requested channel, or emits a
-        ``resync_required`` event if the caller fell behind the ring buffer or
-        supplied an event ID ahead of ``last_event_id`` (e.g., server restart).
+        global (``max_subscribers``), per-IP (``max_per_ip``), or per-peer
+        (``max_per_peer``) caps are full. When ``last_event_id`` is supplied,
+        replays retained events with ``id > last_event_id`` for the requested
+        channel, or emits a ``resync_required`` event if the caller fell behind
+        the ring buffer or supplied an event ID ahead of ``last_event_id``
+        (e.g., server restart). When ``expires_at`` (epoch seconds) is supplied,
+        the stream automatically terminates once the deadline elapses.
         """
         safe_channel = _validate_channel(channel)
         if not isinstance(client_ip, str) or not client_ip.strip():
             raise ValueError("client_ip must be a non-empty string.")
-        normalized_ip = client_ip.strip()
+        normalized_ip = normalize_rate_limit_ip(client_ip)
 
         if last_event_id is not None and (
             isinstance(last_event_id, bool)
@@ -349,6 +410,8 @@ class EventBus:
             peer_id=peer_id,
             loop=loop,
             queue=asyncio.Queue(maxsize=self._queue_size),
+            session_id=session_id,
+            expires_at=float(expires_at) if expires_at is not None else None,
         )
 
         replay_items: list[BusEvent] = []
@@ -373,6 +436,12 @@ class EventBus:
                 if ip_count >= self._max_per_ip:
                     raise EventBusCapacityError(
                         f"Maximum SSE subscribers per IP ({self._max_per_ip}) reached."
+                    )
+            if peer_id is not None:
+                peer_count = self._peer_counts.get(peer_id, 0)
+                if peer_count >= self._max_per_peer:
+                    raise EventBusCapacityError(
+                        f"Maximum SSE subscribers per peer ({self._max_per_peer}) reached."
                     )
 
             if last_event_id is not None:
@@ -438,11 +507,29 @@ class EventBus:
                 )
             else:
                 self._ip_counts[normalized_ip] = self._ip_counts.get(normalized_ip, 0) + 1
+            if peer_id is not None:
+                self._peer_counts[peer_id] = self._peer_counts.get(peer_id, 0) + 1
+
+        tick_interval = max(0.05, float(expiry_check_interval))
 
         async def _iterate() -> AsyncIterator[BusEvent]:
             while True:
-                item = await sub.queue.get()
-                if item is None:
+                if sub.closed:
+                    break
+                if sub.expires_at is not None:
+                    remaining = sub.expires_at - time.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        item = await asyncio.wait_for(
+                            sub.queue.get(),
+                            timeout=min(tick_interval, remaining),
+                        )
+                    except TimeoutError:
+                        continue
+                else:
+                    item = await sub.queue.get()
+                if sub.closed or item is None:
                     break
                 yield item
 
@@ -451,37 +538,41 @@ class EventBus:
         finally:
             sub.closed = True
             with self._lock:
-                with contextlib.suppress(ValueError):
-                    self._subscribers.remove(sub)
-                if safe_channel == "admin":
-                    self._admin_subscriber_count = max(0, self._admin_subscriber_count - 1)
-                    remaining = self._admin_ip_counts.get(normalized_ip, 0) - 1
-                    if remaining <= 0:
-                        self._admin_ip_counts.pop(normalized_ip, None)
-                    else:
-                        self._admin_ip_counts[normalized_ip] = remaining
-                else:
-                    remaining = self._ip_counts.get(normalized_ip, 0) - 1
-                    if remaining <= 0:
-                        self._ip_counts.pop(normalized_ip, None)
-                    else:
-                        self._ip_counts[normalized_ip] = remaining
+                self._unregister_subscriber_locked(sub)
+
+    def disconnect_peer(self, peer_id: str) -> int:
+        """Immediately remove and terminate all active SSE streams belonging to ``peer_id``."""
+        if not isinstance(peer_id, str) or not peer_id:
+            return 0
+        matched: list[_Subscriber] = []
+        with self._lock:
+            for sub in list(self._subscribers):
+                if sub.peer_id == peer_id:
+                    sub.closed = True
+                    self._unregister_subscriber_locked(sub)
+                    matched.append(sub)
+        self._signal_close_subscribers(matched)
+        return len(matched)
+
+    def disconnect_session(self, session_id: str) -> int:
+        """Immediately remove and terminate all active SSE streams bound to ``session_id``."""
+        if not isinstance(session_id, str) or not session_id:
+            return 0
+        matched: list[_Subscriber] = []
+        with self._lock:
+            for sub in list(self._subscribers):
+                if sub.session_id == session_id:
+                    sub.closed = True
+                    self._unregister_subscriber_locked(sub)
+                    matched.append(sub)
+        self._signal_close_subscribers(matched)
+        return len(matched)
 
     def close_all(self) -> int:
         """Signal all active subscribers to terminate cleanly; return count notified."""
         with self._lock:
             active = list(self._subscribers)
-        try:
-            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-
-        for sub in active:
-            if running_loop is sub.loop:
-                _enqueue_close_sentinel(sub)
-            else:
-                with contextlib.suppress(RuntimeError):
-                    sub.loop.call_soon_threadsafe(_enqueue_close_sentinel, sub)
+        self._signal_close_subscribers(active)
         return len(active)
 
 
@@ -492,6 +583,7 @@ __all__ = [
     "DEFAULT_MAX_ADMIN_SUBSCRIBERS_PER_IP",
     "DEFAULT_MAX_SUBSCRIBERS",
     "DEFAULT_MAX_SUBSCRIBERS_PER_IP",
+    "DEFAULT_MAX_SUBSCRIBERS_PER_PEER",
     "DEFAULT_SUBSCRIBER_QUEUE_SIZE",
     "EventBus",
     "EventBusCapacityError",

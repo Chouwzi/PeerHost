@@ -11,9 +11,13 @@ import contextlib
 import logging
 import os
 import runpy
+
+# subprocess is invoked strictly with list arguments and shell=False.
+import subprocess  # nosec B404
 import sys
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from peerhost.launcher.config import (
     ENV_ALLOW_INSECURE_HTTP,
@@ -29,30 +33,64 @@ from peerhost.launcher.runtime import (
 from peerhost.launcher.updater import (
     ClientUpdater,
     IntegrityError,
+    ManifestSignatureError,
+    ManifestVerifier,
     UpdateError,
+    build_ed25519_manifest_verifier,
     install_requirements,
+)
+from peerhost.shared.logging_utils import (
+    create_private_rotating_file_handler,
+    redact_log_text,
 )
 from peerhost.shared.paths import (
     PathTraversalError,
     has_symlink_component,
-    sanitize_terminal_text,
 )
 
 logger = logging.getLogger(__name__)
 
+_LAUNCHER_LOG_MAX_BYTES: int = 2 * 1024 * 1024  # 2 MiB
+_LAUNCHER_LOG_BACKUP_COUNT: int = 3
+
 
 class SanitizingFormatter(logging.Formatter):
-    """Log formatter stripping ANSI/C0/C1 control sequences and flattening newlines."""
+    """Log formatter stripping ANSI/C0/C1 control sequences, flattening newlines & redacting."""
+
+    def formatException(self, ei: Any) -> str:
+        return redact_log_text(super().formatException(ei), allow_newlines=False)
 
     def format(self, record: logging.LogRecord) -> str:
-        return sanitize_terminal_text(super().format(record), allow_newlines=False)
+        return redact_log_text(super().format(record), allow_newlines=False)
 
 
-def _configure_logging(*, verbose: bool) -> None:
+def _configure_logging(
+    *,
+    verbose: bool,
+    log_file: Path | None = None,
+) -> logging.Handler | None:
     level = logging.DEBUG if verbose else logging.INFO
-    handler = logging.StreamHandler()
-    handler.setFormatter(SanitizingFormatter("[Launcher] %(levelname)s: %(message)s"))
-    logging.basicConfig(level=level, handlers=[handler])
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(SanitizingFormatter("[Launcher] %(levelname)s: %(message)s"))
+    handlers: list[logging.Handler] = [stream_handler]
+
+    file_handler: logging.Handler | None = None
+    if log_file is not None:
+        with contextlib.suppress(OSError, ValueError):
+            file_handler = create_private_rotating_file_handler(
+                log_file,
+                max_bytes=_LAUNCHER_LOG_MAX_BYTES,
+                backup_count=_LAUNCHER_LOG_BACKUP_COUNT,
+                formatter=SanitizingFormatter("%(asctime)s [Launcher] %(levelname)s: %(message)s"),
+                level=level,
+            )
+            handlers.append(file_handler)
+
+    logging.basicConfig(level=level, handlers=handlers)
+    root = logging.getLogger()
+    if file_handler is not None and file_handler not in root.handlers:
+        root.addHandler(file_handler)
+    return file_handler
 
 
 def _configure_windows_utf8() -> None:
@@ -79,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--api-key",
         default=None,
-        help="Optional API key sent via X-API-Key (prefer PEERHOST_API_KEY env var).",
+        help="Deprecated: optional API key sent via X-API-Key (prefer PEERHOST_API_KEY env var).",
     )
     parser.add_argument(
         "--config",
@@ -97,6 +135,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--java-version",
         default=None,
         help="Override target Java major version (allowed: 17, 21).",
+    )
+    parser.add_argument(
+        "--manifest-public-key",
+        default=None,
+        help="Ed25519 public key (hex or base64) to verify Client Distribution manifests.",
+    )
+    parser.add_argument(
+        "--require-signed-manifest",
+        action="store_true",
+        default=None,
+        help="Fail closed unless the Client Distribution manifest passes signature verification.",
+    )
+    parser.add_argument(
+        "--require-pip-hashes",
+        action="store_true",
+        default=None,
+        help="Fail closed unless every client requirements.txt entry carries --hash=sha256:...",
     )
     parser.add_argument(
         "--allow-insecure-http",
@@ -172,14 +227,30 @@ def _scoped_client_handoff(
 def _default_launch_client(client_dir: Path, client_script: Path) -> None:
     resolved_dir = str(client_dir.resolve())
     resolved_script = str(client_script.resolve())
-    if resolved_dir not in sys.path:
+    if not getattr(sys, "frozen", False):
+        child_env = os.environ.copy()
+        existing_pythonpath = child_env.get("PYTHONPATH", "")
+        child_env["PYTHONPATH"] = (
+            f"{resolved_dir}{os.pathsep}{existing_pythonpath}"
+            if existing_pythonpath
+            else resolved_dir
+        )
+        # Spawn a fresh Python child process so newly downloaded client/peerhost security updates
+        # are loaded instead of stale already-imported in-process peerhost modules.
+        proc = subprocess.run(  # noqa: S603  # nosec B603
+            [sys.executable, resolved_script],
+            env=child_env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise SystemExit(proc.returncode)
+        return
+
+    if not sys.path or sys.path[0] != resolved_dir:
+        with contextlib.suppress(ValueError):
+            sys.path.remove(resolved_dir)
         sys.path.insert(0, resolved_dir)
-    saved_argv = sys.argv[:]
-    sys.argv = [resolved_script]
-    try:
-        runpy.run_path(resolved_script, run_name="__main__")
-    finally:
-        sys.argv = saved_argv
+    runpy.run_path(resolved_script, run_name="__main__")
 
 
 def run_launcher(
@@ -196,7 +267,28 @@ def run_launcher(
 ) -> int:
     """Execute the launcher workflow using explicit, injectable collaborators."""
     owns_updater = updater is None
-    active_updater = ClientUpdater(config) if updater is None else updater
+    if updater is None:
+        manifest_verifier: ManifestVerifier | None = None
+        if config.manifest_public_key is not None and not skip_update:
+            try:
+                manifest_verifier = build_ed25519_manifest_verifier(config.manifest_public_key)
+            except (ManifestSignatureError, ValueError) as exc:
+                logger.error("Failed to initialize Ed25519 manifest verifier: %s", exc)
+                return 1
+        elif config.require_signed_manifest and not skip_update:
+            logger.error(
+                "Client manifest signature verification is required "
+                "(require_signed_manifest=True), but manifest_public_key is not configured."
+            )
+            return 1
+        elif not skip_update:
+            logger.warning(
+                "SECURITY WARNING: Running without Ed25519 manifest signature verification "
+                "(manifest_public_key is not configured)."
+            )
+        active_updater = ClientUpdater(config, manifest_verifier=manifest_verifier)
+    else:
+        active_updater = updater
 
     try:
         if check_only:
@@ -258,11 +350,15 @@ def run_launcher(
                     result.version,
                 )
                 if result.requirements_updated and not skip_deps:
-                    install_deps = (
-                        install_requirements if deps_installer is None else deps_installer
-                    )
                     try:
-                        install_deps(Path(sys.executable), config.requirements_file)
+                        if deps_installer is None:
+                            install_requirements(
+                                Path(sys.executable),
+                                config.requirements_file,
+                                require_hashes=config.require_pip_hashes,
+                            )
+                        else:
+                            deps_installer(Path(sys.executable), config.requirements_file)
                     except UpdateError as exc:
                         logger.error("Dependency installation failed: %s", exc)
                         return 1
@@ -287,6 +383,10 @@ def run_launcher(
         except KeyboardInterrupt:
             logger.info("Shutting down launcher.")
             return 0
+        except SystemExit as exc:
+            if exc.code is None:
+                return 0
+            return int(exc.code) if isinstance(exc.code, int) else 1
         return 0
     finally:
         if owns_updater:
@@ -300,6 +400,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     _configure_logging(verbose=bool(args.verbose))
 
+    if args.api_key is not None:
+        logger.warning(
+            "SECURITY WARNING: Passing --api-key via CLI arguments is deprecated and exposes "
+            "secrets in process listings; set PEERHOST_API_KEY or configure api_key in "
+            "launcher.json instead."
+        )
+
     try:
         config = LauncherConfig.load(
             config_path=args.config,
@@ -308,18 +415,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             api_key=args.api_key,
             allow_insecure_http=args.allow_insecure_http,
             java_version=args.java_version,
+            manifest_public_key=args.manifest_public_key,
+            require_signed_manifest=args.require_signed_manifest,
+            require_pip_hashes=args.require_pip_hashes,
         )
     except (ValueError, OSError) as exc:
         logger.error("Invalid launcher configuration: %s", exc)
         return 2
 
-    return run_launcher(
-        config,
-        skip_java=bool(args.skip_java),
-        skip_update=bool(args.skip_update),
-        skip_deps=bool(args.skip_deps),
-        check_only=bool(args.check_only),
+    file_handler = _configure_logging(
+        verbose=bool(args.verbose),
+        log_file=config.base_dir / "logs" / "launcher.log",
     )
+    try:
+        return run_launcher(
+            config,
+            skip_java=bool(args.skip_java),
+            skip_update=bool(args.skip_update),
+            skip_deps=bool(args.skip_deps),
+            check_only=bool(args.check_only),
+        )
+    finally:
+        if file_handler is not None:
+            logging.getLogger().removeHandler(file_handler)
+            with contextlib.suppress(Exception):
+                file_handler.close()
 
 
 if __name__ == "__main__":

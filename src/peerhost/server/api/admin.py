@@ -16,8 +16,17 @@ Security invariants:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
+import functools
+import hashlib
+import hmac
+import inspect
+import io
+import ipaddress
+import itertools
+import logging
 import math
 import os
 import re
@@ -25,7 +34,8 @@ import stat
 import tempfile
 import time
 import urllib.parse
-from collections.abc import AsyncIterator, Mapping
+import uuid
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, NoReturn
@@ -33,7 +43,6 @@ from typing import Annotated, Any, NoReturn
 import anyio
 from fastapi import (
     APIRouter,
-    Body,
     Depends,
     Header,
     HTTPException,
@@ -62,24 +71,34 @@ from peerhost.server.admin_auth import (
     verify_same_origin,
 )
 from peerhost.server.admin_files import (
+    EDITABLE_TEXT_EXTENSIONS,
     MAX_ADDON_JAR_BYTES,
     MAX_CHUNK_BYTES,
+    MAX_INLINE_EDIT_BYTES,
     AddonKind,
     AdminFileError,
+    AdminFileNotFoundError,
     AdminFileStore,
     AdminValidationError,
     PlayerListName,
+    TextFileFormat,
+    _extension_of,
+    _format_for_extension,
+    _format_utc_iso,
 )
 from peerhost.server.api.deps import (
+    check_rate_limit,
     etag_matches,
     get_admin_auth,
     get_admin_files,
     get_audit_log,
     get_client_ip,
+    get_client_logs,
     get_console_rate_limiter,
     get_election,
     get_event_bus,
     get_expected_origin,
+    get_peer_registry,
     get_proxy,
     get_session_store,
     get_settings,
@@ -89,6 +108,9 @@ from peerhost.server.api.deps import (
     get_ws_hub,
     is_https_request,
     iter_binary_io_chunks,
+    parse_json_dict,
+    parse_json_model,
+    parse_optional_json_model,
     prepend_first_chunk,
     record_recent_event,
     stream_fd_response,
@@ -97,6 +119,13 @@ from peerhost.server.api.deps import (
 )
 from peerhost.server.api.world import BoundedStreamingResponse
 from peerhost.server.audit_log import AuditLogStore, AuditResult
+from peerhost.server.client_logs import (
+    DEFAULT_CLIENT_LOG_QUERY_LIMIT,
+    MAX_CLIENT_LOG_EXPORT_ROWS,
+    MAX_CLIENT_LOG_QUERY_LIMIT,
+    VALID_LEVEL_NAMES,
+    ClientLogStore,
+)
 from peerhost.server.config import (
     ADMIN_MUTABLE_SETTING_KEYS,
     ServerSettings,
@@ -113,13 +142,22 @@ from peerhost.server.event_bus import (
     EventBusCapacityError,
     parse_last_event_id,
 )
+from peerhost.server.peer_registry import (
+    PeerExistsError,
+    PeerNotFoundError,
+    PeerRegistryStore,
+    PeerRole,
+    PeerValidationError,
+)
 from peerhost.server.proxy import ProxyError, ProxyPort, format_slot_name
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import SessionStore
 from peerhost.server.snapshot_store import (
     BlobHashMismatchError,
     BlobNotFoundError,
     BlobQuotaExceededError,
+    BlobTooLargeError,
+    InvalidBlobHashError,
     SnapshotNotFoundError,
     SnapshotStore,
     SnapshotValidationError,
@@ -136,6 +174,7 @@ from peerhost.server.ws_hub import (
     WsHub,
 )
 from peerhost.shared.anvil import (
+    FIXED_BLOCK_BYTES,
     FIXED_CHUNK_THRESHOLD_BYTES,
     AnvilFormatError,
     is_mca_path,
@@ -156,6 +195,7 @@ from peerhost.shared.protocol import (
     MAX_SQLITE_INT64,
     ROUTE_ADMIN_API_PREFIX,
     ROUTE_ADMIN_PREFIX,
+    ClientLogListResponse,
     HandoffStateResponse,
     PeerRankEntry,
     SnapshotChunkSpec,
@@ -163,6 +203,8 @@ from peerhost.shared.protocol import (
     SnapshotFileSpec,
     SnapshotSummary,
 )
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_STATIC_DIR: Path = (Path(__file__).resolve().parent.parent / "static").resolve()
 _JSON_MEDIA_TYPES: frozenset[str] = frozenset({"application/json"})
@@ -175,6 +217,9 @@ _TEMP_UPLOAD_PREFIX: str = ".ph-"
 _TEMP_UPLOAD_SUFFIX: str = ".tmp"
 _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS: int = 256
 _ADMIN_SNAPSHOT_BATCH_MAX_BYTES: int = 16 * 1024 * 1024
+_ADMIN_UPLOAD_CHUNK_IDLE_TIMEOUT_SECONDS: float = 30.0
+_ADMIN_UPLOAD_TOTAL_TIMEOUT_SECONDS: float = 300.0
+_CLIENT_LOG_EXPORT_BATCH_SIZE: int = 100
 
 _STATIC_MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -427,6 +472,7 @@ class _WhitelistAddRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=64)
     uuid: str | None = Field(default=None, max_length=64)
+    allow_offline_uuid: bool = False
 
 
 class _OpAddRequest(BaseModel):
@@ -436,6 +482,7 @@ class _OpAddRequest(BaseModel):
     uuid: str | None = Field(default=None, max_length=64)
     level: int = Field(default=4, ge=1, le=4)
     bypassesPlayerLimit: bool = False  # noqa: N815
+    allow_offline_uuid: bool = False
 
     @field_validator("level", mode="before")
     @classmethod
@@ -451,6 +498,7 @@ class _BannedPlayerAddRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
     expires: str | None = Field(default=None, max_length=64)
     source: str | None = Field(default=None, max_length=64)
+    allow_offline_uuid: bool = False
 
 
 class _BannedIpAddRequest(BaseModel):
@@ -1022,19 +1070,39 @@ async def _start_admin_archive_stream(
     )
 
 
-def _scan_world_for_admin_snapshot(
+def _publish_resync_required(
+    request: Request,
+    event_bus: EventBus,
+    *,
+    reason: str,
+    target: str = "",
+) -> None:
+    """Broadcast a ``resync_required`` SSE event so v3 clients immediately refresh policy/files."""
+    payload = {
+        "reason": sanitize_terminal_text(reason, allow_newlines=False)[:64],
+        "target": sanitize_terminal_text(target, allow_newlines=False)[:256],
+        "ts": utc_now_iso(),
+    }
+    event_id = event_bus.publish("resync_required", payload, channel="world")
+    record_recent_event(
+        request.app.state,
+        event_id=event_id,
+        event="resync_required",
+        data=payload,
+    )
+
+
+def _iter_world_snapshot_candidates(
     world_store: WorldStore,
-) -> tuple[list[SnapshotFileSpec], dict[str, bytes], int]:
-    """Scan policy-allowed regular files under ``world_dir`` into snapshot specs & blobs."""
+) -> list[tuple[str, Path, os.stat_result]]:
+    """Collect sorted policy-allowed regular files under ``world_dir`` without reading content."""
     world_dir = world_store.world_dir
     if not world_dir.is_dir() or world_dir.is_symlink():
-        return [], {}, 0
+        return []
 
     resolved_root = world_dir.resolve()
     policy = world_store.policy
-    specs: list[SnapshotFileSpec] = []
-    blobs: dict[str, bytes] = {}
-    total_raw = 0
+    found: list[tuple[str, Path, os.stat_result]] = []
 
     for current_dir, dirnames, filenames in os.walk(resolved_root, followlinks=False):
         current_path = Path(current_dir)
@@ -1062,99 +1130,247 @@ def _scan_world_for_admin_snapshot(
             allowed, _ = policy.can_upload(rel_path)
             if not allowed:
                 continue
+            found.append((rel_path, candidate, st))
 
-            raw = candidate.read_bytes()
-            total_raw += len(raw)
-            file_b3 = blake3_bytes(raw)
-            file_sha = sha256_bytes(raw)
+    found.sort(key=lambda item: item[0])
+    return found
 
-            if is_mca_path(rel_path):
-                try:
-                    split = split_mca_chunks(raw)
-                except AnvilFormatError:
-                    split = None
-                if split is not None:
-                    if split.is_empty:
-                        specs.append(
-                            SnapshotFileSpec(
-                                path=rel_path,
-                                mode="anvil_empty",
-                                size_bytes=0,
-                                blake3_hex=EMPTY_BLAKE3,
-                                sha256_hex=file_sha,
-                                blob_hash=None,
-                                mtime_ns=st.st_mtime_ns,
-                                chunks=[],
-                            )
-                        )
-                    else:
-                        blobs.update(split.blobs)
-                        specs.append(
-                            SnapshotFileSpec(
-                                path=rel_path,
-                                mode="anvil_mca",
-                                size_bytes=len(raw),
-                                blake3_hex=file_b3,
-                                sha256_hex=file_sha,
-                                blob_hash=None,
-                                mtime_ns=st.st_mtime_ns,
-                                chunks=[
-                                    SnapshotChunkSpec(
-                                        slot_idx=slot.slot_idx,
-                                        compression_type=slot.compression_type,
-                                        timestamp_sec=slot.timestamp,
-                                        payload_size=slot.payload_size,
-                                        blob_hash=slot.blob_hash,
-                                    )
-                                    for slot in split.occupied_slots
-                                ],
-                            )
-                        )
-                    continue
 
-            if len(raw) >= FIXED_CHUNK_THRESHOLD_BYTES:
-                fixed = split_fixed_blocks(raw)
-                blobs.update(fixed.blobs)
-                chunk_specs = [
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return ``True`` if ``fn`` accepts keyword argument ``kwarg`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg
+        for param in sig.parameters.values()
+    )
+
+
+def _missing_admin_managed_paths(
+    world_store: WorldStore,
+    prev_files: Sequence[SnapshotFileSpec],
+) -> list[str]:
+    """Return non-uploadable (admin-managed) paths from ``prev_files`` absent on disk."""
+    policy = world_store.policy
+    resolved_root = world_store.world_dir.resolve()
+    missing: list[str] = []
+    for f in prev_files:
+        if policy.can_upload(f.path)[0]:
+            continue
+        if not policy.can_admin_access(f.path)[0]:
+            continue
+        try:
+            target = resolve_within(resolved_root, f.path, reject_symlinks=True)
+        except (PathTraversalError, ValueError):
+            continue
+        if not target.exists():
+            missing.append(f.path)
+    return sorted(missing)
+
+
+async def _has_v3_commit_or_import_history(snapshot_store: SnapshotStore) -> bool:
+    """Return ``True`` if snapshot history contains any v3 Host ``commit`` or ``import`` rev."""
+    offset = 0
+    page_size = 200
+    while True:
+        page = await snapshot_store.list_snapshots(limit=page_size, offset=offset)
+        entries = page.snapshots
+        if any(item.kind in ("commit", "import") for item in entries):
+            return True
+        offset += len(entries)
+        if len(entries) < page_size or (page.total is not None and offset >= page.total):
+            return False
+
+
+def _build_single_file_snapshot_spec(
+    rel_path: str,
+    candidate: Path,
+    st: os.stat_result,
+    *,
+    max_upload_bytes: int | None = None,
+) -> tuple[SnapshotFileSpec, dict[str, bytes], int]:
+    """Read and split one regular file into its ``SnapshotFileSpec`` and local blob map."""
+    if max_upload_bytes is not None and st.st_size > max_upload_bytes:
+        raise BlobTooLargeError(
+            f"File {rel_path!r} ({st.st_size} bytes) exceeds maximum allowed size "
+            f"({max_upload_bytes} bytes)."
+        )
+
+    # CR-S-03: Stream-read large non-.mca files in 4 KiB blocks directly into file_blobs
+    # without holding both the full raw file buffer and duplicated slices in RAM.
+    if not is_mca_path(rel_path) and st.st_size >= FIXED_CHUNK_THRESHOLD_BYTES:
+        import blake3 as _blake3
+
+        b3_hasher = _blake3.blake3()
+        sha_hasher = hashlib.sha256()
+        streamed_blobs: dict[str, bytes] = {}
+        chunk_specs: list[SnapshotChunkSpec] = []
+        streamed_len = 0
+        block_idx = 0
+        with candidate.open("rb") as handle:
+            while True:
+                block = handle.read(FIXED_BLOCK_BYTES)
+                if not block:
+                    break
+                streamed_len += len(block)
+                if max_upload_bytes is not None and streamed_len > max_upload_bytes:
+                    raise BlobTooLargeError(
+                        f"File {rel_path!r} exceeds maximum allowed size "
+                        f"({max_upload_bytes} bytes)."
+                    )
+                b3_hasher.update(block)
+                sha_hasher.update(block)
+                block_hash = blake3_bytes(block)
+                if block_hash not in streamed_blobs:
+                    streamed_blobs[block_hash] = block
+                chunk_specs.append(
                     SnapshotChunkSpec(
-                        slot_idx=idx,
+                        slot_idx=block_idx,
                         compression_type=0,
                         timestamp_sec=0,
-                        payload_size=len(fixed.blobs[h]) if h in fixed.blobs else 0,
-                        blob_hash=h,
+                        payload_size=len(block),
+                        blob_hash=block_hash,
                     )
-                    for idx, h in enumerate(fixed.block_hashes)
-                ]
-                specs.append(
+                )
+                block_idx += 1
+
+        streamed_b3 = b3_hasher.hexdigest()
+        streamed_sha = sha_hasher.hexdigest()
+        if streamed_len < FIXED_CHUNK_THRESHOLD_BYTES:
+            whole_raw = b"".join(streamed_blobs[c.blob_hash] for c in chunk_specs)
+            whole_blobs = {streamed_b3: whole_raw} if whole_raw else {}
+            return (
+                SnapshotFileSpec(
+                    path=rel_path,
+                    mode="whole",
+                    size_bytes=streamed_len,
+                    blake3_hex=streamed_b3,
+                    sha256_hex=streamed_sha,
+                    blob_hash=streamed_b3 if whole_raw else None,
+                    mtime_ns=st.st_mtime_ns,
+                    chunks=[],
+                ),
+                whole_blobs,
+                streamed_len,
+            )
+        return (
+            SnapshotFileSpec(
+                path=rel_path,
+                mode="fixed_4k",
+                size_bytes=streamed_len,
+                blake3_hex=streamed_b3,
+                sha256_hex=streamed_sha,
+                blob_hash=None,
+                mtime_ns=st.st_mtime_ns,
+                chunks=chunk_specs,
+            ),
+            streamed_blobs,
+            streamed_len,
+        )
+
+    raw = candidate.read_bytes()
+    file_len = len(raw)
+    if max_upload_bytes is not None and file_len > max_upload_bytes:
+        raise BlobTooLargeError(
+            f"File {rel_path!r} ({file_len} bytes) exceeds maximum allowed size "
+            f"({max_upload_bytes} bytes)."
+        )
+    file_b3 = blake3_bytes(raw)
+    file_sha = sha256_bytes(raw)
+    file_blobs: dict[str, bytes] = {}
+
+    if is_mca_path(rel_path):
+        try:
+            split = split_mca_chunks(raw)
+        except AnvilFormatError:
+            split = None
+        if split is not None:
+            if split.is_empty:
+                return (
                     SnapshotFileSpec(
                         path=rel_path,
-                        mode="fixed_4k",
-                        size_bytes=len(raw),
-                        blake3_hex=file_b3,
+                        mode="anvil_empty",
+                        size_bytes=0,
+                        blake3_hex=EMPTY_BLAKE3,
                         sha256_hex=file_sha,
                         blob_hash=None,
                         mtime_ns=st.st_mtime_ns,
-                        chunks=chunk_specs,
-                    )
-                )
-            else:
-                if raw:
-                    blobs[file_b3] = raw
-                specs.append(
-                    SnapshotFileSpec(
-                        path=rel_path,
-                        mode="whole",
-                        size_bytes=len(raw),
-                        blake3_hex=file_b3,
-                        sha256_hex=file_sha,
-                        blob_hash=file_b3,
-                        mtime_ns=st.st_mtime_ns,
                         chunks=[],
-                    )
+                    ),
+                    file_blobs,
+                    file_len,
                 )
+            file_blobs.update(split.blobs)
+            return (
+                SnapshotFileSpec(
+                    path=rel_path,
+                    mode="anvil_mca",
+                    size_bytes=file_len,
+                    blake3_hex=file_b3,
+                    sha256_hex=file_sha,
+                    blob_hash=None,
+                    mtime_ns=st.st_mtime_ns,
+                    chunks=[
+                        SnapshotChunkSpec(
+                            slot_idx=slot.slot_idx,
+                            compression_type=slot.compression_type,
+                            timestamp_sec=slot.timestamp,
+                            payload_size=slot.payload_size,
+                            blob_hash=slot.blob_hash,
+                        )
+                        for slot in split.occupied_slots
+                    ],
+                ),
+                file_blobs,
+                file_len,
+            )
 
-    specs.sort(key=lambda item: item.path)
-    return specs, blobs, total_raw
+    if file_len >= FIXED_CHUNK_THRESHOLD_BYTES:
+        fixed = split_fixed_blocks(raw)
+        file_blobs.update(fixed.blobs)
+        chunk_specs = [
+            SnapshotChunkSpec(
+                slot_idx=idx,
+                compression_type=0,
+                timestamp_sec=0,
+                payload_size=len(fixed.blobs[h]) if h in fixed.blobs else 0,
+                blob_hash=h,
+            )
+            for idx, h in enumerate(fixed.block_hashes)
+        ]
+        return (
+            SnapshotFileSpec(
+                path=rel_path,
+                mode="fixed_4k",
+                size_bytes=file_len,
+                blake3_hex=file_b3,
+                sha256_hex=file_sha,
+                blob_hash=None,
+                mtime_ns=st.st_mtime_ns,
+                chunks=chunk_specs,
+            ),
+            file_blobs,
+            file_len,
+        )
+
+    if raw:
+        file_blobs[file_b3] = raw
+    return (
+        SnapshotFileSpec(
+            path=rel_path,
+            mode="whole",
+            size_bytes=file_len,
+            blake3_hex=file_b3,
+            sha256_hex=file_sha,
+            blob_hash=file_b3 if raw else None,
+            mtime_ns=st.st_mtime_ns,
+            chunks=[],
+        ),
+        file_blobs,
+        file_len,
+    )
 
 
 async def _single_chunk_iter(data: bytes) -> AsyncIterator[bytes]:
@@ -1170,45 +1386,97 @@ async def _commit_admin_world_snapshot(
     event_bus: EventBus,
     note: str,
 ) -> SnapshotSummary:
-    specs, blobs, total_raw = await anyio.to_thread.run_sync(
-        _scan_world_for_admin_snapshot, world_store
-    )
-    all_hashes = [h for h in blobs if h != EMPTY_BLAKE3]
-    missing = await snapshot_store.find_missing_blobs(all_hashes) if all_hashes else []
+    """Stream files from ``world_dir`` into CAS blobs and commit an atomic admin snapshot.
 
+    F-02 / SRV-09 safeguards:
+    - Streams blobs file-by-file in bounded batches instead of buffering the entire world in RAM.
+    - Preserves all uploadable (v3-managed mutable world) entries across 1st, 2nd, and Nth
+      consecutive unlocked admin snapshots even when absent from ``world_dir``.
+    """
+    candidates = await anyio.to_thread.run_sync(_iter_world_snapshot_candidates, world_store)
+
+    specs: list[SnapshotFileSpec] = []
+    total_raw = 0
     uploaded_bytes = 0
     batch_items: list[tuple[str, bytes, bool]] = []
     batch_bytes = 0
+    seen_uploaded: set[str] = set()
+    max_upload_bytes = world_store.max_upload_bytes
+
+    async def _flush_batch() -> None:
+        nonlocal uploaded_bytes, batch_items, batch_bytes
+        if not batch_items:
+            return
+        wire = await anyio.to_thread.run_sync(encode_blob_batch, batch_items)
+        put_batch: Any = snapshot_store.put_blob_batch
+        if _supports_kwarg(put_batch, "bypass_semaphore"):
+            res = await put_batch(_single_chunk_iter(wire), bypass_semaphore=True)
+        else:
+            res = await put_batch(_single_chunk_iter(wire))
+        uploaded_bytes += res.wire_bytes
+        batch_items = []
+        batch_bytes = 0
+
     try:
-        for digest in missing:
-            raw = blobs[digest]
-            if batch_items and (
-                len(batch_items) >= _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS
-                or batch_bytes + len(raw) > _ADMIN_SNAPSHOT_BATCH_MAX_BYTES
-            ):
-                wire = await anyio.to_thread.run_sync(encode_blob_batch, batch_items)
-                res = await snapshot_store.put_blob_batch(_single_chunk_iter(wire))
-                uploaded_bytes += res.wire_bytes
-                batch_items = []
-                batch_bytes = 0
-            batch_items.append((digest, raw, len(raw) >= 512))
-            batch_bytes += len(raw)
-        if batch_items:
-            wire = await anyio.to_thread.run_sync(encode_blob_batch, batch_items)
-            res = await snapshot_store.put_blob_batch(_single_chunk_iter(wire))
-            uploaded_bytes += res.wire_bytes
+        for rel_path, candidate, st in candidates:
+            spec, file_blobs, file_len = await anyio.to_thread.run_sync(
+                functools.partial(
+                    _build_single_file_snapshot_spec,
+                    rel_path,
+                    candidate,
+                    st,
+                    max_upload_bytes=max_upload_bytes,
+                )
+            )
+            specs.append(spec)
+            total_raw += file_len
+            unseen = [
+                h for h in file_blobs if h != EMPTY_BLAKE3 and h not in seen_uploaded
+            ]
+            if unseen:
+                missing = await snapshot_store.find_missing_blobs(unseen)
+                for digest in unseen:
+                    if digest not in missing:
+                        seen_uploaded.add(digest)
+                for digest in missing:
+                    raw = file_blobs[digest]
+                    if batch_items and (
+                        len(batch_items) >= _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS
+                        or batch_bytes + len(raw) > _ADMIN_SNAPSHOT_BATCH_MAX_BYTES
+                    ):
+                        await _flush_batch()
+                    batch_items.append((digest, raw, len(raw) >= 512))
+                    batch_bytes += len(raw)
+                    seen_uploaded.add(digest)
+        await _flush_batch()
 
         head = await snapshot_store.head_rev()
         deleted_paths: list[str] = []
         if head > 0:
             prev_detail, _ = await snapshot_store.get_snapshot(head)
-            new_paths = {s.path for s in specs}
-            policy = world_store.policy
-            deleted_paths = sorted(
-                f.path
-                for f in prev_detail.files
-                if f.path not in new_paths and policy.can_upload(f.path)[0]
-            )
+            has_v3_history = await _has_v3_commit_or_import_history(snapshot_store)
+            if has_v3_history:
+                # SRV-09: Once any v3 Host commit/import exists, world_dir is not a full mirror
+                # of snapshots.db — never auto-delete uploadable (mutable world) paths across
+                # consecutive admin triggers; only drop missing admin-managed files.
+                deleted_paths = await anyio.to_thread.run_sync(
+                    _missing_admin_managed_paths, world_store, prev_detail.files
+                )
+            else:
+                # Pure disk/admin history (zero commit/import snapshots): world_dir is
+                # authoritative, so record disk deletions of both uploadable and
+                # admin-managed paths absent from world_dir.
+                new_paths = {s.path for s in specs}
+                policy = world_store.policy
+                missing_admin = await anyio.to_thread.run_sync(
+                    _missing_admin_managed_paths, world_store, prev_detail.files
+                )
+                missing_uploadable = [
+                    f.path
+                    for f in prev_detail.files
+                    if policy.can_upload(f.path)[0] and f.path not in new_paths
+                ]
+                deleted_paths = sorted(set(missing_admin) | set(missing_uploadable))
 
         epoch = await session_store.get_epoch()
         clean_note = sanitize_terminal_text(note, allow_newlines=False).strip()[:512]
@@ -1223,7 +1491,14 @@ async def _commit_admin_world_snapshot(
             note=clean_note or "Manual admin snapshot",
             raw_bytes_equivalent=total_raw,
             uploaded_bytes=uploaded_bytes,
+            bypass_host_policy=bool(deleted_paths),
         )
+    except BlobTooLargeError as exc:
+        raise AdminApiError(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            str(exc),
+            code="PAYLOAD_TOO_LARGE",
+        ) from exc
     except BlobQuotaExceededError as exc:
         raise AdminApiError(
             status.HTTP_507_INSUFFICIENT_STORAGE,
@@ -1253,8 +1528,109 @@ async def _commit_admin_world_snapshot(
     return summary
 
 
+async def _resolve_online_player_uuid(
+    *,
+    username: str,
+    proxy: ProxyPort,
+) -> str | None:
+    """Resolve a player's verified UUID strictly from live Game Proxy players (SRV-05).
+
+    Never reads Host-writable ``usercache.json`` so a compromised Host cannot poison
+    ``ops.json``, ``whitelist.json``, or ``banned-players.json`` UUID mappings.
+    """
+    target_cf = username.casefold()
+    try:
+        players = await proxy.list_players()
+    except ProxyError:
+        players = []
+    for player in players:
+        if player.username.casefold() == target_cf and player.id.strip():
+            try:
+                return str(uuid.UUID(player.id.strip()))
+            except ValueError:
+                continue
+    return None
+
+
+def _detect_text_format(rel_path: str) -> TextFileFormat | None:
+    suffix = _extension_of(rel_path)
+    if suffix not in EDITABLE_TEXT_EXTENSIONS:
+        return None
+    return _format_for_extension(suffix)
+
+
+async def _merge_snapshot_entries_into_listing(
+    listing_dict: dict[str, Any],
+    *,
+    rel_dir: str,
+    admin_files: AdminFileStore,
+    snapshot_store: SnapshotStore,
+) -> dict[str, Any]:
+    """Merge v3 ``head_rev`` mutable snapshot entries into an Admin directory listing (F-02)."""
+    try:
+        detail, _ = await snapshot_store.get_snapshot(None)
+    except SnapshotNotFoundError:
+        return listing_dict
+
+    prefix = f"{rel_dir}/" if rel_dir else ""
+    existing_by_name: dict[str, dict[str, Any]] = {
+        str(entry["name"]): entry for entry in listing_dict.get("entries", [])
+    }
+    policy = admin_files._policy  # noqa: SLF001
+
+    virtual_dirs: dict[str, int] = {}
+    for spec in detail.files:
+        if prefix and not spec.path.startswith(prefix):
+            continue
+        allowed, _ = policy.can_admin_access(spec.path)
+        if not allowed:
+            continue
+        remainder = spec.path[len(prefix) :] if prefix else spec.path
+        if not remainder:
+            continue
+        if "/" in remainder:
+            dir_name = remainder.split("/", 1)[0]
+            if dir_name not in existing_by_name:
+                virtual_dirs[dir_name] = max(virtual_dirs.get(dir_name, 0), spec.mtime_ns)
+            continue
+        if remainder in existing_by_name:
+            continue
+        fmt = _detect_text_format(remainder)
+        editable = fmt is not None and spec.size_bytes <= MAX_INLINE_EDIT_BYTES
+        existing_by_name[remainder] = {
+            "name": remainder,
+            "path": spec.path,
+            "is_dir": False,
+            "size_bytes": spec.size_bytes,
+            "modified_at": _format_utc_iso(spec.mtime_ns),
+            "mtime_ns": spec.mtime_ns,
+            "policy": admin_files._classify_policy(spec.path),  # noqa: SLF001
+            "editable": editable,
+        }
+
+    for dir_name, mtime_ns in virtual_dirs.items():
+        dir_rel = f"{prefix}{dir_name}" if prefix else dir_name
+        existing_by_name[dir_name] = {
+            "name": dir_name,
+            "path": dir_rel,
+            "is_dir": True,
+            "size_bytes": 0,
+            "modified_at": _format_utc_iso(mtime_ns),
+            "mtime_ns": mtime_ns,
+            "policy": admin_files._classify_policy(dir_rel),  # noqa: SLF001
+            "editable": False,
+        }
+
+    merged_entries = sorted(
+        existing_by_name.values(),
+        key=lambda e: (not bool(e["is_dir"]), str(e["name"]).casefold()),
+    )
+    listing_dict["entries"] = merged_entries
+    return listing_dict
+
+
 async def _subscribe_admin_events(
-    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    session: Annotated[AdminSession, Depends(_require_admin_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None,
@@ -1266,6 +1642,8 @@ async def _subscribe_admin_events(
             "admin",
             client_ip,
             last_event_id=parsed_last_id,
+            session_id=session.jti,
+            expires_at=float(session.expires_at),
         ) as stream:
             yield stream
     except EventBusCapacityError as exc:
@@ -1282,7 +1660,6 @@ async def _subscribe_admin_events(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/auth/login", status_code=status.HTTP_200_OK)
 async def admin_login(
-    payload: AdminLoginRequest,
     request: Request,
     response: Response,
     admin_auth: Annotated[AdminAuthService, Depends(_require_login_guards)],
@@ -1291,6 +1668,18 @@ async def admin_login(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Verify ``PEERHOST_ADMIN_KEY`` and issue an HttpOnly ``ph_admin`` cookie session."""
+    # F-06 / F-14: Reject rate-limited login floods before body parse (IPv6 /64 normalized).
+    allowed, retry_after = admin_auth.login_limiter.check(
+        f"admin_login:{normalize_rate_limit_ip(client_ip)}"
+    )
+    if not allowed:
+        raise AdminApiError(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many admin login attempts. Please wait before retrying.",
+            code="RATE_LIMITED",
+            headers={"Retry-After": str(retry_after)},
+        )
+    payload = await parse_json_model(request, AdminLoginRequest)
     try:
         minted = admin_auth.login(payload.admin_key, client_ip=client_ip)
     except AdminDisabledError as exc:
@@ -1304,13 +1693,14 @@ async def admin_login(
             headers={"Retry-After": str(exc.retry_after)},
         ) from exc
     except AdminInvalidCredentialsError as exc:
-        await _audit(
-            audit_log,
-            action="auth.login",
-            target="admin",
-            client_ip=client_ip,
-            result="denied",
-            detail="Invalid admin key.",
+        # F-13: Do NOT write unauthenticated 401 login floods into audit_log or EventBus
+        # admin SSE history (prevents ring-buffer eviction of legitimate audit events).
+        failures = int(getattr(request.app.state, "admin_login_failures", 0)) + 1
+        request.app.state.admin_login_failures = failures
+        logger.warning(
+            "Rejected unauthenticated admin login attempt from %s (total_failures=%d).",
+            client_ip,
+            failures,
         )
         raise AdminApiError(
             status.HTTP_401_UNAUTHORIZED,
@@ -1341,15 +1731,17 @@ async def admin_login(
 async def admin_logout(
     request: Request,
     response: Response,
-    _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
+    session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_auth: Annotated[AdminAuthService, Depends(get_admin_auth)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Revoke the active ``ph_admin`` session ``jti`` and clear the cookie."""
     raw_cookie = request.cookies.get(ADMIN_SESSION_COOKIE_NAME)
     admin_auth.logout(raw_cookie)
+    event_bus.disconnect_session(session.jti)
     clear_kwargs = admin_auth.build_clear_cookie_kwargs(
         is_https=is_https_request(request, settings),
     )
@@ -1553,13 +1945,14 @@ async def admin_failover(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/failover/handoff", status_code=status.HTTP_200_OK)
 async def admin_trigger_handoff(
-    payload: AdminHandoffRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Trigger a coordinated zero-data-loss Host handoff as the VPS administrator."""
+    payload = await parse_json_model(request, AdminHandoffRequest, allow_empty=True)
     target_label = payload.target_host_id or "auto"
     try:
         state = await ws_hub.initiate_handoff(
@@ -1607,14 +2000,16 @@ async def admin_trigger_handoff(
 async def admin_release_lock(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminReleaseLockRequest | None, Body()] = None,
 ) -> dict[str, Any]:
-    """Force-release the active Host Lease Lock and bump ``host_epoch`` to fence the old Host."""
+    """Force-release the active Host Lease Lock, fence epoch, move players to limbo, kick WS."""
+    payload = await parse_optional_json_model(request, AdminReleaseLockRequest)
     reason = (payload.reason if payload is not None else "") or "admin"
     prev = await session_store.get_active_session_detail()
     was_locked = bool(prev["is_locked"])
@@ -1632,8 +2027,16 @@ async def admin_release_lock(
         if epoch > prev_epoch:
             released = True
             ws_hub.demote_host(prev_host, expected_epoch=prev_epoch)
+            if settings.proxy_enabled:
+                with contextlib.suppress(ProxyError):
+                    await proxy.move_all_to_server(settings.limbo_server)
             if prev_host is not None:
                 await ws_hub.release_host_slot(prev_host, prev_epoch)
+                await ws_hub.disconnect_peer(
+                    prev_host,
+                    code=4403,
+                    reason="Host lease forcefully released by administrator.",
+                )
             event_payload = {
                 "host_id": prev_host,
                 "host_epoch": epoch,
@@ -1738,9 +2141,9 @@ async def admin_trigger_snapshot(
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminTriggerSnapshotRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Request an immediate snapshot from the active WS Host, or commit one when unlocked."""
+    payload = await parse_optional_json_model(request, AdminTriggerSnapshotRequest)
     note = payload.note if payload is not None else ""
     detail = await session_store.get_active_session_detail()
     raw_host = detail["host_id"]
@@ -1789,14 +2192,22 @@ async def admin_trigger_snapshot(
             ),
         }
 
-    summary = await _commit_admin_world_snapshot(
-        request=request,
-        world_store=world_store,
-        snapshot_store=snapshot_store,
-        session_store=session_store,
-        event_bus=event_bus,
-        note=note,
-    )
+    async with session_store.maintenance_lock("admin_trigger_snapshot"):
+        recheck = await session_store.get_active_session_detail()
+        if recheck["is_locked"]:
+            raise AdminApiError(
+                status.HTTP_409_CONFLICT,
+                "A Host claimed the session lock; retry snapshot trigger.",
+                code="HOST_LOCKED",
+            )
+        summary = await _commit_admin_world_snapshot(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=note,
+        )
     await _audit(
         audit_log,
         action="snapshot.trigger",
@@ -1814,13 +2225,14 @@ async def admin_trigger_snapshot(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/snapshots/gc", status_code=status.HTTP_200_OK)
 async def admin_run_snapshot_gc(
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminGcRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Preview (``dry_run=true``) or reclaim unreferenced orphan CAS blobs."""
+    payload = await parse_optional_json_model(request, AdminGcRequest)
     req = payload if payload is not None else AdminGcRequest()
     if not math.isfinite(req.grace_seconds) or req.grace_seconds < 0:
         raise AdminApiError(
@@ -1908,7 +2320,6 @@ async def admin_diff_snapshots(
 )
 async def admin_rollback_snapshot(
     rev: Annotated[int, PathParam(ge=1, le=MAX_SQLITE_INT64)],
-    payload: AdminRollbackSnapshotRequest,
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
@@ -1919,6 +2330,7 @@ async def admin_rollback_snapshot(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Non-destructively commit ``head_rev + 1`` restoring Snapshot ``rev``."""
+    payload = await parse_json_model(request, AdminRollbackSnapshotRequest)
     if payload.confirm_rev != rev:
         raise AdminApiError(
             status.HTTP_400_BAD_REQUEST,
@@ -1926,61 +2338,64 @@ async def admin_rollback_snapshot(
             code="CONFIRM_REV_MISMATCH",
         )
 
-    session_detail = await session_store.get_active_session_detail()
-    current_epoch = int(session_detail["host_epoch"])
-    try:
-        detail = await snapshot_store.rollback_snapshot(
-            rev,
-            actor="admin",
-            note=payload.note,
-            host_id="admin",
-            host_epoch=current_epoch,
-        )
-    except SnapshotNotFoundError as exc:
-        raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
-    except BlobQuotaExceededError as exc:
-        raise AdminApiError(
-            status.HTTP_507_INSUFFICIENT_STORAGE,
-            str(exc),
-            code="STORAGE_QUOTA_EXCEEDED",
-        ) from exc
-    except BlobHashMismatchError as exc:
-        raise AdminApiError(
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-            "Snapshot blob integrity verification failed.",
-            code="INTEGRITY_ERROR",
-        ) from exc
-    except (PathTraversalError, SnapshotValidationError, ValueError) as exc:
-        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
-
-    summary = detail.summary
-    request.app.state.head_rev = summary.rev
-
-    if not session_detail["is_locked"]:
+    async with session_store.maintenance_lock("admin_rollback"):
+        session_detail = await session_store.get_active_session_detail()
+        current_epoch = int(session_detail["host_epoch"])
         try:
-            await snapshot_store.materialize_to_world_dir(summary.rev, world_store)
+            detail = await snapshot_store.rollback_snapshot(
+                rev,
+                actor="admin",
+                note=payload.note,
+                host_id="admin",
+                host_epoch=current_epoch,
+            )
+        except SnapshotNotFoundError as exc:
+            raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
         except BlobQuotaExceededError as exc:
-            world_store.invalidate_manifest_cache()
             raise AdminApiError(
                 status.HTTP_507_INSUFFICIENT_STORAGE,
                 str(exc),
                 code="STORAGE_QUOTA_EXCEEDED",
             ) from exc
         except BlobHashMismatchError as exc:
-            world_store.invalidate_manifest_cache()
             raise AdminApiError(
                 status.HTTP_500_INTERNAL_SERVER_ERROR,
                 "Snapshot blob integrity verification failed.",
                 code="INTEGRITY_ERROR",
             ) from exc
-        except (PathTraversalError, SnapshotValidationError) as exc:
-            world_store.invalidate_manifest_cache()
+        except (PathTraversalError, SnapshotValidationError, ValueError) as exc:
             raise AdminApiError(
-                status.HTTP_400_BAD_REQUEST,
-                str(exc),
-                code="VALIDATION_ERROR",
+                status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR"
             ) from exc
-    world_store.invalidate_manifest_cache()
+
+        summary = detail.summary
+        request.app.state.head_rev = summary.rev
+
+        if not session_detail["is_locked"]:
+            try:
+                await snapshot_store.materialize_to_world_dir(summary.rev, world_store)
+            except BlobQuotaExceededError as exc:
+                world_store.invalidate_manifest_cache()
+                raise AdminApiError(
+                    status.HTTP_507_INSUFFICIENT_STORAGE,
+                    str(exc),
+                    code="STORAGE_QUOTA_EXCEEDED",
+                ) from exc
+            except BlobHashMismatchError as exc:
+                world_store.invalidate_manifest_cache()
+                raise AdminApiError(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    "Snapshot blob integrity verification failed.",
+                    code="INTEGRITY_ERROR",
+                ) from exc
+            except (PathTraversalError, SnapshotValidationError) as exc:
+                world_store.invalidate_manifest_cache()
+                raise AdminApiError(
+                    status.HTTP_400_BAD_REQUEST,
+                    str(exc),
+                    code="VALIDATION_ERROR",
+                ) from exc
+        world_store.invalidate_manifest_cache()
 
     event_payload = {
         "rev": summary.rev,
@@ -2066,14 +2481,62 @@ async def admin_get_snapshot(
 async def admin_list_files(
     _session: Annotated[AdminSession, Depends(_require_admin_session)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     path: Annotated[str, Query()] = "",
 ) -> dict[str, Any]:
-    """List directory entries beneath ``world_dir`` with policy tags and quota totals."""
+    """List directory entries beneath ``world_dir`` merged with v3 ``head_rev`` snapshot files."""
+    rel_dir = ""
+    if path.strip():
+        try:
+            rel_dir = normalize_rel_path(path)
+        except PathTraversalError as exc:
+            raise AdminApiError(
+                status.HTTP_400_BAD_REQUEST, str(exc), code="INVALID_PATH"
+            ) from exc
     try:
         listing = await anyio.to_thread.run_sync(admin_files.list_directory, path)
+        result = listing.to_dict()
+    except AdminFileNotFoundError as exc:
+        # F-02: Directory may exist only in v3 snapshots.db (not materialized in world_dir).
+        if not rel_dir:
+            _raise_from_admin_file_error(exc)
+        allowed, reason = admin_files._policy.can_admin_access(rel_dir)  # noqa: SLF001
+        if not allowed:
+            raise AdminApiError(
+                status.HTTP_403_FORBIDDEN,
+                reason or "Access denied.",
+                code="POLICY_DENIED",
+            ) from exc
+        parent = rel_dir.rsplit("/", 1)[0] if "/" in rel_dir else ""
+        root_listing = await anyio.to_thread.run_sync(admin_files.list_directory, "")
+        synthetic: dict[str, Any] = {
+            "path": rel_dir,
+            "parent": parent,
+            "entries": [],
+            "world_bytes": root_listing.world_bytes,
+            "world_files": root_listing.world_files,
+            "max_world_bytes": root_listing.max_world_bytes,
+            "max_world_files": root_listing.max_world_files,
+            "active_host_locked": root_listing.active_host_locked,
+        }
+        merged = await _merge_snapshot_entries_into_listing(
+            synthetic,
+            rel_dir=rel_dir,
+            admin_files=admin_files,
+            snapshot_store=snapshot_store,
+        )
+        if not merged["entries"]:
+            _raise_from_admin_file_error(exc)
+        return merged
     except AdminFileError as exc:
         _raise_from_admin_file_error(exc)
-    return listing.to_dict()
+
+    return await _merge_snapshot_entries_into_listing(
+        result,
+        rel_dir=rel_dir,
+        admin_files=admin_files,
+        snapshot_store=snapshot_store,
+    )
 
 
 @router.get(f"{ROUTE_ADMIN_API_PREFIX}/files/content", status_code=status.HTTP_200_OK)
@@ -2081,10 +2544,62 @@ async def admin_get_file_content(
     path: Annotated[str, Query(min_length=1)],
     _session: Annotated[AdminSession, Depends(_require_admin_session)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
 ) -> dict[str, Any]:
-    """Read an allowlisted UTF-8 text file (``<= 2 MiB``) for the inline editor."""
+    """Read an allowlisted UTF-8 text file (``<= 2 MiB``) from ``world_dir`` or v3 ``head_rev``."""
     try:
         content = await anyio.to_thread.run_sync(admin_files.read_text_file, path)
+    except AdminFileNotFoundError as exc:
+        # F-02: Fallback to v3 head_rev snapshot when mutable file is not materialized in world_dir.
+        try:
+            norm = normalize_rel_path(path)
+        except PathTraversalError:
+            _raise_from_admin_file_error(exc)
+        allowed, reason = admin_files._policy.can_admin_access(norm)  # noqa: SLF001
+        if not allowed:
+            raise AdminApiError(
+                status.HTTP_403_FORBIDDEN, reason or "Access denied.", code="POLICY_DENIED"
+            ) from exc
+        fmt = _detect_text_format(norm)
+        if fmt is None:
+            raise AdminApiError(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                f"File '{norm}' is not an inline-editable text format.",
+                code="UNSUPPORTED_FILE_TYPE",
+            ) from exc
+        try:
+            snap_res = await snapshot_store.read_snapshot_file_bytes(
+                norm, max_bytes=MAX_INLINE_EDIT_BYTES
+            )
+        except BlobTooLargeError as size_exc:
+            raise AdminApiError(
+                status.HTTP_413_CONTENT_TOO_LARGE, str(size_exc), code="PAYLOAD_TOO_LARGE"
+            ) from size_exc
+        except (BlobHashMismatchError, BlobNotFoundError, SnapshotValidationError) as snap_exc:
+            raise AdminApiError(
+                status.HTTP_500_INTERNAL_SERVER_ERROR, str(snap_exc), code="INTEGRITY_ERROR"
+            ) from snap_exc
+        if snap_res is None:
+            _raise_from_admin_file_error(exc)
+        raw, spec = snap_res
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as dec_exc:
+            raise AdminApiError(
+                status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                f"File '{norm}' is not valid UTF-8 text.",
+                code="UNSUPPORTED_FILE_TYPE",
+            ) from dec_exc
+        return {
+            "path": norm,
+            "content": text,
+            "size_bytes": len(raw),
+            "mtime_ns": spec.mtime_ns,
+            "mtime_ns_str": str(spec.mtime_ns),
+            "encoding": "utf-8",
+            "policy": admin_files._classify_policy(norm),  # noqa: SLF001
+            "format": fmt,
+        }
     except AdminFileError as exc:
         _raise_from_admin_file_error(exc)
     body = content.to_dict()
@@ -2094,14 +2609,16 @@ async def admin_get_file_content(
 
 @router.put(f"{ROUTE_ADMIN_API_PREFIX}/files/content", status_code=status.HTTP_200_OK)
 async def admin_save_file_content(
-    payload: AdminSaveFileContentRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Validate and atomically save an inline UTF-8 text file (blocks ``rcon.password``)."""
+    payload = await parse_json_model(request, AdminSaveFileContentRequest)
     try:
         res = await anyio.to_thread.run_sync(
             lambda: admin_files.write_text_file(
@@ -2123,6 +2640,7 @@ async def admin_save_file_content(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_write", target=res.path)
     await _audit(
         audit_log,
         action="file.write",
@@ -2142,14 +2660,16 @@ async def admin_save_file_content(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/mkdir", status_code=status.HTTP_201_CREATED)
 async def admin_mkdir(
-    payload: AdminMkdirRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
     """Create a directory inside ``world_dir`` after containment and symlink checks."""
+    payload = await parse_json_model(request, AdminMkdirRequest)
     try:
         created = await anyio.to_thread.run_sync(admin_files.mkdir, payload.path)
     except AdminFileError as exc:
@@ -2164,6 +2684,7 @@ async def admin_mkdir(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_mkdir", target=created)
     await _audit(
         audit_log,
         action="file.mkdir",
@@ -2176,14 +2697,16 @@ async def admin_mkdir(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/rename", status_code=status.HTTP_200_OK)
 async def admin_rename_file(
-    payload: AdminRenameOrMoveRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
     """Rename a file or directory enforcing hard-deny & executable policy on both ends."""
+    payload = await parse_json_model(request, AdminRenameOrMoveRequest)
     try:
         src, dst = await anyio.to_thread.run_sync(
             lambda: admin_files.rename_path(
@@ -2202,6 +2725,7 @@ async def admin_rename_file(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_rename", target=dst)
     await _audit(
         audit_log,
         action="file.rename",
@@ -2215,14 +2739,16 @@ async def admin_rename_file(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/move", status_code=status.HTTP_200_OK)
 async def admin_move_file(
-    payload: AdminRenameOrMoveRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, str]:
     """Move a file or directory enforcing hard-deny & executable policy on both ends."""
+    payload = await parse_json_model(request, AdminRenameOrMoveRequest)
     try:
         src, dst = await anyio.to_thread.run_sync(
             lambda: admin_files.move_path(
@@ -2241,6 +2767,7 @@ async def admin_move_file(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_move", target=dst)
     await _audit(
         audit_log,
         action="file.move",
@@ -2254,10 +2781,12 @@ async def admin_move_file(
 
 @router.delete(f"{ROUTE_ADMIN_API_PREFIX}/files", status_code=status.HTTP_200_OK)
 async def admin_delete_file(
+    request: Request,
     path: Annotated[str, Query()],
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     recursive: Annotated[bool, Query()] = False,
@@ -2280,6 +2809,7 @@ async def admin_delete_file(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_delete", target=res.deleted)
     await _audit(
         audit_log,
         action="file.delete",
@@ -2291,16 +2821,139 @@ async def admin_delete_file(
     return {"deleted": res.deleted, "count": res.count}
 
 
+async def _iter_request_stream_bounded(
+    request: Request,
+    *,
+    idle_timeout_seconds: float | None = None,
+    total_timeout_seconds: float | None = None,
+) -> AsyncIterator[bytes]:
+    """Stream ``request.stream()`` enforcing per-chunk idle and total duration deadlines."""
+    idle_limit = (
+        _ADMIN_UPLOAD_CHUNK_IDLE_TIMEOUT_SECONDS
+        if idle_timeout_seconds is None
+        else idle_timeout_seconds
+    )
+    total_limit = (
+        _ADMIN_UPLOAD_TOTAL_TIMEOUT_SECONDS
+        if total_timeout_seconds is None
+        else total_timeout_seconds
+    )
+    deadline = time.monotonic() + total_limit
+    stream_iter = request.stream().__aiter__()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AdminApiError(
+                    status.HTTP_408_REQUEST_TIMEOUT,
+                    "Upload timed out before completion.",
+                    code="REQUEST_TIMEOUT",
+                )
+            wait_limit = min(idle_limit, remaining)
+            try:
+                chunk = await asyncio.wait_for(stream_iter.__anext__(), timeout=wait_limit)
+            except StopAsyncIteration:
+                break
+            except TimeoutError as exc:
+                raise AdminApiError(
+                    status.HTTP_408_REQUEST_TIMEOUT,
+                    "Upload timed out while waiting for request body data.",
+                    code="REQUEST_TIMEOUT",
+                ) from exc
+            yield chunk
+    finally:
+        aclose = getattr(stream_iter, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                await aclose()
+
+
 @router.get(f"{ROUTE_ADMIN_API_PREFIX}/files/download", status_code=status.HTTP_200_OK)
 async def admin_download_file(
     path: Annotated[str, Query(min_length=1)],
     _session: Annotated[AdminSession, Depends(_require_admin_session)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
 ) -> StreamingResponse:
-    """Download a regular non-symlink file from ``world_dir`` via pinned ``O_NOFOLLOW`` handle."""
+    """Download a regular file from ``world_dir`` (or fallback to v3 ``head_rev`` snapshot)."""
     try:
         handle, normalized, size, _mtime_ns = await anyio.to_thread.run_sync(
             admin_files.open_download_file, path
+        )
+    except AdminFileNotFoundError as exc:
+        try:
+            norm = normalize_rel_path(path)
+        except PathTraversalError:
+            _raise_from_admin_file_error(exc)
+        allowed, reason = admin_files._policy.can_admin_access(norm)  # noqa: SLF001
+        if not allowed:
+            raise AdminApiError(
+                status.HTTP_403_FORBIDDEN, reason or "Access denied.", code="POLICY_DENIED"
+            ) from exc
+        stream_fn = getattr(snapshot_store, "stream_snapshot_file_chunks", None)
+        if callable(stream_fn):
+            iterator: AsyncIterator[bytes] = stream_fn(norm)
+            try:
+                first_chunk: bytes | None = await iterator.__anext__()
+            except StopAsyncIteration:
+                first_chunk = None
+            except (FileNotFoundError, SnapshotNotFoundError):
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
+                _raise_from_admin_file_error(exc)
+            except (
+                BlobHashMismatchError,
+                BlobNotFoundError,
+                BlobTooLargeError,
+                InvalidBlobHashError,
+                SnapshotValidationError,
+            ) as snap_exc:
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
+                raise AdminApiError(
+                    status.HTTP_500_INTERNAL_SERVER_ERROR, str(snap_exc), code="INTEGRITY_ERROR"
+                ) from snap_exc
+            except BaseException:
+                aclose = getattr(iterator, "aclose", None)
+                if callable(aclose):
+                    with contextlib.suppress(Exception):
+                        await aclose()
+                raise
+            return StreamingResponse(
+                prepend_first_chunk(first_chunk, iterator),
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": _format_content_disposition(norm),
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        try:
+            snap_res = await snapshot_store.read_snapshot_file_bytes(norm)
+        except (
+            BlobHashMismatchError,
+            BlobNotFoundError,
+            BlobTooLargeError,
+            InvalidBlobHashError,
+            SnapshotValidationError,
+        ) as snap_exc:
+            raise AdminApiError(
+                status.HTTP_500_INTERNAL_SERVER_ERROR, str(snap_exc), code="INTEGRITY_ERROR"
+            ) from snap_exc
+        if snap_res is None:
+            _raise_from_admin_file_error(exc)
+        raw, _spec = snap_res
+        return StreamingResponse(
+            iter_binary_io_chunks(io.BytesIO(raw)),
+            media_type="application/octet-stream",
+            headers={
+                "Content-Length": str(len(raw)),
+                "Content-Disposition": _format_content_disposition(norm),
+                "X-Content-Type-Options": "nosniff",
+            },
         )
     except AdminFileError as exc:
         _raise_from_admin_file_error(exc)
@@ -2318,13 +2971,14 @@ async def admin_download_file(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/upload/init", status_code=status.HTTP_201_CREATED)
 async def admin_upload_init(
-    payload: AdminUploadInitRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Initialize a chunked ``application/octet-stream`` upload session."""
+    payload = await parse_json_model(request, AdminUploadInitRequest)
     try:
         res = await anyio.to_thread.run_sync(
             lambda: admin_files.init_upload(
@@ -2402,7 +3056,7 @@ async def admin_upload_chunk(
             )
 
     buf = bytearray()
-    async for part in request.stream():
+    async for part in _iter_request_stream_bounded(request):
         if not part:
             continue
         if len(buf) + len(part) > MAX_CHUNK_BYTES:
@@ -2432,14 +3086,16 @@ async def admin_upload_chunk(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete", status_code=status.HTTP_200_OK)
 async def admin_upload_complete(
-    payload: AdminUploadCompleteRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Assemble and atomically commit a pending chunked upload session."""
+    payload = await parse_json_model(request, AdminUploadCompleteRequest)
     try:
         res = await anyio.to_thread.run_sync(
             lambda: admin_files.complete_upload(
@@ -2459,6 +3115,7 @@ async def admin_upload_complete(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(request, event_bus, reason="admin_file_upload", target=res.path)
     await _audit(
         audit_log,
         action="file.upload_complete",
@@ -2523,6 +3180,7 @@ async def admin_upload_addon(
     settings: Annotated[ServerSettings, Depends(get_settings)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     x_filename: Annotated[str | None, Header(alias="X-Filename")] = None,
@@ -2571,7 +3229,7 @@ async def admin_upload_addon(
                 os.close(fd)
             raise
         try:
-            async for chunk in request.stream():
+            async for chunk in _iter_request_stream_bounded(request):
                 if not chunk:
                     continue
                 written += len(chunk)
@@ -2607,6 +3265,9 @@ async def admin_upload_addon(
                 await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_addon_upload", target=f"{valid_kind}/{item.filename}"
+    )
     await _audit(
         audit_log,
         action="addon.upload",
@@ -2625,14 +3286,16 @@ async def admin_upload_addon(
 async def admin_toggle_addon(
     kind: str,
     name: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminToggleAddonRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Toggle an addon between ``.jar`` and ``.jar.disabled`` (``409`` on collision)."""
+    payload = await parse_optional_json_model(request, AdminToggleAddonRequest)
     valid_kind = _parse_addon_kind(kind)
     desired = payload.enabled if payload is not None else None
     try:
@@ -2651,6 +3314,9 @@ async def admin_toggle_addon(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_addon_toggle", target=f"{valid_kind}/{item.filename}"
+    )
     await _audit(
         audit_log,
         action="addon.toggle",
@@ -2666,9 +3332,11 @@ async def admin_toggle_addon(
 async def admin_delete_addon(
     kind: str,
     name: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2688,6 +3356,9 @@ async def admin_delete_addon(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_addon_delete", target=f"{valid_kind}/{deleted}"
+    )
     await _audit(
         audit_log,
         action="addon.delete",
@@ -2752,14 +3423,15 @@ async def admin_list_live_players(
 )
 async def admin_move_player_to_limbo(
     player_id: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     proxy: Annotated[ProxyPort, Depends(get_proxy)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminLivePlayerActionRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Transfer a live connected player to the fallback Limbo server via Game Proxy."""
+    payload = await parse_optional_json_model(request, AdminLivePlayerActionRequest)
     try:
         safe_id = validate_safe_identifier(player_id, name="player_id")
     except ValueError as exc:
@@ -2805,13 +3477,14 @@ async def admin_move_player_to_limbo(
 )
 async def admin_kick_player(
     player_id: str,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     proxy: Annotated[ProxyPort, Depends(get_proxy)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
-    payload: Annotated[AdminLivePlayerActionRequest | None, Body()] = None,
 ) -> dict[str, Any]:
     """Disconnect a live connected player via Game Proxy ``disconnect_player``."""
+    payload = await parse_optional_json_model(request, AdminLivePlayerActionRequest)
     try:
         safe_id = validate_safe_identifier(player_id, name="player_id")
     except ValueError as exc:
@@ -2886,14 +3559,18 @@ async def admin_get_player_list(
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/players/{{list_name}}", status_code=status.HTTP_200_OK)
 async def admin_add_player_list_entry(
     list_name: str,
-    raw_body: Annotated[dict[str, Any], Body()],
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Validate and add/update one entry in a Minecraft player list."""
+    raw_body = await parse_json_dict(request)
     typed_name = _parse_player_list_name(list_name)
     model_cls: type[BaseModel]
     if typed_name == "whitelist":
@@ -2915,10 +3592,29 @@ async def admin_add_player_list_entry(
         ) from exc
 
     entry_dict = validated.model_dump(exclude_none=True)
+    allow_offline_flag = bool(entry_dict.pop("allow_offline_uuid", False))
     target_label = str(entry_dict.get("name") or entry_dict.get("ip") or "")
+
+    # SRV-05: Resolve verified online UUIDv4 strictly from the live Game Proxy; never
+    # trust Host-writable usercache.json for ops, whitelist, or banned-players.
+    if typed_name in ("whitelist", "ops", "banned-players") and not str(
+        entry_dict.get("uuid") or ""
+    ).strip():
+        resolved_uuid = await _resolve_online_player_uuid(
+            username=target_label,
+            proxy=proxy,
+        )
+        if resolved_uuid is not None:
+            entry_dict["uuid"] = resolved_uuid
+
+    allow_offline_uuid = (not settings.proxy_enabled) or allow_offline_flag
     try:
         updated = await anyio.to_thread.run_sync(
-            admin_files.add_player_list_entry, typed_name, entry_dict
+            lambda: admin_files.add_player_list_entry(
+                typed_name,
+                entry_dict,
+                allow_offline_uuid=allow_offline_uuid,
+            )
         )
     except AdminFileError as exc:
         await _audit(
@@ -2929,9 +3625,23 @@ async def admin_add_player_list_entry(
             result="error",
             detail=exc.code,
         )
+        if exc.code == "UUID_REQUIRED":
+            raise AdminApiError(
+                status.HTTP_400_BAD_REQUEST,
+                (
+                    "Player is currently offline on the Game Proxy; supply the verified "
+                    "Mojang UUID explicitly (Host-writable usercache.json is not trusted "
+                    "for ops, whitelist, or banned-players), or set allow_offline_uuid=true "
+                    "for offline-mode servers."
+                ),
+                code="UUID_REQUIRED",
+            ) from exc
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_player_list_add", target=f"{typed_name}:{target_label}"
+    )
     await _audit(
         audit_log,
         action="player_list.add",
@@ -2945,10 +3655,12 @@ async def admin_add_player_list_entry(
 @router.delete(f"{ROUTE_ADMIN_API_PREFIX}/players/{{list_name}}", status_code=status.HTTP_200_OK)
 async def admin_delete_player_list_entry(
     list_name: str,
+    request: Request,
     target: Annotated[str, Query(min_length=1, max_length=128)],
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2970,6 +3682,9 @@ async def admin_delete_player_list_entry(
         _raise_from_admin_file_error(exc)
 
     world_store.invalidate_manifest_cache()
+    _publish_resync_required(
+        request, event_bus, reason="admin_player_list_remove", target=f"{typed_name}:{target}"
+    )
     await _audit(
         audit_log,
         action="player_list.remove",
@@ -2996,7 +3711,6 @@ async def admin_get_settings(
 
 @router.patch(f"{ROUTE_ADMIN_API_PREFIX}/settings", status_code=status.HTTP_200_OK)
 async def admin_patch_settings(
-    payload: AdminSettingsPatchRequest,
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
@@ -3004,10 +3718,12 @@ async def admin_patch_settings(
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Validate, apply, and persist strictly allowlisted non-secret settings overrides."""
+    payload = await parse_json_model(request, AdminSettingsPatchRequest)
     patch: dict[str, Any] = {}
     for key in payload.model_fields_set:
         val = getattr(payload, key)
@@ -3086,6 +3802,9 @@ async def admin_patch_settings(
     request.app.state.settings = updated
 
     changed_keys = ",".join(sorted(patch))
+    _publish_resync_required(
+        request, event_bus, reason="admin_settings_update", target=changed_keys
+    )
     await _audit(
         audit_log,
         action="settings.update",
@@ -3103,7 +3822,7 @@ async def admin_patch_settings(
 
 @router.post(f"{ROUTE_ADMIN_API_PREFIX}/console/command", status_code=status.HTTP_200_OK)
 async def admin_console_command(
-    payload: AdminConsoleCommandRequest,
+    request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
@@ -3112,7 +3831,9 @@ async def admin_console_command(
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Relay a validated single-line console command (``<= 512 B``, 15/60s) to the active Host."""
-    allowed, retry_after = console_limiter.allow(f"admin_console:{client_ip}")
+    allowed, retry_after = console_limiter.allow(
+        f"admin_console:{normalize_rate_limit_ip(client_ip)}"
+    )
     if not allowed:
         await _audit(
             audit_log,
@@ -3128,6 +3849,7 @@ async def admin_console_command(
             code="RATE_LIMITED",
             headers={"Retry-After": str(retry_after)},
         )
+    payload = await parse_json_model(request, AdminConsoleCommandRequest)
 
     try:
         clean_cmd = validate_console_command(payload.command, max_bytes=512)
@@ -3242,6 +3964,503 @@ async def admin_stream_events(
             event=ev.event,
             id=str(ev.id),
         )
+
+
+# ---------------------------------------------------------------------------
+# 9b. Per-peer RBAC token management (F-01) & loopback frps hook (F-10)
+# ---------------------------------------------------------------------------
+
+
+class AdminCreatePeerRequest(BaseModel):
+    """Payload for ``POST /admin/api/peers``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    peer_id: str = Field(..., min_length=1, max_length=128)
+    role: PeerRole = "participant"
+    display_name: str = Field(default="", max_length=128)
+
+
+@router.get(f"{ROUTE_ADMIN_API_PREFIX}/peers", status_code=status.HTTP_200_OK)
+async def admin_list_peers(
+    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+) -> dict[str, Any]:
+    """List registered per-peer RBAC tokens (metadata only; never returns secrets/hashes)."""
+    peers = await peer_registry.list_peers()
+    return {"peers": [p.to_dict() for p in peers]}
+
+
+@router.post(f"{ROUTE_ADMIN_API_PREFIX}/peers", status_code=status.HTTP_201_CREATED)
+async def admin_create_peer(
+    request: Request,
+    _session: Annotated[AdminSession, Depends(_require_json_mutation)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> dict[str, Any]:
+    """Issue a new per-peer ``phk_<peer_id>.<secret>`` credential (shown once)."""
+    payload = await parse_json_model(request, AdminCreatePeerRequest)
+    try:
+        record, raw_token = await peer_registry.issue_peer(
+            payload.peer_id,
+            role=payload.role,
+            display_name=payload.display_name,
+        )
+    except PeerExistsError as exc:
+        raise AdminApiError(status.HTTP_409_CONFLICT, str(exc), code="PEER_EXISTS") from exc
+    except PeerValidationError as exc:
+        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
+
+    ws_hub.register_known_peer(record.peer_id)
+    await _audit(
+        audit_log,
+        action="peer.create",
+        target=record.peer_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"role={record.role}",
+    )
+    return {"peer": record.to_dict(), "token": raw_token}
+
+
+async def _fence_peer_connections(
+    *,
+    peer_id: str,
+    reason: str,
+    ws_close_reason: str,
+    request: Request,
+    settings: ServerSettings,
+    session_store: SessionStore,
+    proxy: ProxyPort,
+    event_bus: EventBus,
+    ws_hub: WsHub,
+) -> tuple[bool, bool, int]:
+    """Fence any active Host lease owned by ``peer_id`` and disconnect its WS + SSE streams."""
+    fenced_host = False
+    detail = await session_store.get_active_session_detail()
+    if detail["is_locked"] and detail["host_id"] == peer_id:
+        prev_epoch = int(detail["host_epoch"])
+        new_epoch = await session_store.force_release_and_bump_epoch(
+            reason=reason,
+            expected_epoch=prev_epoch,
+            expected_host_id=peer_id,
+        )
+        if new_epoch > prev_epoch:
+            fenced_host = True
+            ws_hub.demote_host(peer_id, expected_epoch=prev_epoch)
+            if settings.proxy_enabled:
+                with contextlib.suppress(ProxyError):
+                    await proxy.move_all_to_server(settings.limbo_server)
+            await ws_hub.release_host_slot(peer_id, prev_epoch)
+            event_payload = {
+                "host_id": peer_id,
+                "host_epoch": new_epoch,
+                "reason": reason,
+                "forced": True,
+                "ts": utc_now_iso(),
+            }
+            event_id = event_bus.publish("session_released", event_payload, channel="world")
+            record_recent_event(
+                request.app.state,
+                event_id=event_id,
+                event="session_released",
+                data=event_payload,
+            )
+
+    kicked_ws = await ws_hub.disconnect_peer(
+        peer_id,
+        code=4403,
+        reason=ws_close_reason,
+    )
+    kicked_sse = event_bus.disconnect_peer(peer_id)
+    return fenced_host, kicked_ws, kicked_sse
+
+
+@router.post(
+    f"{ROUTE_ADMIN_API_PREFIX}/peers/{{peer_id}}/rotate",
+    status_code=status.HTTP_200_OK,
+)
+async def admin_rotate_peer(
+    peer_id: str,
+    request: Request,
+    _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> dict[str, Any]:
+    """Rotate a peer's secret token, fencing any active Host lock and terminating live WS/SSE."""
+    prior_record = await peer_registry.get_peer(peer_id)
+    reactivated_from_revoked = bool(prior_record is not None and not prior_record.active)
+    try:
+        record, raw_token = await peer_registry.rotate_peer(peer_id)
+    except PeerNotFoundError as exc:
+        raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
+    except PeerValidationError as exc:
+        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
+
+    ws_hub.register_known_peer(record.peer_id)
+    fenced_host, kicked_ws, kicked_sse = await _fence_peer_connections(
+        peer_id=record.peer_id,
+        reason="peer_rotated",
+        ws_close_reason="Peer credentials rotated.",
+        request=request,
+        settings=settings,
+        session_store=session_store,
+        proxy=proxy,
+        event_bus=event_bus,
+        ws_hub=ws_hub,
+    )
+    await _audit(
+        audit_log,
+        action="peer.rotate",
+        target=record.peer_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=(
+            f"role={record.role} fenced_host={fenced_host} kicked_ws={kicked_ws} "
+            f"kicked_sse={kicked_sse} reactivated_from_revoked={reactivated_from_revoked}"
+        ),
+    )
+    return {
+        "peer": record.to_dict(),
+        "token": raw_token,
+        "fenced_host": fenced_host,
+        "kicked_ws": kicked_ws,
+        "kicked_sse": kicked_sse,
+        "reactivated_from_revoked": reactivated_from_revoked,
+    }
+
+
+@router.delete(
+    f"{ROUTE_ADMIN_API_PREFIX}/peers/{{peer_id}}",
+    status_code=status.HTTP_200_OK,
+)
+async def admin_revoke_peer(
+    peer_id: str,
+    request: Request,
+    _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    peer_registry: Annotated[PeerRegistryStore, Depends(get_peer_registry)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    proxy: Annotated[ProxyPort, Depends(get_proxy)],
+    event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
+    client_ip: Annotated[str, Depends(get_client_ip)],
+) -> dict[str, Any]:
+    """Revoke ``peer_id``, immediately fence any active Host lock, and disconnect WS/SSE (F-01)."""
+    try:
+        record = await peer_registry.revoke_peer(peer_id)
+    except PeerNotFoundError as exc:
+        raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
+    except PeerValidationError as exc:
+        raise AdminApiError(status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR") from exc
+
+    ws_hub.unregister_known_peer(record.peer_id)
+    fenced_host, kicked_ws, kicked_sse = await _fence_peer_connections(
+        peer_id=record.peer_id,
+        reason="peer_revoked",
+        ws_close_reason="Peer credentials revoked.",
+        request=request,
+        settings=settings,
+        session_store=session_store,
+        proxy=proxy,
+        event_bus=event_bus,
+        ws_hub=ws_hub,
+    )
+    await _audit(
+        audit_log,
+        action="peer.revoke",
+        target=record.peer_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"fenced_host={fenced_host} kicked_ws={kicked_ws} kicked_sse={kicked_sse}",
+    )
+    return {
+        "peer": record.to_dict(),
+        "fenced_host": fenced_host,
+        "kicked_ws": kicked_ws,
+        "kicked_sse": kicked_sse,
+    }
+
+
+_FRPS_FORBIDDEN_PROXY_HEADERS: tuple[str, ...] = ("x-forwarded-for", "forwarded", "x-real-ip")
+
+
+def _is_loopback_peer(request: Request) -> bool:
+    peer_host = request.client.host if request.client and request.client.host else ""
+    try:
+        addr = ipaddress.ip_address(peer_host.strip())
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
+def _verify_frps_caller_identity(
+    content: Mapping[str, Any],
+    expected_host_id: str,
+) -> str | None:
+    """Validate optional frps ``metas`` / ``user`` identity claims against ``expected_host_id``."""
+    metas = content.get("metas")
+    if metas is not None:
+        if not isinstance(metas, Mapping):
+            return "Malformed frps metas payload."
+        if "peerhost_host_id" in metas:
+            raw_meta_host = metas.get("peerhost_host_id")
+            if not isinstance(raw_meta_host, str) or raw_meta_host.strip() != expected_host_id:
+                return "Caller metas.peerhost_host_id does not match allocated Host slot."
+
+    user_field = content.get("user")
+    if user_field is not None:
+        if isinstance(user_field, Mapping):
+            user_metas = user_field.get("metas")
+            if user_metas is not None:
+                if not isinstance(user_metas, Mapping):
+                    return "Malformed frps user.metas payload."
+                if "peerhost_host_id" in user_metas:
+                    raw_u_meta = user_metas.get("peerhost_host_id")
+                    if (
+                        not isinstance(raw_u_meta, str)
+                        or raw_u_meta.strip() != expected_host_id
+                    ):
+                        return (
+                            "Caller user.metas.peerhost_host_id does not match allocated Host slot."
+                        )
+            raw_user_name = user_field.get("user")
+            if raw_user_name is not None:
+                if not isinstance(raw_user_name, str):
+                    return "Malformed frps user.user field."
+                user_name = raw_user_name.strip()
+                if user_name and user_name != expected_host_id:
+                    return "Caller user identity does not match allocated Host slot."
+        elif isinstance(user_field, str):
+            user_name = user_field.strip()
+            if user_name and user_name != expected_host_id:
+                return "Caller user identity does not match allocated Host slot."
+        else:
+            return "Malformed frps user field."
+    return None
+
+
+@router.post(
+    "/internal/frps/hook",
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False,
+    dependencies=[Depends(check_rate_limit("internal_frps_hook"))],
+)
+async def internal_frps_hook(
+    request: Request,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    x_hook_secret: Annotated[str | None, Header(alias="X-PeerHost-Hook-Secret")] = None,
+) -> dict[str, Any]:
+    """Loopback-only ``frps`` HTTP plugin authorization hook for ``NewProxy`` (SRV-01)."""
+    if not _is_loopback_peer(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="frps hook is restricted to loopback callers.",
+        )
+    if any(header in request.headers for header in _FRPS_FORBIDDEN_PROXY_HEADERS):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="frps hook rejects reverse-proxied requests carrying forwarded headers.",
+        )
+    expected_secret = settings.frps_hook_secret.strip()
+    if not expected_secret:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="frps hook secret is not configured; refusing fail-open authorization.",
+        )
+    if not isinstance(x_hook_secret, str) or not hmac.compare_digest(
+        x_hook_secret.encode("utf-8"), expected_secret.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing frps hook secret.",
+        )
+
+    body = await parse_json_dict(request)
+    op = str(body.get("op") or "").strip()
+    content = body.get("content")
+    if not isinstance(content, Mapping):
+        return {"reject": True, "reject_reason": "Malformed frps plugin payload."}
+
+    if op != "NewProxy":
+        return {"reject": False, "unchange": True}
+
+    raw_port = content.get("remote_port")
+    proxy_name = str(content.get("proxy_name") or "").strip()
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+        return {"reject": True, "reject_reason": "Missing integer remote_port."}
+
+    slot = ws_hub.slot_allocator.get_by_port(raw_port)
+    if slot is None:
+        return {
+            "reject": True,
+            "reject_reason": f"Port {raw_port} is not an active allocated Host slot.",
+        }
+    if not proxy_name or slot.slot_name != proxy_name:
+        return {
+            "reject": True,
+            "reject_reason": "proxy_name must be non-empty and match the allocated Host slot.",
+        }
+
+    identity_error = _verify_frps_caller_identity(content, slot.host_id)
+    if identity_error is not None:
+        return {"reject": True, "reject_reason": identity_error}
+
+    session_detail = await session_store.get_active_session_detail()
+    if (
+        session_detail["is_locked"]
+        and session_detail["host_id"] == slot.host_id
+        and int(session_detail["host_epoch"]) == slot.epoch
+    ):
+        return {"reject": False, "unchange": True}
+    # Also permit a slot pre-allocated for the current PROMOTING handoff target.
+    handoff = ws_hub.handoff_state
+    if (
+        handoff.phase == "PROMOTING"
+        and handoff.target_host_id == slot.host_id
+        and (handoff.target_epoch is None or handoff.target_epoch == slot.epoch)
+    ):
+        return {"reject": False, "unchange": True}
+
+    return {"reject": True, "reject_reason": "Slot does not belong to active or promoting Host."}
+
+
+# ---------------------------------------------------------------------------
+# 9c. Isolated Client Diagnostic Logs (meta/client_logs.db)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    f"{ROUTE_ADMIN_API_PREFIX}/client-logs",
+    status_code=status.HTTP_200_OK,
+    response_model=ClientLogListResponse,
+)
+async def admin_list_client_logs(
+    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    client_logs: Annotated[ClientLogStore, Depends(get_client_logs)],
+    limit: Annotated[int, Query(ge=1, le=MAX_CLIENT_LOG_QUERY_LIMIT)] = (
+        DEFAULT_CLIENT_LOG_QUERY_LIMIT
+    ),
+    offset: Annotated[int, Query(ge=0, le=MAX_SQLITE_INT64)] = 0,
+    peer_id: Annotated[str | None, Query(max_length=128)] = None,
+    level: Annotated[str | None, Query(max_length=16)] = None,
+    min_level: Annotated[str | None, Query(max_length=16)] = None,
+    session_id: Annotated[str | None, Query(max_length=64)] = None,
+    request_id: Annotated[str | None, Query(max_length=64)] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+) -> ClientLogListResponse:
+    """Query structured client diagnostic logs stored in ``meta/client_logs.db``."""
+    try:
+        items, total = await anyio.to_thread.run_sync(
+            lambda: client_logs.query(
+                limit=limit,
+                offset=offset,
+                peer_id=peer_id,
+                level=level,
+                min_level=min_level,
+                session_id=session_id,
+                request_id=request_id,
+                q=q,
+            )
+        )
+    except ValueError as exc:
+        raise AdminApiError(
+            status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR"
+        ) from exc
+    peers = await anyio.to_thread.run_sync(client_logs.list_peers)
+    return ClientLogListResponse(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        peers=peers,
+        levels=list(VALID_LEVEL_NAMES),
+    )
+
+
+@router.get(
+    f"{ROUTE_ADMIN_API_PREFIX}/client-logs/export",
+    status_code=status.HTTP_200_OK,
+)
+async def admin_export_client_logs(
+    _session: Annotated[AdminSession, Depends(_require_admin_session)],
+    client_logs: Annotated[ClientLogStore, Depends(get_client_logs)],
+    max_rows: Annotated[int, Query(ge=1, le=MAX_CLIENT_LOG_EXPORT_ROWS)] = 1000,
+    peer_id: Annotated[str | None, Query(max_length=128)] = None,
+    level: Annotated[str | None, Query(max_length=16)] = None,
+    min_level: Annotated[str | None, Query(max_length=16)] = None,
+    session_id: Annotated[str | None, Query(max_length=64)] = None,
+    request_id: Annotated[str | None, Query(max_length=64)] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+) -> StreamingResponse:
+    """Export matching client diagnostic logs as downloadable NDJSON (``.jsonl``)."""
+    line_iter = client_logs.iter_jsonl(
+        peer_id=peer_id,
+        level=level,
+        min_level=min_level,
+        session_id=session_id,
+        request_id=request_id,
+        q=q,
+        max_rows=max_rows,
+    )
+
+    def _next_batch() -> list[bytes]:
+        return [
+            line.encode("utf-8")
+            for line in itertools.islice(line_iter, _CLIENT_LOG_EXPORT_BATCH_SIZE)
+        ]
+
+    def _close_iter() -> None:
+        close_fn = getattr(line_iter, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    try:
+        first_batch = await anyio.to_thread.run_sync(_next_batch)
+    except ValueError as exc:
+        await anyio.to_thread.run_sync(_close_iter)
+        raise AdminApiError(
+            status.HTTP_400_BAD_REQUEST, str(exc), code="VALIDATION_ERROR"
+        ) from exc
+    except BaseException:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(_close_iter)
+        raise
+
+    async def _yield_lines() -> AsyncIterator[bytes]:
+        try:
+            batch = first_batch
+            while batch:
+                for raw_line in batch:
+                    yield raw_line
+                if len(batch) < _CLIENT_LOG_EXPORT_BATCH_SIZE:
+                    break
+                batch = await anyio.to_thread.run_sync(_next_batch)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(_close_iter)
+
+    return StreamingResponse(
+        _yield_lines(),
+        media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": 'attachment; filename="peerhost-client-logs.jsonl"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

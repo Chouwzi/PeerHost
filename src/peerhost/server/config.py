@@ -46,7 +46,7 @@ DEFAULT_TRUSTED_PROXY_IPS: tuple[str, ...] = ("127.0.0.1", "::1")
 # Configurable server bind address default (overridable via PEERHOST_HOST / PEERHOST_SERVER_HOST).
 DEFAULT_BIND_HOST: str = "0.0.0.0"  # noqa: S104  # nosec B104
 
-DEFAULT_RETAIN_SNAPSHOTS: int = 5
+DEFAULT_RETAIN_SNAPSHOTS: int = 30
 DEFAULT_MAX_ORPHAN_BLOB_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_BATCH_WIRE_BYTES: int = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MAX_BATCH_RAW_BYTES: int = 128 * 1024 * 1024  # 128 MiB
@@ -150,13 +150,14 @@ def _extract_start_command_jars(start_command: str | None) -> list[str]:
 
 def build_world_sync_policy(settings: ServerSettings) -> SyncPolicy:
     """Derive the active ``WorldStore`` :class:`SyncPolicy` with dynamic JAR restrictions."""
+    policy = DEFAULT_SYNC_POLICY.with_profile(settings.policy_profile)
     extra_restricted: list[str] = []
     if settings.server_jar and settings.server_jar.strip():
         extra_restricted.append(settings.server_jar.strip())
     extra_restricted.extend(_extract_start_command_jars(settings.start_command))
     if not extra_restricted:
-        return DEFAULT_SYNC_POLICY
-    return DEFAULT_SYNC_POLICY.with_extra_restricted(extra_restricted)
+        return policy
+    return policy.with_extra_restricted(extra_restricted)
 
 
 def _paths_overlap(left: Path, right: Path) -> bool:
@@ -180,11 +181,18 @@ class ServerSettings(BaseSettings):
     api_key: str = Field(default="", repr=False)
     admin_key: str = Field(default="", repr=False)
     require_api_key: bool = Field(default=True)
+    legacy_api_key_role: Literal["host", "participant", "disabled"] = Field(default="host")
+    frps_hook_secret: str = Field(default="", repr=False)
     allow_anonymous_read: bool = Field(default=False)
     algorithm: Literal["HS256"] = Field(default="HS256")
     token_ttl_seconds: int = Field(default=DEFAULT_TOKEN_TTL_SECONDS, ge=1)
     admin_session_ttl_seconds: int = Field(default=DEFAULT_ADMIN_SESSION_TTL_SECONDS, ge=1)
     admin_audit_max_rows: int = Field(default=DEFAULT_ADMIN_AUDIT_MAX_ROWS, ge=1)
+    client_log_max_rows: int = Field(default=20_000, ge=1)
+    client_log_rate_limit_per_minute: int = Field(default=20, ge=1)
+    server_log_file_enabled: bool = Field(default=True)
+    policy_profile: Literal["balanced", "strict_world_allowlist"] = Field(default="balanced")
+    nbt_audit_mode: Literal["alert_and_pin", "enforce", "off"] = Field(default="alert_and_pin")
 
     # --- Session Lease & Limits ---
     heartbeat_interval: int = Field(default=10, ge=1)
@@ -196,6 +204,22 @@ class ServerSettings(BaseSettings):
         gt=0,
         allow_inf_nan=False,
     )
+    body_read_idle_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    body_read_total_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    max_concurrent_blob_fetches: int = Field(default=2, ge=1, le=64)
+    blob_fetch_acquire_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        allow_inf_nan=False,
+    )
     max_world_bytes: int | None = Field(default=None, ge=1)
     max_world_files: int | None = Field(default=None, ge=1)
     rate_limit_requests: int = Field(default=120, ge=1)
@@ -203,7 +227,10 @@ class ServerSettings(BaseSettings):
 
     # --- v3 Delta Sync, Snapshots, WS Failover & Game Proxy ---
     retain_snapshots: int = Field(default=DEFAULT_RETAIN_SNAPSHOTS, ge=1)
+    max_commits_per_minute: int = Field(default=12, ge=1)
     max_orphan_blob_bytes: int = Field(default=DEFAULT_MAX_ORPHAN_BLOB_BYTES, ge=0)
+    orphan_gc_interval_seconds: float = Field(default=300.0, ge=0.0, allow_inf_nan=False)
+    orphan_gc_grace_seconds: float = Field(default=600.0, ge=0.0, allow_inf_nan=False)
     max_batch_wire_bytes: int = Field(default=DEFAULT_MAX_BATCH_WIRE_BYTES, ge=8)
     max_batch_raw_bytes: int = Field(default=DEFAULT_MAX_BATCH_RAW_BYTES, ge=1)
     snapshot_interval_seconds: int = Field(default=DEFAULT_SNAPSHOT_INTERVAL_SECONDS, ge=1)
@@ -246,6 +273,7 @@ class ServerSettings(BaseSettings):
     meta_dir: Path | None = Field(default=None)
     blobs_dir: Path | None = Field(default=None)
     tunnel_dir: Path | None = Field(default=None)
+    log_dir: Path | None = Field(default=None)
 
     # --- HTTP Server & Features ---
     enable_tunnel: bool = Field(default=False)
@@ -410,7 +438,7 @@ class ServerSettings(BaseSettings):
                 else (resolved_root / raw_storage).resolve()
             )
 
-        for attr in ("world_dir", "meta_dir", "blobs_dir", "tunnel_dir"):
+        for attr in ("world_dir", "meta_dir", "blobs_dir", "tunnel_dir", "log_dir"):
             raw_path: Path | None = getattr(self, attr)
             if raw_path is not None:
                 expanded = raw_path.expanduser()
@@ -425,11 +453,14 @@ class ServerSettings(BaseSettings):
         meta = self.resolved_meta_dir.resolve()
         blobs = self.resolved_blobs_dir.resolve()
         tunnel = self.resolved_tunnel_dir.resolve()
+        logs = self.resolved_log_dir.resolve()
 
         if _paths_overlap(meta, world):
             raise ValueError("meta_dir and world_dir must be disjoint directories.")
         if _paths_overlap(tunnel, world):
             raise ValueError("tunnel_dir and world_dir must be disjoint directories.")
+        if _paths_overlap(logs, world):
+            raise ValueError("log_dir and world_dir must be disjoint directories.")
         if resolved_root == world or resolved_root.is_relative_to(world):
             raise ValueError("world_dir must not equal or contain repo_root.")
 
@@ -472,6 +503,11 @@ class ServerSettings(BaseSettings):
         if self.tunnel_dir is not None:
             return self.tunnel_dir
         return self.storage_dir / "server_tunnel"
+
+    @property
+    def resolved_log_dir(self) -> Path:
+        """Concrete path to the Coordinator server structured JSONL log directory."""
+        return self.log_dir if self.log_dir is not None else self.storage_dir / "logs"
 
     def validate_runtime(self) -> None:
         """Fail fast on missing, short, or placeholder secrets before serving traffic."""
@@ -536,6 +572,14 @@ class ServerSettings(BaseSettings):
                 else "Configured PEERHOST_API_KEY is still enforced. ",
             )
 
+        if self.allow_anonymous_read:
+            logger.warning(
+                "SECURITY WARNING: PEERHOST_ALLOW_ANONYMOUS_READ is enabled "
+                "(allow_anonymous_read=True). World files, snapshots, and SSE events are "
+                "readable without authentication. Disable unless intentionally hosting a "
+                "public read-only mirror."
+            )
+
     def to_sync_config(self, policy: SyncPolicy = DEFAULT_SYNC_POLICY) -> WorldSyncConfigResponse:
         """Build the ``GET /world/config`` payload from these settings and ``policy``."""
         return WorldSyncConfigResponse(
@@ -559,6 +603,7 @@ class ServerSettings(BaseSettings):
             snapshot_interval_seconds=self.snapshot_interval_seconds,
             ws_heartbeat_interval=self.ws_heartbeat_interval,
             ws_lease_timeout=self.ws_lease_timeout,
+            policy_profile=policy.policy_profile,
         )
 
     def to_mutable_admin_dict(self) -> dict[str, Any]:

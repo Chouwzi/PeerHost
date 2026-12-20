@@ -26,7 +26,7 @@ import sys
 import tempfile
 import urllib.parse
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -44,6 +44,8 @@ PYTHON_EMBED_URL: str = (
 # mirrorlist metadata. Overridable via PEERHOST_PYTHON_EMBED_SHA256 or launcher.json.
 PYTHON_EMBED_SHA256: str = "009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b"
 GET_PIP_URL: str = "https://bootstrap.pypa.io/get-pip.py"
+ALLOWED_PYTHON_HOSTS: frozenset[str] = frozenset({"www.python.org"})
+ALLOWED_PIP_HOSTS: frozenset[str] = frozenset({"bootstrap.pypa.io"})
 
 API_KEY_HEADER: str = "X-API-Key"
 LAUNCHER_SIGNATURE_HEADER: str = "X-Manifest-Signature"
@@ -85,8 +87,28 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 _NON_NEWLINE_CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 _SINGLE_LINE_WHITESPACE_RE = re.compile(r"\r\n|[\r\n\t]")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?P<q>[\"']?)\b(Authorization)(?P=q)[ \t]*([=:])[ \t]*"
+    r"(?P<vq>[\"']?)(Bearer|Basic|Token|ApiKey)[ \t]+[A-Za-z0-9._~+/=-]+(?P=vq)"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+")
+_PEER_TOKEN_RE = re.compile(r"\bphk_([A-Za-z0-9._-]{1,128})\.[A-Za-z0-9._~+/-]{4,}\b")
+_URL_CREDS_RE = re.compile(r"(?i)((?:https?|wss?)://)([^/\s@:]+:[^/\s@]+)@")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_SECRET_KV_RE = re.compile(
+    r"(?i)(?P<q>[\"']?)\b("
+    r"[A-Za-z0-9_]*(?:"
+    r"rcon\.password|admin_key|api_key|secret_key|password|passwd|secret|"
+    r"token|csrf_token|ph_admin|x-api-key|x-csrf-token|authorization|velocity_secret|"
+    r"tunnel_auth_token|tunnel_token|private_key|frps_hook_secret|set-cookie|cookie"
+    r"))(?P=q)\s*([=:])\s*(?![\"']?(?:Bearer|Basic|Token|ApiKey)[ \t]+\[REDACTED\])"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+)
 _JAVA_ENV_VARS: frozenset[str] = frozenset(
     {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"}
+)
+_STRIPPED_ENV_VARS: frozenset[str] = frozenset(
+    {"TUNNEL_TOKEN", "RCON_PASSWORD", "FRP_AUTH_TOKEN", "RATHOLE_TOKEN"}
 )
 _FORBIDDEN_SECRET_CHARS = ("\x00", "\r", "\n")
 _STRIPPED_REDIRECT_HEADERS: frozenset[str] = frozenset({"x-api-key", "authorization"})
@@ -132,11 +154,39 @@ def sanitize_terminal_text(text: str, *, allow_newlines: bool = False) -> str:
     return _CONTROL_CHAR_RE.sub("", cleaned)
 
 
+def redact_log_text(value: str, *, allow_newlines: bool = False) -> str:
+    """Strip terminal escape/control chars and redact secrets/credentials from log text."""
+    if not value:
+        return ""
+    cleaned = sanitize_terminal_text(value, allow_newlines=allow_newlines)
+    if not allow_newlines:
+        cleaned = cleaned.strip()
+    cleaned = _AUTH_HEADER_RE.sub(
+        lambda m: (
+            f"{m.group('q')}{m.group(2)}{m.group('q')}{m.group(3)} "
+            f"{m.group('vq')}{m.group(5)} [REDACTED]{m.group('vq')}"
+        ),
+        cleaned,
+    )
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _PEER_TOKEN_RE.sub(lambda m: f"phk_{m.group(1)}.[REDACTED]", cleaned)
+    cleaned = _URL_CREDS_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _JWT_RE.sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(
+        lambda m: f"{m.group('q')}{m.group(2)}{m.group('q')}{m.group(3)}[REDACTED]",
+        cleaned,
+    )
+    return cleaned
+
+
 class SanitizingFormatter(logging.Formatter):
-    """Log formatter stripping ANSI/C0/C1 control sequences and flattening newlines."""
+    """Log formatter stripping ANSI/C0/C1 control sequences, flattening newlines & redacting."""
+
+    def formatException(self, ei: Any) -> str:
+        return redact_log_text(super().formatException(ei), allow_newlines=False)
 
     def format(self, record: logging.LogRecord) -> str:
-        return sanitize_terminal_text(super().format(record), allow_newlines=False)
+        return redact_log_text(super().format(record), allow_newlines=False)
 
 
 def _sanitized_subprocess_env(
@@ -150,7 +200,7 @@ def _sanitized_subprocess_env(
     cleaned: dict[str, str] = {}
     for key, value in source.items():
         upper_key = key.upper()
-        if upper_key.startswith("PEERHOST_") or upper_key == "TUNNEL_TOKEN":
+        if upper_key.startswith("PEERHOST_") or upper_key in _STRIPPED_ENV_VARS:
             continue
         if strip_java_opts and upper_key in _JAVA_ENV_VARS:
             continue
@@ -358,7 +408,42 @@ def validate_server_url(url: str, *, allow_insecure_http: bool = False) -> str:
     return cleaned
 
 
-def _require_https_url(url: str, *, label: str = "download URL") -> str:
+def _new_hardened_session() -> requests.Session:
+    """Create a ``requests.Session`` ignoring proxy/netrc env vars and gzip amplification."""
+    session = requests.Session()
+    session.trust_env = False
+    headers = getattr(session, "headers", None)
+    if isinstance(headers, MutableMapping):
+        headers["Accept-Encoding"] = "identity"
+    return session
+
+
+def _host_matches_allowlist(hostname: str, allowed_hosts: frozenset[str]) -> bool:
+    """Return ``True`` when ``hostname`` matches an entry in ``allowed_hosts`` (exact or suffix)."""
+    folded = hostname.strip().rstrip(".").lower()
+    if not folded:
+        return False
+    for raw_entry in allowed_hosts:
+        cleaned = raw_entry.strip().rstrip(".").lower()
+        if not cleaned:
+            continue
+        if cleaned.startswith("."):
+            suffix = cleaned.lstrip(".")
+            if not suffix:
+                continue
+            if folded.endswith(f".{suffix}") and len(folded) > len(suffix) + 1:
+                return True
+        elif folded == cleaned or folded.endswith(f".{cleaned}"):
+            return True
+    return False
+
+
+def _require_https_url(
+    url: str,
+    *,
+    label: str = "download URL",
+    allowed_hosts: frozenset[str] | None = None,
+) -> str:
     if not isinstance(url, str) or not url or _CONTROL_OR_SPACE_RE.search(url) or "\\" in url:
         raise BootstrapError(f"Refusing invalid {label}: {url!r}.")
     parsed = urllib.parse.urlsplit(url)
@@ -370,6 +455,10 @@ def _require_https_url(url: str, *, label: str = "download URL") -> str:
         _ = parsed.port
     except ValueError as exc:
         raise BootstrapError(f"Refusing {label} with invalid port: {url!r}.") from exc
+    if allowed_hosts is not None and not _host_matches_allowlist(parsed.hostname, allowed_hosts):
+        raise BootstrapError(
+            f"Refusing {label} with disallowed host {parsed.hostname!r}: {url!r}."
+        )
     return url
 
 
@@ -436,9 +525,10 @@ def _get_https_with_redirects(
     timeout: float | tuple[float, float] | None = None,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     label: str = "download URL",
+    allowed_hosts: frozenset[str] | None = None,
 ) -> Any:
     """Perform an HTTPS-only GET with bounded manual redirects and auth-header stripping."""
-    current_url = _require_https_url(url, label=label)
+    current_url = _require_https_url(url, label=label, allowed_hosts=allowed_hosts)
     safe_headers = _strip_auth_headers(headers)
 
     for hop in range(max_redirects + 1):
@@ -466,7 +556,9 @@ def _get_https_with_redirects(
             if _CONTROL_CHAR_RE.search(location) or not location.strip():
                 raise BootstrapError(f"Invalid redirect Location header for {current_url!r}.")
             next_url = urllib.parse.urljoin(current_url, location.strip())
-            current_url = _require_https_url(next_url, label="redirect target URL")
+            current_url = _require_https_url(
+                next_url, label="redirect target URL", allowed_hosts=allowed_hosts
+            )
             continue
         return response
 
@@ -783,9 +875,10 @@ def download_verified_file(
     session: Any | None = None,
     timeout: tuple[float, float] = DEFAULT_DOWNLOAD_TIMEOUT,
     max_bytes: int = DEFAULT_MAX_ZIP_BYTES,
+    allowed_hosts: frozenset[str] | None = None,
 ) -> str:
     """Download an HTTPS file to a sibling temp file, verify SHA-256, and replace atomically."""
-    _require_https_url(url)
+    _require_https_url(url, allowed_hosts=allowed_hosts)
     if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
         raise ValueError("max_bytes must be non-negative.")
     if expected_sha256 is None:
@@ -803,7 +896,7 @@ def download_verified_file(
         raise PathTraversalError(f"Refusing to overwrite symlink destination: {target_path}")
 
     owns_session = session is None
-    active_session: Any = requests.Session() if session is None else session
+    active_session: Any = _new_hardened_session() if session is None else session
     tmp_path: Path | None = None
     hasher = hashlib.sha256()
     downloaded = 0
@@ -815,6 +908,7 @@ def download_verified_file(
             stream=True,
             timeout=timeout,
             label="download URL",
+            allowed_hosts=allowed_hosts,
         ) as resp:
             resp.raise_for_status()
             declared_len = _parse_content_length(getattr(resp, "headers", {}) or {})
@@ -894,6 +988,7 @@ def install_embedded_python(
             require_checksum=True,
             session=session,
             max_bytes=DEFAULT_MAX_ZIP_BYTES,
+            allowed_hosts=ALLOWED_PYTHON_HOSTS,
         )
 
         logger.info("Extracting embedded Python runtime...")
@@ -912,6 +1007,13 @@ def install_embedded_python(
                 atomic_write_bytes(pth_file, updated.encode("utf-8"))
 
         if install_pip:
+            if get_pip_sha256 is None and not require_pip_sha256:
+                logger.warning(
+                    "SECURITY WARNING: Downloading %s without a pinned SHA-256 "
+                    "(PEERHOST_GET_PIP_SHA256 / get_pip_sha256). Pin get_pip_sha256 in "
+                    "launcher.json for supply-chain integrity.",
+                    get_pip_url,
+                )
             pip_fd, raw_pip = tempfile.mkstemp(
                 dir=resolved_runtime, prefix=".get-pip-", suffix=".py"
             )
@@ -926,6 +1028,7 @@ def install_embedded_python(
                 require_checksum=require_pip_sha256,
                 session=session,
                 max_bytes=32 * 1024 * 1024,
+                allowed_hosts=ALLOWED_PIP_HOSTS,
             )
 
             run_fn = subprocess.run if runner is None else runner
@@ -1016,7 +1119,7 @@ def fetch_launcher_source(
     sig_path = _launcher_sig_path(launcher_path)
     url = f"{config.server_url}/launcher/source"
     owns_session = session is None
-    active_session: Any = requests.Session() if session is None else session
+    active_session: Any = _new_hardened_session() if session is None else session
 
     try:
         try:
@@ -1326,7 +1429,7 @@ def fetch_and_run_launcher(argv: Sequence[str] | None = None) -> int:
         return 2
 
     try:
-        with requests.Session() as session:
+        with _new_hardened_session() as session:
             python_exe = setup_runtime(config, session=session)
             launcher_path = fetch_launcher_source(config, session=session)
     except (IntegrityError, PathTraversalError, BootstrapError, ValueError, OSError) as exc:
@@ -1345,7 +1448,10 @@ def fetch_and_run_launcher(argv: Sequence[str] | None = None) -> int:
     if config.api_key:
         child_env["PEERHOST_API_KEY"] = config.api_key
 
-    cmd = [str(python_exe), str(launcher_path), "--base-dir", str(config.base_dir), *passthrough]
+    cmd = [str(python_exe), str(launcher_path), "--base-dir", str(config.base_dir)]
+    if args.config is not None:
+        cmd.extend(["--config", str(args.config.resolve())])
+    cmd.extend(passthrough)
     logger.info("Starting launcher...")
     try:
         # cmd is an explicit argv list with shell=False executing the verified launcher script.

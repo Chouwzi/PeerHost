@@ -1,12 +1,12 @@
 # Staged Agent Skills Sources & Licenses
 
-All skills in this directory are copied as real files (no symlinks) from MIT-, Apache-2.0-, and CC-BY-SA-4.0-licensed upstream repositories at verified pinned commits (`2026-12-06`, `2026-12-08`, and `2026-12-20`).
+All skills in this directory are copied as real files (no symlinks) from MIT-, Apache-2.0-, and CC-BY-SA-4.0-licensed upstream repositories at verified pinned commits (`2026-12-06`, `2026-12-08`, `2026-12-17`, and `2026-12-20`).
 
 | # | Repository | Pinned Commit SHA | License | Installed Skills | Notes |
 |---|---|---|---|---|---|
 | 1 | https://github.com/mattpocock/skills | `3e16bfae7f8810fc16e49adce5e7fe0773c79762` | MIT | `codebase-design`, `domain-modeling`, `grilling`, `improve-codebase-architecture` (4) | Copied from `skills/engineering/*` and `skills/productivity/grilling` |
 | 2 | https://github.com/obra/superpowers | `22f0b463e7a5e579904dd6211a520321035526f7` | MIT | `brainstorming`, `diagnosing-superpowers`, `dispatching-parallel-agents`, `executing-plans`, `finishing-a-development-branch`, `receiving-code-review`, `requesting-code-review`, `subagent-driven-development`, `systematic-debugging`, `test-driven-development`, `using-git-worktrees`, `using-superpowers`, `verification-before-completion`, `writing-plans`, `writing-skills` (15) | All skills under `skills/` |
-| 3 | https://github.com/cloudflare/security-audit-skill | `c1c8a8c1471069fb0e188eeaff69b8e8db6564a8` | MIT | `security-audit` (1) | Copied from `skills/security-audit/`; `*.test.cjs` omitted (`validate-findings.test.cjs`, `validate-coverage-ledger.test.cjs`) |
+| 3 | https://github.com/cloudflare/security-audit-skill | `ff8913ca900023b4b50b7d0db54fb9c321d7d29f` | MIT | `security-audit` (1) | Copied from `skills/security-audit/` (pinned `2026-12-17`, 65 files incl. `unit-review/`, `diff-review/`, `delegate/`, `deps/`, `examples/`); upstream `*.test.cjs` and `*.test.py` omitted |
 | 4 | https://github.com/anthropics/skills | `c82f95bc9d46711013adb11f692bcd915f559ce0` | Apache-2.0 | `frontend-design` (1) | Copied from `skills/frontend-design/` (last commit touching folder: `41bbe19d1a1a7eaab5e7bb9050a417e5c6cffc8f`, pinned `2026-12-08`); verbatim `LICENSE.txt` preserved inside skill directory |
 | 5 | https://github.com/trailofbits/skills | `149d7b21f4067765b82e67029730b42d228ef4b4` | CC-BY-SA-4.0 | `differential-review` (1) | Copied from `plugins/differential-review/skills/differential-review/` plus `agents/adversarial-modeler.md` (pinned `2026-12-08`); verbatim `LICENSE` preserved inside skill directory |
 | 6 | https://github.com/dickwu/apple-design-skill | `eb3fb3a0dccdd957c53a48a28c258cd9163d942b` | MIT (skill/scripts; see `NOTICE.md` for Apple HIG text) | `apple-design` (1) | Copied `SKILL.md`, `LICENSE`, `NOTICE.md`, `references/`, `assets/`, and runtime `scripts/` (`check-refs.mjs`, `contrast.mjs`, `pull-hig.mjs`) at upstream `v1.2.3` (`2026-12-15`, pinned `2026-12-20`); maintainer/test files omitted (`sync-plugin.mjs`, `*.test.mjs`, `evals/`, `plugin/`, `.github/`, `.claude-plugin/`, `.agents/`, `.cursorrules`, `AGENTS.md`, `GEMINI.md`, `README.md`) |
@@ -69,7 +69,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 3. `cloudflare/security-audit-skill` (`c1c8a8c1471069fb0e188eeaff69b8e8db6564a8`)
+### 3. `cloudflare/security-audit-skill` (`ff8913ca900023b4b50b7d0db54fb9c321d7d29f`)
 
 ```text
 MIT License

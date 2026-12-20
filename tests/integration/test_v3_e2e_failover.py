@@ -313,7 +313,7 @@ async def test_e2e_v3_anvil_delta_sync_cold_clone_and_delete_roundtrip(tmp_path:
         "region/r.0.0.mca": mca_v1,
         "level.dat": b"level-nbt-v1" * 16,
         player_rel: b"player-nbt-v1" * 12,
-        "config/app-settings.json": json.dumps({"difficulty": "hard", "view": 12}).encode("utf-8"),
+        "stats/player-stats.json": json.dumps({"difficulty": "hard", "view": 12}).encode("utf-8"),
         "data/removable.dat": b"delete-me-in-rev-2",
     }
     for rel, content in initial_files.items():
@@ -492,8 +492,8 @@ async def test_e2e_v3_anvil_delta_sync_cold_clone_and_delete_roundtrip(tmp_path:
         assert (world_c / "region" / "r.0.0.mca").read_bytes() == mca_v2
         assert (world_c / "level.dat").read_bytes() == initial_files["level.dat"]
         assert (world_c / player_rel).read_bytes() == initial_files[player_rel]
-        assert (world_c / "config" / "app-settings.json").read_bytes() == initial_files[
-            "config/app-settings.json"
+        assert (world_c / "stats" / "player-stats.json").read_bytes() == initial_files[
+            "stats/player-stats.json"
         ]
         assert (world_c / "data" / "added.dat").read_bytes() == added_bytes
         assert not (world_c / "data" / "removable.dat").exists()

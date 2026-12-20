@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from "preact/hooks";
 import { ApiError, api } from "../api/client";
 import type { FailoverResponse, HandoffState } from "../api/types";
-import { IconAlert, IconFailover, IconLockOpen, IconRefresh } from "../components/Icons";
+import {
+  IconAlert,
+  IconCopy,
+  IconFailover,
+  IconLockOpen,
+  IconRefresh,
+} from "../components/Icons";
 import { Modal } from "../components/Modal";
 import { ScoreBreakdownBar } from "../components/Sparkline";
 import { StatusBadge } from "../components/StatusBadge";
@@ -9,8 +15,11 @@ import { useToast } from "../components/Toast";
 import {
   formatDateTime,
   formatDuration,
+  formatMb,
+  formatMbps,
   formatMs,
   normalizeScore100,
+  standbyModeKey,
 } from "../lib/format";
 import { useI18n, type I18nKey } from "../lib/i18n";
 
@@ -99,6 +108,17 @@ export function FailoverView({ refreshTick }: { refreshTick: number }) {
     }
   };
 
+  const copyHostname = async () => {
+    const host = data?.tunnel.hostname;
+    if (!host) return;
+    try {
+      await navigator.clipboard.writeText(host);
+      toast.push("ok", t("copied"));
+    } catch {
+      toast.push("warn", host);
+    }
+  };
+
   const session = data?.session;
   const handoff = data?.handoff;
   const currentState: HandoffState = handoff?.state ?? "IDLE";
@@ -163,8 +183,8 @@ export function FailoverView({ refreshTick }: { refreshTick: number }) {
               <p class="panel-subtitle">{handoff.message}</p>
             ) : handoff?.from_host_id && handoff?.to_host_id ? (
               <p class="panel-subtitle mono">
-                {handoff.from_host_id} to {handoff.to_host_id}
-                {handoff.target_epoch !== null ? ` (e${handoff.target_epoch})` : ""}
+                {handoff.from_host_id} {t("handoffRouteSep")} {handoff.to_host_id}
+                {handoff.target_epoch !== null ? ` (#${handoff.target_epoch})` : ""}
               </p>
             ) : null}
           </div>
@@ -243,7 +263,7 @@ export function FailoverView({ refreshTick }: { refreshTick: number }) {
             </div>
             <div class="kv-item">
               <dt class="kv-label">{t("epoch")}</dt>
-              <dd class="kv-value tnum">{session ? `e${session.host_epoch}` : "-"}</dd>
+              <dd class="kv-value tnum">{session ? `#${session.host_epoch}` : "-"}</dd>
             </div>
             <div class="kv-item">
               <dt class="kv-label">{t("heartbeatLag")}</dt>
@@ -275,7 +295,7 @@ export function FailoverView({ refreshTick }: { refreshTick: number }) {
         </div>
       </section>
 
-      {/* Standby ranking table with per-peer Handoff action */}
+      {/* Standby ranking table with peer hardware specs and per-peer Handoff action */}
       <section class="panel">
         <div class="panel-head">
           <div>
@@ -289,82 +309,125 @@ export function FailoverView({ refreshTick }: { refreshTick: number }) {
             <p class="empty-desc">{t("noStandbyDesc")}</p>
           </div>
         ) : (
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th>{t("colRank")}</th>
-                  <th>{t("colPeer")}</th>
-                  <th class="col-num">{t("colScore")}</th>
-                  <th>{t("colBreakdown")}</th>
-                  <th class="col-num">{t("colRev")}</th>
-                  <th class="col-num">{t("colRtt")}</th>
-                  <th>{t("colMode")}</th>
-                  <th>{t("colStatus")}</th>
-                  <th class="col-num">{t("colAction")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {data?.standby.map((peer) => {
-                  const score = normalizeScore100(peer.score);
-                  return (
-                    <tr key={peer.host_id}>
-                      <td class="tnum">#{peer.rank}</td>
-                      <td class="mono">{peer.host_id}</td>
-                      <td class="col-num tnum">{score.toFixed(1)}</td>
-                      <td>
-                        <ScoreBreakdownBar
-                          breakdown={peer.breakdown}
-                          label={`${peer.host_id} ${score.toFixed(1)}`}
-                        />
-                      </td>
-                      <td class="col-num tnum">rev {peer.acked_rev}</td>
-                      <td class="col-num tnum">{formatMs(peer.rtt_ms)}</td>
-                      <td class="mono">{peer.standby_mode}</td>
-                      <td>
-                        {peer.is_active ? (
-                          <StatusBadge tone="ok" dot>
-                            {t("statusActive")}
-                          </StatusBadge>
-                        ) : peer.cooldown_remaining_seconds > 0 ? (
-                          <StatusBadge tone="warn">
-                            {t("statusCooldown")} ({Math.ceil(peer.cooldown_remaining_seconds)}s)
-                          </StatusBadge>
-                        ) : peer.eligible ? (
-                          <StatusBadge tone="accent">{t("statusReady")}</StatusBadge>
-                        ) : (
-                          <StatusBadge tone="neutral">
-                            {peer.reason || t("statusIneligible")}
-                          </StatusBadge>
-                        )}
-                      </td>
-                      <td class="col-num">
-                        {!peer.is_active ? (
-                          <button
-                            type="button"
-                            class="btn btn-secondary btn-sm"
-                            disabled={!peer.eligible || !session?.is_locked || inProgress}
-                            onClick={() => {
-                              setHandoffReason("");
-                              setHandoffTarget(peer.host_id);
-                            }}
+          <>
+            <div class="table-wrap">
+              <table class="table table-compact">
+                <thead>
+                  <tr>
+                    <th>{t("colRank")}</th>
+                    <th>{t("colPeer")}</th>
+                    <th class="col-num">{t("colScore")}</th>
+                    <th>{t("colBreakdown")}</th>
+                    <th class="col-num">{t("colRev")}</th>
+                    <th class="col-num">{t("colRtt")}</th>
+                    <th class="col-num">{t("colUpload")}</th>
+                    <th class="col-num">{t("colRamFree")}</th>
+                    <th class="col-num">{t("colDiskFree")}</th>
+                    <th>{t("colMode")}</th>
+                    <th>{t("colStatus")}</th>
+                    <th class="col-num">{t("colAction")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data?.standby.map((peer) => {
+                    const score = normalizeScore100(peer.score);
+                    const modeKey = standbyModeKey(peer.standby_mode);
+                    return (
+                      <tr key={peer.host_id}>
+                        <td class="tnum">#{peer.rank}</td>
+                        <td class="mono">{peer.host_id}</td>
+                        <td class="col-num tnum">{score.toFixed(1)}</td>
+                        <td>
+                          <ScoreBreakdownBar
+                            breakdown={peer.breakdown}
+                            label={`${peer.host_id} ${score.toFixed(1)}`}
+                          />
+                        </td>
+                        <td class="col-num tnum">rev {peer.acked_rev}</td>
+                        <td class="col-num tnum">{formatMs(peer.rtt_ms)}</td>
+                        <td class="col-num tnum">{formatMbps(peer.upload_mbps)}</td>
+                        <td class="col-num tnum">{formatMb(peer.ram_free_mb)}</td>
+                        <td class="col-num tnum">{formatMb(peer.disk_free_mb)}</td>
+                        <td>
+                          <StatusBadge
+                            tone={
+                              peer.standby_mode === "hot_paper"
+                                ? "ok"
+                                : peer.standby_mode === "warm"
+                                  ? "info"
+                                  : "neutral"
+                            }
                           >
-                            {t("handOffToPeer")}
-                          </button>
-                        ) : (
-                          <span class="text-muted">-</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                            {modeKey ? t(modeKey) : peer.standby_mode}
+                          </StatusBadge>
+                        </td>
+                        <td>
+                          {peer.is_active ? (
+                            <StatusBadge tone="ok" dot>
+                              {t("statusActive")}
+                            </StatusBadge>
+                          ) : peer.cooldown_remaining_seconds > 0 ? (
+                            <StatusBadge tone="warn">
+                              {t("statusCooldown")} ({Math.ceil(peer.cooldown_remaining_seconds)}s)
+                            </StatusBadge>
+                          ) : peer.eligible ? (
+                            <StatusBadge tone="accent">{t("statusReady")}</StatusBadge>
+                          ) : (
+                            <StatusBadge tone="neutral">
+                              {peer.reason || t("statusIneligible")}
+                            </StatusBadge>
+                          )}
+                        </td>
+                        <td class="col-num">
+                          {!peer.is_active ? (
+                            <button
+                              type="button"
+                              class="btn btn-secondary btn-sm"
+                              disabled={!peer.eligible || !session?.is_locked || inProgress}
+                              onClick={() => {
+                                setHandoffReason("");
+                                setHandoffTarget(peer.host_id);
+                              }}
+                            >
+                              {t("handOffToPeer")}
+                            </button>
+                          ) : (
+                            <span class="text-muted">-</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div class="legend-row">
+              <span class="legend-item">
+                <span class="legend-swatch swatch-fresh" />
+                {t("legendFresh")}
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch swatch-rtt" />
+                {t("legendRtt")}
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch swatch-up" />
+                {t("legendUp")}
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch swatch-ram" />
+                {t("legendRam")}
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch swatch-stab" />
+                {t("legendStab")}
+              </span>
+            </div>
+          </>
         )}
       </section>
 
-      {/* Gate Proxy & Tunnel Slot status */}
+      {/* Game Proxy & Tunnel Slot status */}
       <div class="split-even">
         <section class="panel">
           <div class="panel-head">
@@ -422,9 +485,21 @@ export function FailoverView({ refreshTick }: { refreshTick: number }) {
         <section class="panel">
           <div class="panel-head">
             <h2 class="panel-title">{t("tunnelCardTitle")}</h2>
-            <StatusBadge tone="info">
-              {data?.tunnel.provider || "none"}
-            </StatusBadge>
+            <div class="toolbar-group">
+              {data?.tunnel.hostname ? (
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  onClick={() => void copyHostname()}
+                >
+                  <IconCopy size={12} />
+                  <span>{t("copy")}</span>
+                </button>
+              ) : null}
+              <StatusBadge tone="info">
+                {data?.tunnel.provider || "none"}
+              </StatusBadge>
+            </div>
           </div>
           <div class="panel-body">
             <dl class="kv-grid">

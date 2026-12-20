@@ -304,3 +304,32 @@ export const IconMove = (p: IconProps) => (
     <path d="M5 12h14M14 7l5 5-5 5" />
   </Svg>
 );
+
+export const IconChevronUp = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M18 15l-6-6-6 6" />
+  </Svg>
+);
+
+export const IconServer = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="3" y="4" width="18" height="6.5" rx="1.5" />
+    <rect x="3" y="13.5" width="18" height="6.5" rx="1.5" />
+    <path d="M7 7.25h.01M7 16.75h.01" />
+  </Svg>
+);
+
+export const IconHardDrive = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M22 12H2" />
+    <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+    <path d="M6 16h.01M10 16h.01" />
+  </Svg>
+);
+
+export const IconActivity = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M22 12h-4l-3 8-6-16-3 8H2" />
+  </Svg>
+);
+

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { ApiError, api } from "../api/client";
 import type {
   BannedIpEntry,
@@ -14,7 +14,7 @@ import { IconAlert, IconPlus, IconRefresh, IconTrash } from "../components/Icons
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
-import { formatMs } from "../lib/format";
+import { formatDateTime, formatMs } from "../lib/format";
 import { useI18n, type I18nKey } from "../lib/i18n";
 import { isPlausibleIpOrCidr } from "../lib/validators";
 
@@ -38,10 +38,10 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
 
   const [activeList, setActiveList] = useState<PlayerListName>("whitelist");
   const [entries, setEntries] = useState<PlayerListEntry[]>([]);
+  const [listFilter, setListFilter] = useState("");
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
-  // Add form inputs
   const [nameInput, setNameInput] = useState("");
   const [uuidInput, setUuidInput] = useState("");
   const [opLevel, setOpLevel] = useState(4);
@@ -89,9 +89,30 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
   useEffect(() => {
     const ac = new AbortController();
     setFormError(null);
+    setListFilter("");
     void loadList(activeList, ac.signal);
     return () => ac.abort();
   }, [activeList, loadList, refreshTick]);
+
+  const filteredEntries = useMemo(() => {
+    const q = listFilter.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter((row) => {
+      if ("ip" in row) {
+        return (
+          row.ip.toLowerCase().includes(q) ||
+          (row.reason ?? "").toLowerCase().includes(q) ||
+          (row.source ?? "").toLowerCase().includes(q)
+        );
+      }
+      const reason = "reason" in row ? (row.reason ?? "") : "";
+      return (
+        row.name.toLowerCase().includes(q) ||
+        row.uuid.toLowerCase().includes(q) ||
+        reason.toLowerCase().includes(q)
+      );
+    });
+  }, [entries, listFilter]);
 
   const handleLimbo = async (player: LivePlayer) => {
     setLiveBusy(true);
@@ -146,7 +167,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
     } else {
       const name = nameInput.trim();
       if (!name) {
-        setFormError(`${t("playerName")}: required.`);
+        setFormError(t("playerNameRequired"));
         return;
       }
       const uuid = uuidInput.trim() || undefined;
@@ -193,6 +214,11 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
     }
   };
 
+  const formatExpires = (raw: string | null | undefined): string => {
+    if (!raw || raw.toLowerCase() === "forever") return t("expiresForever");
+    return raw;
+  };
+
   return (
     <div class="view-stage">
       <header class="page-header">
@@ -216,7 +242,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
         </div>
       </header>
 
-      {/* Live Gate proxy players */}
+      {/* Live Game Proxy players */}
       <section class="panel">
         <div class="panel-head">
           <div class="row-wrap">
@@ -226,9 +252,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                 tone={!live.proxy_enabled ? "neutral" : live.proxy_healthy ? "ok" : "warn"}
                 dot
               >
-                {!live.proxy_enabled
-                  ? t("proxyDisabled")
-                  : `${live.players.length}`}
+                {!live.proxy_enabled ? t("proxyDisabled") : String(live.players.length)}
               </StatusBadge>
             ) : null}
           </div>
@@ -327,7 +351,10 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
               }
               onClick={() => setActiveList(tab.id)}
             >
-              {t(tab.labelKey)}
+              <span>{t(tab.labelKey)}</span>
+              {activeList === tab.id ? (
+                <span class="nav-badge">{entries.length}</span>
+              ) : null}
             </button>
           ))}
         </div>
@@ -384,6 +411,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                     id="pl-name-input"
                     type="text"
                     class="input input-sm"
+                    placeholder={t("playerNamePlaceholder")}
                     value={nameInput}
                     onInput={(e) => setNameInput((e.target as HTMLInputElement).value)}
                   />
@@ -396,6 +424,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                     id="pl-uuid-input"
                     type="text"
                     class="input input-sm mono"
+                    placeholder={t("uuidPlaceholder")}
                     value={uuidInput}
                     onInput={(e) => setUuidInput((e.target as HTMLInputElement).value)}
                   />
@@ -484,6 +513,21 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
           ) : null}
         </form>
 
+        {entries.length > 0 ? (
+          <div class="toolbar">
+            <span class="field-hint tnum">
+              {filteredEntries.length} / {entries.length}
+            </span>
+            <input
+              type="search"
+              class="input input-sm search-input-w"
+              placeholder={t("filterListPlaceholder")}
+              value={listFilter}
+              onInput={(e) => setListFilter((e.target as HTMLInputElement).value)}
+            />
+          </div>
+        ) : null}
+
         {listError ? (
           <div class="panel-body-tight">
             <div class="banner banner-danger" role="alert">
@@ -493,10 +537,14 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
               </span>
             </div>
           </div>
-        ) : entries.length === 0 ? (
+        ) : filteredEntries.length === 0 ? (
           <div class="empty-state">
             <p class="empty-desc">
-              {listLoading ? t("loading") : t("noEntriesDesc")}
+              {listLoading
+                ? t("loading")
+                : entries.length > 0
+                  ? t("noResults")
+                  : t("noEntriesDesc")}
             </p>
           </div>
         ) : (
@@ -522,6 +570,8 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                     <th>{t("colPlayer")}</th>
                     <th>{t("colUuid")}</th>
                     <th>{t("reason")}</th>
+                    <th>{t("colSource")}</th>
+                    <th>{t("colCreated")}</th>
                     <th>{t("expires")}</th>
                     <th class="col-num">{t("colAction")}</th>
                   </tr>
@@ -529,6 +579,8 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                   <tr>
                     <th>{t("ipOrCidr")}</th>
                     <th>{t("reason")}</th>
+                    <th>{t("colSource")}</th>
+                    <th>{t("colCreated")}</th>
                     <th>{t("expires")}</th>
                     <th class="col-num">{t("colAction")}</th>
                   </tr>
@@ -536,7 +588,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
               </thead>
               <tbody>
                 {activeList === "whitelist"
-                  ? (entries as WhitelistEntry[]).map((row) => (
+                  ? (filteredEntries as WhitelistEntry[]).map((row) => (
                       <tr key={row.uuid || row.name}>
                         <td>{row.name}</td>
                         <td class="mono text-muted">{row.uuid}</td>
@@ -553,7 +605,7 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                       </tr>
                     ))
                   : activeList === "ops"
-                    ? (entries as OpEntry[]).map((row) => (
+                    ? (filteredEntries as OpEntry[]).map((row) => (
                         <tr key={row.uuid || row.name}>
                           <td>{row.name}</td>
                           <td class="mono text-muted">{row.uuid}</td>
@@ -572,12 +624,18 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                         </tr>
                       ))
                     : activeList === "banned-players"
-                      ? (entries as BannedPlayerEntry[]).map((row) => (
+                      ? (filteredEntries as BannedPlayerEntry[]).map((row) => (
                           <tr key={row.uuid || row.name}>
                             <td>{row.name}</td>
                             <td class="mono text-muted">{row.uuid}</td>
                             <td class="text-secondary">{row.reason || "-"}</td>
-                            <td class="mono text-muted">{row.expires || "forever"}</td>
+                            <td class="text-muted">{row.source || "-"}</td>
+                            <td class="tnum text-muted nowrap">
+                              {formatDateTime(row.created)}
+                            </td>
+                            <td class="text-muted nowrap">
+                              {formatExpires(row.expires)}
+                            </td>
                             <td class="col-num">
                               <button
                                 type="button"
@@ -590,11 +648,17 @@ export function PlayersView({ refreshTick }: { refreshTick: number }) {
                             </td>
                           </tr>
                         ))
-                      : (entries as BannedIpEntry[]).map((row) => (
+                      : (filteredEntries as BannedIpEntry[]).map((row) => (
                           <tr key={row.ip}>
                             <td class="mono">{row.ip}</td>
                             <td class="text-secondary">{row.reason || "-"}</td>
-                            <td class="mono text-muted">{row.expires || "forever"}</td>
+                            <td class="text-muted">{row.source || "-"}</td>
+                            <td class="tnum text-muted nowrap">
+                              {formatDateTime(row.created)}
+                            </td>
+                            <td class="text-muted nowrap">
+                              {formatExpires(row.expires)}
+                            </td>
                             <td class="col-num">
                               <button
                                 type="button"

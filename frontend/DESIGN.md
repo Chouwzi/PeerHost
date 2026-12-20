@@ -121,3 +121,22 @@ Reviewing Pass 1 against common AI-generated dashboard tells from `SKILL.md`:
 
 6. **Eliminated emojis and decorative iconography:**
    - *Revision:* All icons live in a single curated monochrome inline SVG module (`src/components/Icons.tsx`, `24x24` viewBox, `1.5px` stroke, `currentColor`). An automated check in `scripts/verify-design.mjs` enforces `0` Unicode emojis across all source files.
+
+---
+
+## Pass 3 — Apple HIG Review & Operator Dashboard Refinements
+
+Audited against `.agents/skills/apple-design/` (`design-principles.md`, `accessibility.md`, `layout.md`, `typography.md`, `color.md`, `writing.md`, `charting-data.md`, `charts.md`, `sidebars.md`, `lists-and-tables.md`, `feedback.md`):
+
+1. **Sidebar hierarchy & integrated passive status (`sidebars.md`, `feedback.md`):**
+   - Grouped the 8 routes into 3 clear 2-level sections (`Operations`, `World`, `System`), elevated live Active Host + SSE status to a top sidebar status pill, and added passive count/alert badges on navigation items (online players, active/aborted handoff, reclaimable orphan blobs, console errors).
+2. **Interactive HIG-compliant pure-SVG charts (`charting-data.md`, `charts.md`):**
+   - Added `ResourceTrendChart` on Overview (fixed 0%/50%/100% Y-axis gridlines, distinct solid/dashed/dotted series strokes so color is never the sole carrier, full-plot pointer and Left/Right keyboard scrubbing, live Current/Avg/Peak readout).
+   - Added `StorageBreakdownBar` + `Access & proxy` panel on Overview (World files, Snapshot blobs, Reclaimable orphans with direct cleanup action, copyable public Game address, Proxy/Limbo/Tunnel health, Coordinator uptime, Lease remaining countdown, and active Handoff banner).
+   - Added `SnapshotTransferChart` on Snapshots comparing uploaded delta bytes vs full raw world size across the latest 20 revisions, plus kind/search filters.
+   - Added 1px visual separation gaps (`charts.md`) and numeric score tooltips on `ScoreBreakdownBar`, plus area fills and endpoint markers on `Sparkline`.
+3. **Complete operator telemetry & table ergonomics (`lists-and-tables.md`, `feedback.md`):**
+   - Exposed `Upload Mbps`, `Free RAM`, and `Free Disk` peer hardware columns on Standby leaderboards, localized `Standby mode` badges, added sort direction icons (`aria-sort`) and unsaved-changes close confirmation on Files, added search filter + `Source`/`Created` columns on Players, exposed `AuditEntry.detail` + search on Audit log, and added progressive disclosure for the sample `.env` snippet on Settings.
+4. **Canonical EN/VI terminology & accessibility floor (`writing.md`, `accessibility.md`):**
+   - Aligned Vietnamese terms with `GLOSSARY.md` and `README.vi.md`, shortened verbose subtitles, localized SSE event labels, file sync policies, snapshot kinds, audit results, and read-only `.env` descriptions, raised compact mobile hit targets to 40-44px, and extended warning/error toast duration to 8s.
+

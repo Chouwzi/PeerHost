@@ -8,7 +8,9 @@ import {
 import type { FileEntry, FileListResponse, TextFileFormat } from "../api/types";
 import {
   IconAlert,
+  IconChevronDown,
   IconChevronRight,
+  IconChevronUp,
   IconClose,
   IconDownload,
   IconEdit,
@@ -25,7 +27,7 @@ import {
 import { Drawer, Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
-import { formatBytes, formatDateTime } from "../lib/format";
+import { formatBytes, formatDateTime, policyLabelKey } from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { validateEditorText } from "../lib/validators";
 
@@ -110,6 +112,7 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
 
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [editorLoading, setEditorLoading] = useState(false);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -607,22 +610,25 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
           </div>
         ) : null}
 
-        {quotaPct !== null && data ? (
+        {data ? (
           <div class="quota-meter-row">
             <div class="quota-meter-head">
               <span>{t("worldQuota")}</span>
               <span class="tnum">
-                {formatBytes(data.world_bytes)} / {formatBytes(data.max_world_bytes)} (
+                {formatBytes(data.world_bytes)}
+                {data.max_world_bytes ? ` / ${formatBytes(data.max_world_bytes)}` : ""} (
                 {data.world_files}
                 {data.max_world_files ? ` / ${data.max_world_files}` : ""}{" "}
                 {t("filesUnit")})
               </span>
             </div>
-            <progress
-              class={`progress ${quotaPct >= 90 ? "progress-danger" : quotaPct >= 75 ? "progress-warn" : "progress-ok"}`}
-              value={data.world_bytes}
-              max={data.max_world_bytes ?? 1}
-            />
+            {quotaPct !== null ? (
+              <progress
+                class={`progress ${quotaPct >= 90 ? "progress-danger" : quotaPct >= 75 ? "progress-warn" : "progress-ok"}`}
+                value={data.world_bytes}
+                max={data.max_world_bytes ?? 1}
+              />
+            ) : null}
           </div>
         ) : null}
 
@@ -751,36 +757,84 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
                     <input
                       type="checkbox"
                       class="checkbox"
-                      aria-label="Select all"
+                      aria-label={t("selectAll")}
                       checked={allSelected}
                       onChange={toggleSelectAll}
                     />
                   </th>
-                  <th>
+                  <th
+                    aria-sort={
+                      sortKey === "name"
+                        ? sortAsc
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
                     <button
                       type="button"
-                      class="sort-btn"
+                      class={sortKey === "name" ? "sort-btn sort-btn-active" : "sort-btn"}
                       onClick={() => toggleSort("name")}
                     >
-                      {t("colName")}
+                      <span>{t("colName")}</span>
+                      {sortKey === "name" ? (
+                        sortAsc ? (
+                          <IconChevronUp size={12} />
+                        ) : (
+                          <IconChevronDown size={12} />
+                        )
+                      ) : null}
                     </button>
                   </th>
-                  <th class="col-num">
+                  <th
+                    class="col-num"
+                    aria-sort={
+                      sortKey === "size"
+                        ? sortAsc
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
                     <button
                       type="button"
-                      class="sort-btn"
+                      class={sortKey === "size" ? "sort-btn sort-btn-active" : "sort-btn"}
                       onClick={() => toggleSort("size")}
                     >
-                      {t("colSize")}
+                      <span>{t("colSize")}</span>
+                      {sortKey === "size" ? (
+                        sortAsc ? (
+                          <IconChevronUp size={12} />
+                        ) : (
+                          <IconChevronDown size={12} />
+                        )
+                      ) : null}
                     </button>
                   </th>
-                  <th>
+                  <th
+                    aria-sort={
+                      sortKey === "modified"
+                        ? sortAsc
+                          ? "ascending"
+                          : "descending"
+                        : "none"
+                    }
+                  >
                     <button
                       type="button"
-                      class="sort-btn"
+                      class={
+                        sortKey === "modified" ? "sort-btn sort-btn-active" : "sort-btn"
+                      }
                       onClick={() => toggleSort("modified")}
                     >
-                      {t("colModified")}
+                      <span>{t("colModified")}</span>
+                      {sortKey === "modified" ? (
+                        sortAsc ? (
+                          <IconChevronUp size={12} />
+                        ) : (
+                          <IconChevronDown size={12} />
+                        )
+                      ) : null}
                     </button>
                   </th>
                   <th>{t("colPolicy")}</th>
@@ -790,6 +844,7 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
               <tbody>
                 {entries.map((entry) => {
                   const checked = selected.has(entry.path);
+                  const polKey = policyLabelKey(entry.policy);
                   return (
                     <tr
                       key={entry.path}
@@ -839,7 +894,7 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
                       </td>
                       <td>
                         <StatusBadge tone={policyTone(entry.policy)}>
-                          {entry.policy}
+                          {polKey ? t(polKey) : entry.policy}
                         </StatusBadge>
                       </td>
                       <td class="col-num">
@@ -920,6 +975,10 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
         subtitle={editor ? editor.format : undefined}
         onClose={() => {
           if (editor?.saving) return;
+          if (editorDirty) {
+            setConfirmDiscardOpen(true);
+            return;
+          }
           setEditor(null);
         }}
         headerActions={
@@ -951,7 +1010,13 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
                 type="button"
                 class="btn btn-secondary"
                 disabled={editor.saving}
-                onClick={() => setEditor(null)}
+                onClick={() => {
+                  if (editorDirty) {
+                    setConfirmDiscardOpen(true);
+                    return;
+                  }
+                  setEditor(null);
+                }}
               >
                 {t("close")}
               </button>
@@ -1013,6 +1078,36 @@ export function FilesView({ refreshTick }: { refreshTick: number }) {
           </div>
         ) : null}
       </Drawer>
+
+      {/* Unsaved editor changes confirmation */}
+      <Modal
+        open={confirmDiscardOpen}
+        title={t("unsavedChanges")}
+        onClose={() => setConfirmDiscardOpen(false)}
+        footer={
+          <>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onClick={() => setConfirmDiscardOpen(false)}
+            >
+              {t("keepEditing")}
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger"
+              onClick={() => {
+                setConfirmDiscardOpen(false);
+                setEditor(null);
+              }}
+            >
+              {t("discardChanges")}
+            </button>
+          </>
+        }
+      >
+        <p>{t("unsavedCloseConfirm")}</p>
+      </Modal>
 
       {/* New folder modal */}
       <Modal

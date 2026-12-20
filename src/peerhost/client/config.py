@@ -27,6 +27,8 @@ DEFAULT_MAX_DOWNLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 DEFAULT_MAX_MANIFEST_ENTRIES: int = 100_000
 DEFAULT_MAX_MANIFEST_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_UPLOAD_BATCH_TARGET_BYTES: int = 32 * 1024 * 1024  # 32 MiB
+DEFAULT_MAX_COLD_ARCHIVE_BYTES: int = 64 * 1024 * 1024 * 1024  # 64 GiB
+DEFAULT_SYNC_RAM_BUDGET_BYTES: int = 64 * 1024 * 1024  # 64 MiB
 
 TunnelProvider = Literal["cloudflared", "rathole", "frp", "none"]
 StandbyMode = Literal["off", "warm", "hot_paper"]
@@ -356,6 +358,29 @@ class ClientSettings(BaseSettings):
         description="Protected void dummy world name kept loaded during hot_paper standby.",
     )
 
+    # --- v3.1 World Scaling & Storage Optimization ---
+    canonical_nbt_compression: bool = Field(
+        default=False,
+        description=(
+            "Opt-in client-side canonical NBT (codec=1) chunk upload compression for "
+            "Zstd-packed storage and cross-encoder deduplication."
+        ),
+    )
+    max_cold_archive_bytes: int = Field(
+        default=DEFAULT_MAX_COLD_ARCHIVE_BYTES,
+        ge=1,
+        description=(
+            "Maximum cold-clone archive size in bytes before falling back to bounded blob sync."
+        ),
+    )
+    sync_ram_budget_bytes: int = Field(
+        default=DEFAULT_SYNC_RAM_BUDGET_BYTES,
+        ge=1024,
+        description=(
+            "Target per-wave RAM budget in bytes for bounded streaming snapshot synchronization."
+        ),
+    )
+
     @field_validator("host_id", mode="before")
     @classmethod
     def _normalize_host_id(cls, value: Any) -> str:
@@ -593,9 +618,11 @@ class ClientSettings(BaseSettings):
 
 
 __all__ = [
+    "DEFAULT_MAX_COLD_ARCHIVE_BYTES",
     "DEFAULT_MAX_DOWNLOAD_BYTES",
     "DEFAULT_MAX_MANIFEST_BYTES",
     "DEFAULT_MAX_MANIFEST_ENTRIES",
+    "DEFAULT_SYNC_RAM_BUDGET_BYTES",
     "DEFAULT_UPLOAD_BATCH_TARGET_BYTES",
     "ClientSettings",
     "StandbyMode",

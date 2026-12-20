@@ -199,6 +199,8 @@ class ClientApp:
                 allow_world_cloudflared=settings.allow_world_cloudflared,
                 max_download_bytes=settings.max_download_bytes,
                 max_manifest_entries=settings.max_manifest_entries,
+                max_cold_archive_bytes=settings.max_cold_archive_bytes,
+                sync_ram_budget_bytes=settings.sync_ram_budget_bytes,
                 epoch_provider=self._get_active_epoch,
                 on_epoch_stale=self._on_sync_epoch_stale,
                 logger=self._ui.get_logger("peerhost.client.sync"),
@@ -227,8 +229,10 @@ class ClientApp:
         self._last_synced_rev: int = 0
         self._last_sse_event_id: str | None = None
         self._failover_rank: PeerRankRole | int | None = None
+        self._sync_lease: bool = True
         self._snapshots_unsupported: bool = False
         self._sse_unsupported: bool = False
+        self._sse_connected: bool = False
         self._handoff_cooldown_until: float = 0.0
         self._handoff_flushed: bool = False
         self._handoff_promoted_active: bool = False
@@ -349,6 +353,8 @@ class ClientApp:
             rcon_password=self._settings.rcon_password,
             snapshot_disk_margin_mb=self._settings.snapshot_disk_margin_mb,
             upload_batch_target_bytes=self._settings.upload_batch_target_bytes,
+            canonical_nbt_compression=self._settings.canonical_nbt_compression,
+            snapshot_meta_provider=self._sync_engine.get_snapshot_meta,
             base_rev=self._last_synced_rev,
             logger=self._ui.get_logger("peerhost.client.snapshot"),
         )
@@ -614,6 +620,11 @@ class ClientApp:
         """Whether a working Java runtime was detected during environment initialization."""
         return self._java_ready
 
+    @property
+    def sync_lease(self) -> bool:
+        """Whether Coordinator granted this standby peer a periodic background sync lease."""
+        return self._sync_lease
+
     def should_claim_host(self) -> bool:
         """Return ``True`` when opted in and not yielding after a coordinated handoff."""
         if not self._settings.opt_in_host:
@@ -621,6 +632,20 @@ class ClientApp:
         if self._pending_promote_payload is not None:
             return True
         return time.monotonic() >= self._handoff_cooldown_until
+
+    def should_sync_in_participant(self) -> bool:
+        """Return ``True`` when this Participant should run periodic background sync."""
+        return self._sync_lease
+
+    def should_suppress_participant_poll(self) -> bool:
+        """Suppress 2s HTTP session-status polls when ``sync_lease=False`` and WS+SSE healthy."""
+        return (
+            not self._sync_lease
+            and self._ws_client is not None
+            and self._ws_client.is_connected
+            and self._sse_connected
+            and not self._sse_unsupported
+        )
 
     async def on_state_transition(
         self,
@@ -737,7 +762,7 @@ class ClientApp:
             return None
 
     async def sync_world(self) -> SyncReport:
-        """Download World updates using v3 delta snapshots when available, else v2 manifest."""
+        """Download World updates using v3 delta snapshots (+ static files) or v2 manifest."""
         async with self._sync_lock:
             config = await self._refresh_world_config(force=False)
             mirror = bool(config.mirror_sync) if config is not None else False
@@ -758,6 +783,25 @@ class ClientApp:
                             self._snapshot_manager.seed_from_snapshot(detail)
                         if self._ws_client is not None:
                             self._ws_client.update_state(last_synced_rev=self._last_synced_rev)
+                    if not getattr(self._sync_engine, "last_sync_used_v2_fallback", False):
+                        static_fn = getattr(
+                            self._sync_engine, "sync_static_files_from_server", None
+                        )
+                        if callable(static_fn):
+                            try:
+                                static_report = await static_fn(config=config)
+                            except CoordinatorError as exc:
+                                self._log.warning("[Sync] Static file sync failed: %s", exc)
+                                report.failed.append("<static-sync>")
+                                report.success = False
+                            else:
+                                report.downloaded += static_report.downloaded
+                                report.skipped += static_report.skipped
+                                report.bytes_transferred += static_report.bytes_transferred
+                                report.total_candidates += static_report.total_candidates
+                                report.manifest_hashes.update(static_report.manifest_hashes)
+                                report.failed.extend(static_report.failed)
+                                report.success = report.success and static_report.success
                     return report
                 return await self._sync_engine.sync_from_server(config, mirror=mirror)
             except CoordinatorError as exc:
@@ -1187,6 +1231,7 @@ class ClientApp:
     async def stop_sse_listener(self) -> None:
         """Stop the background SSE event listener cleanly."""
         self._sse_stop_event.set()
+        self._sse_connected = False
         task = self._sse_task
         self._sse_task = None
         if task is not None and task is not asyncio.current_task():
@@ -1251,7 +1296,11 @@ class ClientApp:
                 if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
                 else None
             )
-            if not self._hosting_started and (rev_val is None or rev_val > self._last_synced_rev):
+            if (
+                not self._hosting_started
+                and self._sync_lease
+                and (rev_val is None or rev_val > self._last_synced_rev)
+            ):
                 self.trigger_wakeup("snapshot_committed")
             return
 
@@ -1278,6 +1327,8 @@ class ClientApp:
                         self._failover_rank = role
                     elif isinstance(rank, int) and not isinstance(rank, bool) and rank >= 1:
                         self._failover_rank = rank
+                    raw_lease = entry.get("sync_lease")
+                    self._sync_lease = raw_lease if isinstance(raw_lease, bool) else True
                     break
             self._sync_ws_state()
             if self._failover_rank in ("standby", 2) and not self._hosting_started:
@@ -1302,6 +1353,7 @@ class ClientApp:
                         last_event_id=self._last_sse_event_id,
                         token=self._active_token,
                     ):
+                        self._sse_connected = True
                         delay = self._sse_reconnect_base
                         if self._stop_requested.is_set() or self._sse_stop_event.is_set():
                             return
@@ -1327,6 +1379,8 @@ class ClientApp:
                         type(exc).__name__,
                         delay,
                     )
+                finally:
+                    self._sse_connected = False
 
                 if self._stop_requested.is_set() or self._sse_stop_event.is_set():
                     return
@@ -1337,6 +1391,8 @@ class ClientApp:
                     delay = min(self._sse_reconnect_max, delay * 2.0)
         except asyncio.CancelledError:
             raise
+        finally:
+            self._sse_connected = False
 
     # --- WebSocket control callbacks & graceful handoff FSM ---
 
@@ -1389,6 +1445,7 @@ class ClientApp:
     async def _on_ws_prepare_standby(self, payload: dict[str, Any]) -> None:
         del payload
         self._failover_rank = "standby"
+        self._sync_lease = True
         self._sync_ws_state()
         if not self._hosting_started:
             self.trigger_wakeup("snapshot_committed")
@@ -1525,6 +1582,7 @@ class ClientApp:
             return
 
         self._failover_rank = "standby"
+        self._sync_lease = True
         self._handoff_cooldown_until = 0.0
         self._pending_promote_payload = dict(payload)
         raw_slot_port = payload.get("slot_port")
@@ -1716,40 +1774,47 @@ class ClientApp:
             self._log.error("[Client] Cannot start hosting services without world config.")
             return False
 
-        try:
-            scan_report = await self._sync_engine.scan_and_upload(
-                token,
-                known_hashes=known_server_hashes,
-                expected_epoch=self._get_active_epoch(),
-                phase_name="Initial Upload",
-            )
-            if not scan_report.success:
-                self._log.warning(
-                    "[Sync] Initial upload finished with %d failed file(s).",
-                    len(scan_report.failed),
+        if not self._should_use_delta_snapshots():
+            try:
+                scan_report = await self._sync_engine.scan_and_upload(
+                    token,
+                    known_hashes=known_server_hashes,
+                    expected_epoch=self._get_active_epoch(),
+                    phase_name="Initial Upload",
                 )
-        except UnauthorizedError:
-            self._signal_hosting_lost(
-                "initial upload unauthorized (401)",
+                if not scan_report.success:
+                    self._log.warning(
+                        "[Sync] Initial upload finished with %d failed file(s).",
+                        len(scan_report.failed),
+                    )
+            except UnauthorizedError:
+                self._signal_hosting_lost(
+                    "initial upload unauthorized (401)",
+                    offline_mode=True,
+                    skip_session_release=True,
+                )
+                return False
+            except EpochStaleError as exc:
+                self._on_sync_epoch_stale(exc)
+                return False
+
+        watch_kwargs: dict[str, Any] = {
+            "on_session_lost": lambda: self._signal_hosting_lost(
+                "watcher upload unauthorized (401)",
                 offline_mode=True,
                 skip_session_release=True,
-            )
-            return False
-        except EpochStaleError as exc:
-            self._on_sync_epoch_stale(exc)
-            return False
+            ),
+            "on_epoch_stale": self._on_sync_epoch_stale,
+        }
+        if _supports_kwarg(self._sync_engine.watch_and_sync, "revert_only"):
+            watch_kwargs["revert_only"] = self._should_use_delta_snapshots
 
         self._watch_stop_event = asyncio.Event()
         self._watch_task = asyncio.create_task(
             self._sync_engine.watch_and_sync(
                 token,
                 self._watch_stop_event,
-                on_session_lost=lambda: self._signal_hosting_lost(
-                    "watcher upload unauthorized (401)",
-                    offline_mode=True,
-                    skip_session_release=True,
-                ),
-                on_epoch_stale=self._on_sync_epoch_stale,
+                **watch_kwargs,
             ),
             name="peerhost-sync-watch",
         )

@@ -40,7 +40,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 
@@ -55,6 +55,11 @@ from peerhost.client.api_client import (
 )
 from peerhost.client.game_server import GameServerManager
 from peerhost.shared.anvil import (
+    BLOB_CODEC_CANONICAL_NBT,
+    BLOB_CODEC_RAW,
+    COMPRESSION_ZLIB,
+    FIXED_64K_BLOCK_BYTES,
+    FIXED_BLOCK_BYTES,
     FIXED_CHUNK_THRESHOLD_BYTES,
     AnvilFormatError,
     inspect_mca_header,
@@ -67,9 +72,16 @@ from peerhost.shared.files import (
     EMPTY_BLAKE3,
     atomic_write_bytes,
     blake3_bytes,
+    blake3_file,
     validate_blake3_hex,
 )
-from peerhost.shared.paths import PathTraversalError, normalize_rel_path
+from peerhost.shared.nbt_codec import MAX_RAW_NBT_BYTES, NbtCodecError, decode_anvil_chunk_nbt
+from peerhost.shared.paths import (
+    PathTraversalError,
+    has_symlink_component,
+    normalize_rel_path,
+    resolve_within,
+)
 from peerhost.shared.policy import SyncPolicy
 from peerhost.shared.protocol import (
     MAX_BLOBS_MISSING_REQUEST,
@@ -257,27 +269,81 @@ def _spec_blob_hashes(spec: SnapshotFileSpec) -> set[str]:
     return hashes
 
 
-def _chunks_equal(a: list[SnapshotChunkSpec], b: list[SnapshotChunkSpec]) -> bool:
-    if len(a) != len(b):
+def _chunk_semantically_equal(x: SnapshotChunkSpec, y: SnapshotChunkSpec) -> bool:
+    if x.slot_idx != y.slot_idx or x.codec != y.codec:
         return False
-    return all(
-        x.slot_idx == y.slot_idx
-        and x.compression_type == y.compression_type
+    if x.codec == BLOB_CODEC_CANONICAL_NBT:
+        return (
+            x.timestamp_sec == y.timestamp_sec
+            and x.raw_size == y.raw_size
+            and x.blob_hash == y.blob_hash
+        )
+    return (
+        x.compression_type == y.compression_type
         and x.timestamp_sec == y.timestamp_sec
         and x.payload_size == y.payload_size
+        and x.raw_size == y.raw_size
         and x.blob_hash == y.blob_hash
-        for x, y in zip(a, b, strict=True)
     )
 
 
+def _chunks_equal(a: list[SnapshotChunkSpec], b: list[SnapshotChunkSpec]) -> bool:
+    if len(a) != len(b):
+        return False
+    return all(_chunk_semantically_equal(x, y) for x, y in zip(a, b, strict=True))
+
+
 def _specs_semantically_equal(a: SnapshotFileSpec, b: SnapshotFileSpec) -> bool:
+    if a.mode != b.mode:
+        return False
+    if a.mode == "anvil_mca" and (
+        any(c.codec == BLOB_CODEC_CANONICAL_NBT for c in a.chunks)
+        or any(c.codec == BLOB_CODEC_CANONICAL_NBT for c in b.chunks)
+    ):
+        return a.blob_hash == b.blob_hash and _chunks_equal(a.chunks, b.chunks)
     return (
-        a.mode == b.mode
-        and a.size_bytes == b.size_bytes
+        a.size_bytes == b.size_bytes
         and a.blake3_hex == b.blake3_hex
         and a.blob_hash == b.blob_hash
         and _chunks_equal(a.chunks, b.chunks)
     )
+
+
+def compute_logical_spec_digest(spec: SnapshotFileSpec) -> str:
+    """Compute a deterministic BLAKE3 digest of a snapshot file's logical content.
+
+    For ``anvil_mca`` files containing ``codec=1`` canonical NBT chunks, hashes the
+    canonical raw NBT digests and sizes rather than encoder-dependent ZLIB byte sizes
+    so cross-encoder (``isal`` vs stdlib, ZLIB level 1 vs 6 vs 9) restores match
+    without re-sync thrash.
+    """
+    if spec.mode == "anvil_empty":
+        return blake3_bytes(b"anvil_empty")
+    if spec.mode == "whole":
+        target_h = spec.blob_hash or spec.blake3_hex
+        return blake3_bytes(f"whole:{spec.size_bytes}:{target_h}".encode("ascii"))
+    if spec.mode in ("fixed_4k", "fixed_64k"):
+        parts = [f"{spec.mode}:{spec.size_bytes}:{spec.blake3_hex}"]
+        for chunk in sorted(spec.chunks, key=lambda c: c.slot_idx):
+            parts.append(f"{chunk.slot_idx}:{chunk.payload_size}:{chunk.blob_hash}")
+        return blake3_bytes("|".join(parts).encode("ascii"))
+    if spec.mode == "anvil_mca":
+        parts = ["anvil_mca"]
+        if not spec.chunks:
+            parts.append(f"empty:{spec.size_bytes}:{spec.blake3_hex}")
+        else:
+            for chunk in sorted(spec.chunks, key=lambda c: c.slot_idx):
+                if chunk.codec == BLOB_CODEC_CANONICAL_NBT:
+                    parts.append(
+                        f"{chunk.slot_idx}:{chunk.timestamp_sec}:1:{chunk.raw_size}:{chunk.blob_hash}"
+                    )
+                else:
+                    parts.append(
+                        f"{chunk.slot_idx}:{chunk.compression_type}:{chunk.timestamp_sec}:0:"
+                        f"{chunk.payload_size}:{chunk.blob_hash}"
+                    )
+        return blake3_bytes("|".join(parts).encode("ascii"))
+    return blake3_bytes(f"{spec.mode}:{spec.size_bytes}:{spec.blake3_hex}".encode("ascii"))
 
 
 def _remove_dir_quietly(path: Path) -> None:
@@ -304,6 +370,8 @@ class SnapshotManager:
         rcon_client: AsyncRconClient | None = None,
         snapshot_disk_margin_mb: int = DEFAULT_DISK_MARGIN_MB,
         upload_batch_target_bytes: int = DEFAULT_UPLOAD_BATCH_TARGET_BYTES,
+        canonical_nbt_compression: bool = False,
+        snapshot_meta_provider: Callable[[str], Any] | None = None,
         flush_timeout: float = 30.0,
         base_rev: int = 0,
         probe_fn: Callable[[], Awaitable[Any]] | None = None,
@@ -355,6 +423,8 @@ class SnapshotManager:
             upload_batch_target_bytes,
             DEFAULT_MAX_BATCH_WIRE_BYTES,
         )
+        self._canonical_nbt_compression = bool(canonical_nbt_compression)
+        self._snapshot_meta_provider = snapshot_meta_provider
         self._flush_timeout = float(flush_timeout)
         self._base_rev = base_rev
         self._probe_fn = probe_fn
@@ -393,19 +463,98 @@ class SnapshotManager:
         return self._last_conflict_backup
 
     def seed_from_snapshot(self, detail: SnapshotDetailResponse) -> None:
-        """Seed internal dirty-detection cache from a synced :class:`SnapshotDetailResponse`."""
+        """Seed dirty-detection cache from ``detail`` while preserving matching ``.mca`` headers."""
+        prev_cache = self._file_cache
         self._base_rev = detail.summary.rev
-        self._file_cache = {
-            spec.path: _CachedFileEntry(
+        next_cache: dict[str, _CachedFileEntry] = {}
+        for spec in detail.files:
+            if self._policy.can_upload(spec.path)[0] is not True:
+                continue
+            mtime_ns = spec.mtime_ns
+            size_bytes = spec.size_bytes
+            header_blake3: str | None = None
+            max_ts = max((c.timestamp_sec for c in spec.chunks), default=0)
+
+            prev = prev_cache.get(spec.path)
+            if (
+                prev is not None
+                and _specs_semantically_equal(prev.spec, spec)
+                and (prev.header_blake3 is not None or spec.mode != "anvil_mca")
+            ):
+                mtime_ns = prev.mtime_ns
+                size_bytes = prev.size_bytes
+                header_blake3 = prev.header_blake3
+                max_ts = prev.max_timestamp
+            else:
+                meta = (
+                    self._snapshot_meta_provider(spec.path)
+                    if self._snapshot_meta_provider is not None
+                    else None
+                )
+                seeded_from_meta = False
+                if meta is not None:
+                    try:
+                        norm_rel = normalize_rel_path(spec.path)
+                        local_path = resolve_within(
+                            self._watch_dir, norm_rel, reject_symlinks=True
+                        )
+                        if not has_symlink_component(self._watch_dir, norm_rel):
+                            lst = os.lstat(local_path)
+                            if (
+                                stat.S_ISREG(lst.st_mode)
+                                and lst.st_mtime_ns == meta.mtime_ns
+                                and lst.st_size == meta.size_bytes
+                                and (
+                                    (
+                                        meta.size_bytes == spec.size_bytes
+                                        and meta.blake3_hex == spec.blake3_hex
+                                    )
+                                    or meta.logical_spec_digest
+                                    == compute_logical_spec_digest(spec)
+                                )
+                            ):
+                                mtime_ns = meta.mtime_ns
+                                size_bytes = meta.size_bytes
+                                header_blake3 = meta.header_blake3
+                                seeded_from_meta = True
+                    except (PathTraversalError, OSError, AttributeError):
+                        seeded_from_meta = False
+
+                if not seeded_from_meta and spec.mode in ("anvil_mca", "anvil_empty"):
+                    try:
+                        norm_rel = normalize_rel_path(spec.path)
+                        local_path = resolve_within(
+                            self._watch_dir, norm_rel, reject_symlinks=True
+                        )
+                        if not has_symlink_component(self._watch_dir, norm_rel):
+                            lst = os.lstat(local_path)
+                            if stat.S_ISREG(lst.st_mode):
+                                if spec.mode == "anvil_empty" and lst.st_size == 0:
+                                    mtime_ns = lst.st_mtime_ns
+                                    size_bytes = 0
+                                    header_blake3 = EMPTY_BLAKE3
+                                    max_ts = 0
+                                elif (
+                                    spec.mode == "anvil_mca"
+                                    and lst.st_size == spec.size_bytes
+                                    and blake3_file(local_path) == spec.blake3_hex
+                                ):
+                                    hdr = inspect_mca_header(local_path)
+                                    mtime_ns = lst.st_mtime_ns
+                                    size_bytes = lst.st_size
+                                    header_blake3 = hdr.header_blake3
+                                    max_ts = hdr.max_timestamp
+                    except (PathTraversalError, AnvilFormatError, OSError):
+                        pass
+
+            next_cache[spec.path] = _CachedFileEntry(
                 spec=spec,
-                mtime_ns=spec.mtime_ns,
-                size_bytes=spec.size_bytes,
-                header_blake3=None,
-                max_timestamp=max((c.timestamp_sec for c in spec.chunks), default=0),
+                mtime_ns=mtime_ns,
+                size_bytes=size_bytes,
+                header_blake3=header_blake3,
+                max_timestamp=max_ts,
             )
-            for spec in detail.files
-            if self._policy.can_upload(spec.path)[0] is True
-        }
+        self._file_cache = next_cache
 
     def _check_disk_margin_sync(self) -> None:
         if self._disk_margin_bytes <= 0:
@@ -482,7 +631,7 @@ class SnapshotManager:
         collected.sort(key=lambda item: (0 if is_volatile_mc3208_path(item[0]) else 1, item[0]))
         return collected
 
-    def _stage_fixed_4k(
+    def _stage_fixed_blocks(
         self,
         *,
         rel_path: str,
@@ -493,8 +642,10 @@ class SnapshotManager:
         stage_dir: Path,
         staged_blob_sizes: dict[str, int],
         compress_hints: dict[str, bool],
+        block_size: int = FIXED_BLOCK_BYTES,
+        mode: Literal["fixed_4k", "fixed_64k"] = "fixed_4k",
     ) -> SnapshotFileSpec:
-        fb = split_fixed_blocks(data)
+        fb = split_fixed_blocks(data, block_size=block_size)
         chunks: list[SnapshotChunkSpec] = []
         for idx, block_hash in enumerate(fb.block_hashes):
             block_bytes = fb.blobs[block_hash]
@@ -516,12 +667,37 @@ class SnapshotManager:
                 )
         return SnapshotFileSpec(
             path=rel_path,
-            mode="fixed_4k",
+            mode=mode,
             size_bytes=len(data),
             blake3_hex=fb.blake3_hex,
             blob_hash=None,
             mtime_ns=mtime_ns,
             chunks=chunks,
+        )
+
+    def _stage_fixed_4k(
+        self,
+        *,
+        rel_path: str,
+        data: bytes,
+        mtime_ns: int,
+        compress: bool,
+        cached_hashes: set[str],
+        stage_dir: Path,
+        staged_blob_sizes: dict[str, int],
+        compress_hints: dict[str, bool],
+    ) -> SnapshotFileSpec:
+        return self._stage_fixed_blocks(
+            rel_path=rel_path,
+            data=data,
+            mtime_ns=mtime_ns,
+            compress=compress,
+            cached_hashes=cached_hashes,
+            stage_dir=stage_dir,
+            staged_blob_sizes=staged_blob_sizes,
+            compress_hints=compress_hints,
+            block_size=FIXED_BLOCK_BYTES,
+            mode="fixed_4k",
         )
 
     def _stage_dirty_files_sync(
@@ -644,26 +820,81 @@ class SnapshotManager:
                         else:
                             chunks: list[SnapshotChunkSpec] = []
                             blob_comp_map: dict[str, bool] = {}
+                            blobs_to_stage: dict[str, bytes] = {}
                             max_ts = 0
                             for slot in split.occupied_slots:
                                 if slot.timestamp > max_ts:
                                     max_ts = slot.timestamp
-                                chunks.append(
-                                    SnapshotChunkSpec(
-                                        slot_idx=slot.slot_idx,
-                                        compression_type=slot.compression_type,
-                                        timestamp_sec=slot.timestamp,
-                                        payload_size=slot.payload_size,
-                                        blob_hash=slot.blob_hash,
-                                    )
-                                )
-                                want_zstd = should_zstd_compress_chunk(slot.compression_type)
-                                prev_want = blob_comp_map.get(slot.blob_hash)
-                                blob_comp_map[slot.blob_hash] = (
-                                    want_zstd if prev_want is None else (prev_want and want_zstd)
-                                )
+                                use_canonical = False
+                                if (
+                                    self._canonical_nbt_compression
+                                    and not slot.is_external
+                                    and slot.payload_size > 0
+                                    and slot.blob_hash != EMPTY_BLAKE3
+                                ):
+                                    wire_chunk = split.blobs[slot.blob_hash]
+                                    try:
+                                        raw_nbt = decode_anvil_chunk_nbt(
+                                            slot.compression_type,
+                                            wire_chunk,
+                                            max_raw_bytes=MAX_RAW_NBT_BYTES,
+                                        )
+                                    except (NbtCodecError, ValueError) as exc:
+                                        self._log.debug(
+                                            "[Snapshot] Corrupt/oversized chunk at slot %d in '%s'"
+                                            " (%s); falling back to codec=0.",
+                                            slot.slot_idx,
+                                            rel_path,
+                                            exc,
+                                        )
+                                    else:
+                                        if 0 < len(raw_nbt) <= MAX_RAW_NBT_BYTES:
+                                            nbt_hash = blake3_bytes(raw_nbt)
+                                            chunks.append(
+                                                SnapshotChunkSpec(
+                                                    slot_idx=slot.slot_idx,
+                                                    compression_type=COMPRESSION_ZLIB,
+                                                    timestamp_sec=slot.timestamp,
+                                                    payload_size=slot.payload_size,
+                                                    blob_hash=nbt_hash,
+                                                    codec=BLOB_CODEC_CANONICAL_NBT,
+                                                    raw_size=len(raw_nbt),
+                                                )
+                                            )
+                                            blobs_to_stage.setdefault(nbt_hash, raw_nbt)
+                                            prev_want = blob_comp_map.get(nbt_hash)
+                                            blob_comp_map[nbt_hash] = (
+                                                True if prev_want is None else prev_want
+                                            )
+                                            use_canonical = True
 
-                            for b_hash, b_bytes in split.blobs.items():
+                                if not use_canonical:
+                                    chunks.append(
+                                        SnapshotChunkSpec(
+                                            slot_idx=slot.slot_idx,
+                                            compression_type=slot.compression_type,
+                                            timestamp_sec=slot.timestamp,
+                                            payload_size=slot.payload_size,
+                                            blob_hash=slot.blob_hash,
+                                            codec=BLOB_CODEC_RAW,
+                                            raw_size=0,
+                                        )
+                                    )
+                                    if slot.payload_size > 0 and slot.blob_hash != EMPTY_BLAKE3:
+                                        blobs_to_stage.setdefault(
+                                            slot.blob_hash, split.blobs[slot.blob_hash]
+                                        )
+                                        want_zstd = should_zstd_compress_chunk(
+                                            slot.compression_type
+                                        )
+                                        prev_want = blob_comp_map.get(slot.blob_hash)
+                                        blob_comp_map[slot.blob_hash] = (
+                                            want_zstd
+                                            if prev_want is None
+                                            else (prev_want and want_zstd)
+                                        )
+
+                            for b_hash, b_bytes in blobs_to_stage.items():
                                 if b_hash not in cached_hashes and b_hash != EMPTY_BLAKE3:
                                     _write_outbox_blob(stage_dir, b_hash, b_bytes)
                                     staged_blob_sizes[b_hash] = len(b_bytes)
@@ -736,7 +967,7 @@ class SnapshotManager:
 
                 want_text_zstd = is_compressible_text_path(rel_path)
                 if len(data) >= FIXED_CHUNK_THRESHOLD_BYTES:
-                    spec = self._stage_fixed_4k(
+                    spec = self._stage_fixed_blocks(
                         rel_path=rel_path,
                         data=data,
                         mtime_ns=st.st_mtime_ns,
@@ -745,6 +976,8 @@ class SnapshotManager:
                         stage_dir=stage_dir,
                         staged_blob_sizes=staged_blob_sizes,
                         compress_hints=compress_hints,
+                        block_size=FIXED_64K_BLOCK_BYTES,
+                        mode="fixed_64k",
                     )
                 else:
                     if data and file_blake3 not in cached_hashes:
@@ -1090,6 +1323,7 @@ __all__ = [
     "SnapshotManager",
     "SnapshotResult",
     "VolatileFileMutationError",
+    "compute_logical_spec_digest",
     "is_compressible_text_path",
     "is_volatile_mc3208_path",
 ]

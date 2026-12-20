@@ -11,7 +11,13 @@ config:
   # Public Minecraft Java Edition proxy listener (the ONLY public Gate port).
   bind: 0.0.0.0:25565
 
-  # Authenticate players against Mojang session servers at the proxy edge.
+  # Authenticate players against Mojang session servers at the proxy edge (default: true).
+  # For offline / cracked launchers on a trusted LAN/Tailscale/VPN network ONLY, set BOTH:
+  #   onlineMode: false
+  #   forceKeyAuthentication: false
+  # and set `proxies.velocity.online-mode: false` in Paper's `config/paper-global.yml`
+  # (or run `./setup.sh --no-online-mode` so re-runs preserve PEERHOST_GATE_ONLINE_MODE=false).
+  # SECURITY WARNING: Never enable offline mode on a public internet port without an auth plugin.
   onlineMode: true
 
   # Initial static server list. The active PeerHost game server slot (host-<id>-e<epoch>
@@ -51,6 +57,23 @@ config:
   readTimeout: 30s
   writeTimeout: 10s
 
+  # Per-IP connection and login rate limiting (anti-DDoS defaults for public VPS).
+  # NOTE: Gate's strict default (`logins.burst: 3`, `logins.ops: 0.4`) silently drops >3
+  # simultaneous logins from the same shared LAN/NAT/Tailscale IP without a kick reason.
+  # For LAN/Tailscale friend groups behind shared NAT (applied automatically by `./setup.sh --mode lan`
+  # or `--gate-quota lan`), raise to e.g. connections: ops 30 / burst 60, logins: ops 10 / burst 30.
+  quota:
+    connections:
+      enabled: true
+      ops: 5
+      burst: 10
+      maxEntries: 1000
+    logins:
+      enabled: true
+      ops: 0.4
+      burst: 3
+      maxEntries: 1000
+
   compression:
     threshold: 256
     level: -1
@@ -74,6 +97,7 @@ config:
   requireBuiltinCommandPermissions: true
   announceProxyCommands: false
 
+  # Match `onlineMode` above (set `forceKeyAuthentication: false` when `onlineMode: false`).
   forceKeyAuthentication: true
   onlineModeKickExistingPlayers: false
   debug: false

@@ -34,6 +34,18 @@ from peerhost.shared.files import is_valid_sha256, sha256_file
 
 logger = logging.getLogger(__name__)
 
+# Immutable verified release tags for all PeerHost Compose services (never `:latest`).
+# Verified via GHCR / Docker Hub manifests. Note: Minekube Gate v0.84.17 is the latest
+# upstream release and supports up to Minecraft 26.4 (upstream has not yet released 26.4.1).
+GATE_IMAGE: str = "ghcr.io/minekube/gate:v0.84.17"
+PICOLIMBO_IMAGE: str = "ghcr.io/quozul/picolimbo:v1.16.1-mc26.4.1"
+FRPS_IMAGE: str = "ghcr.io/fatedier/frps:v0.72.1"
+RATHOLE_IMAGE: str = "rapiz1/rathole:v0.5.0"
+CADDY_IMAGE: str = "caddy:2.11.9-alpine"
+
+GATE_GOMEMLIMIT: str = "104MiB"
+FRPS_GOMEMLIMIT: str = "48MiB"
+
 _COMPOSE_LOGGING: dict[str, Any] = {
     "driver": "json-file",
     "options": {
@@ -136,12 +148,16 @@ def build_env_map(plan: SetupPlan, secrets: GeneratedSecrets) -> dict[str, str]:
         ),
         "PEERHOST_TUNNEL_PROVIDER": plan.tunnel_provider,
         "PEERHOST_GAME_HOSTNAME": plan.game_hostname,
+        "PEERHOST_GATE_ONLINE_MODE": "true" if plan.online_mode else "false",
+        "PEERHOST_GATE_QUOTA_PROFILE": plan.gate_quota_profile,
         "PEERHOST_SLOT_PORT_START": str(DEFAULT_SLOT_START),
         "PEERHOST_SLOT_PORT_COUNT": str(DEFAULT_SLOT_COUNT),
         "PEERHOST_FRPS_HOOK_SECRET": _derive_frps_hook_secret(secrets),
         "PEERHOST_UID": str(plan.target_uid),
         "PEERHOST_GID": str(plan.target_gid),
     }
+    if plan.ufw_interface:
+        env["PEERHOST_UFW_INTERFACE"] = plan.ufw_interface
     if plan.needs_caddy:
         env["PEERHOST_CADDY_SITE"] = plan.public_api_host
     if plan.uses_velocity_forwarding:
@@ -175,6 +191,39 @@ def render_env_file(env_map: Mapping[str, str]) -> str:
     return "\n".join(lines)
 
 
+def _build_gate_quota(plan: SetupPlan) -> dict[str, dict[str, Any]]:
+    """Return Gate per-IP connection/login quota settings for the resolved profile."""
+    if plan.effective_gate_quota_profile == "lan":
+        return {
+            "connections": {
+                "enabled": True,
+                "ops": 30.0,
+                "burst": 60,
+                "maxEntries": 1000,
+            },
+            "logins": {
+                "enabled": True,
+                "ops": 10.0,
+                "burst": 30,
+                "maxEntries": 1000,
+            },
+        }
+    return {
+        "connections": {
+            "enabled": True,
+            "ops": 5.0,
+            "burst": 10,
+            "maxEntries": 1000,
+        },
+        "logins": {
+            "enabled": True,
+            "ops": 0.4,
+            "burst": 3,
+            "maxEntries": 1000,
+        },
+    }
+
+
 def render_gate_yml(plan: SetupPlan, secrets: GeneratedSecrets) -> str:
     """Render Minekube Gate full-proxy YAML with loopback ConnectRPC API."""
     forwarding: dict[str, Any]
@@ -189,7 +238,7 @@ def render_gate_yml(plan: SetupPlan, secrets: GeneratedSecrets) -> str:
     doc: dict[str, Any] = {
         "config": {
             "bind": f"0.0.0.0:{plan.mc_port}",
-            "onlineMode": True,
+            "onlineMode": plan.online_mode,
             "servers": {
                 "limbo": f"127.0.0.1:{DEFAULT_LIMBO_PORT}",
             },
@@ -200,6 +249,7 @@ def render_gate_yml(plan: SetupPlan, secrets: GeneratedSecrets) -> str:
             "connectionTimeout": "5s",
             "readTimeout": "30s",
             "writeTimeout": "10s",
+            "quota": _build_gate_quota(plan),
             "compression": {"threshold": 256, "level": -1},
             "status": {
                 "motd": "PeerHost Minecraft Network\nAuto-failover proxy enabled",
@@ -213,7 +263,7 @@ def render_gate_yml(plan: SetupPlan, secrets: GeneratedSecrets) -> str:
             "builtinCommands": True,
             "requireBuiltinCommandPermissions": True,
             "announceProxyCommands": False,
-            "forceKeyAuthentication": True,
+            "forceKeyAuthentication": plan.online_mode,
             "onlineModeKickExistingPlayers": False,
             "debug": False,
             "shutdownReason": "Proxy is restarting.\nPlease reconnect in a moment.",
@@ -368,13 +418,17 @@ def render_docker_compose(plan: SetupPlan) -> str | None:
     volumes: dict[str, Any] = {}
 
     if plan.anti_kick:
+        gate_env: dict[str, str] = {"GOMEMLIMIT": GATE_GOMEMLIMIT}
+        if plan.uses_velocity_forwarding:
+            gate_env["GATE_VELOCITY_SECRET"] = _env_ref("PEERHOST_VELOCITY_SECRET")
         gate_svc: dict[str, Any] = {
-            "image": "ghcr.io/minekube/gate:latest",
+            "image": GATE_IMAGE,
             "container_name": "peerhost-gate",
             "restart": "unless-stopped",
             "network_mode": "host",
             "user": "${PEERHOST_UID}:${PEERHOST_GID}",
             "command": ["-c", "/etc/gate/gate.yml"],
+            "environment": gate_env,
             "volumes": [
                 "./gate.yml:/etc/gate/gate.yml:ro",
                 "./runtime/gate_cache:/var/cache/gate:rw",
@@ -382,8 +436,8 @@ def render_docker_compose(plan: SetupPlan) -> str | None:
             "read_only": True,
             "security_opt": ["no-new-privileges:true"],
             "cap_drop": ["ALL"],
-            "mem_limit": "96m",
-            "memswap_limit": "128m",
+            "mem_limit": "128m",
+            "memswap_limit": "160m",
             "pids_limit": 128,
             "healthcheck": {
                 "test": ["CMD", "/gate", "-V"],
@@ -394,19 +448,15 @@ def render_docker_compose(plan: SetupPlan) -> str | None:
             },
             "logging": _COMPOSE_LOGGING,
         }
-        if plan.uses_velocity_forwarding:
-            gate_svc["environment"] = {
-                "GATE_VELOCITY_SECRET": _env_ref("PEERHOST_VELOCITY_SECRET"),
-            }
         services["gate"] = gate_svc
 
         limbo_svc: dict[str, Any] = {
-            "image": "ghcr.io/quozul/picolimbo:latest",
+            "image": PICOLIMBO_IMAGE,
             "container_name": "peerhost-picolimbo",
             "restart": "unless-stopped",
             "network_mode": "host",
             "user": "${PEERHOST_UID}:${PEERHOST_GID}",
-            "command": ["-c", "/etc/picolimbo/server.toml", "--skip-banner"],
+            "command": ["pico_limbo", "-c", "/etc/picolimbo/server.toml", "--skip-banner"],
             "volumes": ["./picolimbo.toml:/etc/picolimbo/server.toml:ro"],
             "read_only": True,
             "security_opt": ["no-new-privileges:true"],
@@ -431,13 +481,14 @@ def render_docker_compose(plan: SetupPlan) -> str | None:
 
         if plan.tunnel_provider == "frp":
             services["frps"] = {
-                "image": "ghcr.io/fatedier/frps:latest",
+                "image": FRPS_IMAGE,
                 "container_name": "peerhost-frps",
                 "restart": "unless-stopped",
                 "network_mode": "host",
                 "user": "${PEERHOST_UID}:${PEERHOST_GID}",
                 "command": ["-c", "/etc/frp/frps.toml"],
                 "environment": {
+                    "GOMEMLIMIT": FRPS_GOMEMLIMIT,
                     "PEERHOST_FRPS_PORT": _env_ref("PEERHOST_FRPS_PORT"),
                     "PEERHOST_FRPS_TOKEN": _env_ref("PEERHOST_FRPS_TOKEN"),
                 },
@@ -462,7 +513,7 @@ def render_docker_compose(plan: SetupPlan) -> str | None:
             }
         elif plan.tunnel_provider == "rathole":
             services["rathole"] = {
-                "image": "rapiz1/rathole:latest",
+                "image": RATHOLE_IMAGE,
                 "container_name": "peerhost-rathole",
                 "restart": "unless-stopped",
                 "network_mode": "host",
@@ -487,7 +538,7 @@ def render_docker_compose(plan: SetupPlan) -> str | None:
 
     if plan.needs_caddy:
         services["caddy"] = {
-            "image": "caddy:2-alpine",
+            "image": CADDY_IMAGE,
             "container_name": "peerhost-caddy",
             "restart": "unless-stopped",
             "network_mode": "host",
@@ -557,7 +608,8 @@ def render_systemd_unit(repo_root: Path, plan: SetupPlan) -> str:
         "PrivateTmp=true\n"
         "ProtectSystem=strict\n"
         f"ReadWritePaths={storage_dir}\n"
-        "MemoryMax=256M\n\n"
+        "MemoryHigh=384M\n"
+        "MemoryMax=512M\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )
@@ -701,15 +753,21 @@ def render_connect_guide(plan: SetupPlan, _secrets: GeneratedSecrets) -> str:
         ]
     )
     if plan.uses_velocity_forwarding:
+        velocity_body_key = (
+            "guide_velocity_body" if plan.online_mode else "guide_velocity_offline_body"
+        )
         sections.extend(
             [
                 tr("guide_velocity_hdr", lang),
-                tr("guide_velocity_body", lang),
+                tr(velocity_body_key, lang),
                 "",
             ]
         )
     elif plan.anti_kick:
-        sections.extend([tr("guide_vanilla_note", lang), ""])
+        sections.append(tr("guide_vanilla_note", lang))
+        if not plan.online_mode:
+            sections.append(tr("guide_offline_warning", lang))
+        sections.append("")
     return "\n".join(sections)
 
 

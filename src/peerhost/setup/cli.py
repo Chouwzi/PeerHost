@@ -18,12 +18,14 @@ from peerhost.setup.models import (
     DEFAULT_RATHOLE_PORT,
     BackendKind,
     CoordinatorRuntime,
+    GateQuotaProfile,
     Language,
     PublicMode,
     SetupPlan,
     SystemProbe,
     TunnelChoice,
     validate_lan_host,
+    validate_ufw_interface,
 )
 from peerhost.setup.probe import probe_system
 from peerhost.setup.render import RenderedSetup, write_setup_files
@@ -103,6 +105,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minecraft backend forwarding mode (default: velocity).",
     )
     parser.add_argument(
+        "--online-mode",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Require Mojang authentication in Gate (default: enabled, persisted in deploy/.env "
+            "as PEERHOST_GATE_ONLINE_MODE; pass --no-online-mode for offline launchers)."
+        ),
+    )
+    parser.add_argument(
+        "--gate-quota",
+        choices=("auto", "strict", "lan"),
+        default=None,
+        help=(
+            "Gate per-IP connection/login rate-limit profile (default: auto -- strict on public "
+            "modes, relaxed for shared LAN/NAT on --mode lan)."
+        ),
+    )
+    parser.add_argument(
         "--admin",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -119,6 +139,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
         help="Configure UFW firewall for required public ports (default: disabled).",
+    )
+    parser.add_argument(
+        "--ufw-interface",
+        default=None,
+        help=(
+            "Optional network interface to scope PeerHost service UFW allow rules "
+            "(e.g., tailscale0, wg0 -> ufw allow in on <iface> ...; SSH stays unscoped for safety)."
+        ),
     )
     parser.add_argument("--port", type=int, default=DEFAULT_COORDINATOR_PORT)
     parser.add_argument("--mc-port", type=int, default=DEFAULT_MC_PORT)
@@ -235,6 +263,22 @@ def _print_probe_summary(probe: SystemProbe, lang: Language, print_fn: PrintFn) 
     print_fn(tr("probe_ssh", lang, port=probe.ssh_port))
 
 
+def _parse_env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
+    raw = env.get(key, "").strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    return default
+
+
+def _parse_env_quota_profile(env: Mapping[str, str]) -> GateQuotaProfile:
+    raw = env.get("PEERHOST_GATE_QUOTA_PROFILE", "").strip().lower()
+    if raw in ("auto", "strict", "lan"):
+        return raw  # type: ignore[return-value]
+    return "auto"
+
+
 def _plan_from_existing_env(
     env: Mapping[str, str],
     probe: SystemProbe,
@@ -243,6 +287,13 @@ def _plan_from_existing_env(
     caddy_site = env.get("PEERHOST_CADDY_SITE", "").strip()
     game_host = env.get("PEERHOST_GAME_HOSTNAME", "").strip()
     anti_kick = env.get("PEERHOST_PROXY_ENABLED", "false").strip().lower() == "true"
+    online_mode = _parse_env_bool(env, "PEERHOST_GATE_ONLINE_MODE", True)
+    gate_quota_profile = _parse_env_quota_profile(env)
+    raw_ufw_iface = env.get("PEERHOST_UFW_INTERFACE", "").strip()
+    try:
+        ufw_interface = validate_ufw_interface(raw_ufw_iface) if raw_ufw_iface else ""
+    except ValueError:
+        ufw_interface = ""
     raw_tunnel = env.get("PEERHOST_TUNNEL_PROVIDER", "none").strip().lower()
     tunnel: TunnelChoice = (
         raw_tunnel if raw_tunnel in ("frp", "rathole", "none") else "none"  # type: ignore[assignment]
@@ -288,11 +339,14 @@ def _plan_from_existing_env(
         anti_kick=anti_kick,
         tunnel_provider=tunnel if anti_kick else "none",
         backend_kind=backend,
+        online_mode=online_mode,
+        gate_quota_profile=gate_quota_profile,
         enable_admin=bool(env.get("PEERHOST_ADMIN_KEY", "").strip()),
         coordinator_runtime="systemd" if probe.has_systemd else "manual",
         coordinator_port=coord_port,
         frps_port=frps_port,
         rathole_port=rathole_port,
+        ufw_interface=ufw_interface,
         target_uid=probe.target_uid,
         target_gid=probe.target_gid,
         target_user=probe.target_user,
@@ -428,6 +482,8 @@ def _prompt_interactive_plan(
 
     tunnel: TunnelChoice = "none"
     backend: BackendKind = "velocity"
+    online_mode = _parse_env_bool(probe.existing_env, "PEERHOST_GATE_ONLINE_MODE", True)
+    gate_quota_profile = _parse_env_quota_profile(probe.existing_env)
     if anti_kick:
         rec = probe.recommended_tunnel
         rec_tag = tr("recommended_tag", lang)
@@ -460,6 +516,18 @@ def _prompt_interactive_plan(
         )
         backend = "velocity" if b_choice == "1" else "vanilla"
 
+        print_fn("")
+        print_fn(tr("online_mode_header", lang))
+        online_mode = _ask_yes_no(
+            tr("online_mode_prompt", lang),
+            online_mode,
+            lang,
+            input_fn=input_fn,
+            print_fn=print_fn,
+        )
+        if not online_mode:
+            print_fn(tr("offline_mode_warning", lang))
+
     print_fn("")
     print_fn(tr("admin_header", lang))
     enable_admin = _ask_yes_no(
@@ -486,6 +554,7 @@ def _prompt_interactive_plan(
     coordinator_runtime: CoordinatorRuntime = "systemd" if rt_choice == "1" else "manual"
 
     configure_ufw = False
+    ufw_interface = ""
     if probe.has_ufw:
         print_fn("")
         configure_ufw = _ask_yes_no(
@@ -495,6 +564,23 @@ def _prompt_interactive_plan(
             input_fn=input_fn,
             print_fn=print_fn,
         )
+        if configure_ufw:
+            raw_default_iface = probe.existing_env.get("PEERHOST_UFW_INTERFACE", "").strip()
+            try:
+                default_iface = (
+                    validate_ufw_interface(raw_default_iface) if raw_default_iface else ""
+                )
+            except ValueError:
+                default_iface = ""
+            ufw_interface = _ask_validated_text(
+                tr("ufw_interface_prompt", lang),
+                validate_ufw_interface,
+                lang,
+                default=default_iface,
+                allow_empty=True,
+                input_fn=input_fn,
+                print_fn=print_fn,
+            )
 
     return SetupPlan(
         public_mode=public_mode,
@@ -505,9 +591,12 @@ def _prompt_interactive_plan(
         anti_kick=anti_kick,
         tunnel_provider=tunnel,
         backend_kind=backend,
+        online_mode=online_mode,
+        gate_quota_profile=gate_quota_profile,
         enable_admin=enable_admin,
         coordinator_runtime=coordinator_runtime,
         configure_ufw=configure_ufw,
+        ufw_interface=ufw_interface,
         target_uid=probe.target_uid,
         target_gid=probe.target_gid,
         target_user=probe.target_user,
@@ -530,9 +619,16 @@ def _print_review(plan: SetupPlan, probe: SystemProbe, lang: Language, print_fn:
     print_fn(tr("review_antikick", lang, val=yes_str if plan.anti_kick else no_str))
     print_fn(tr("review_tunnel", lang, val=plan.tunnel_provider))
     print_fn(tr("review_backend", lang, val=plan.backend_kind if plan.anti_kick else "direct"))
+    if plan.anti_kick:
+        print_fn(tr("review_online_mode", lang, val=yes_str if plan.online_mode else no_str))
+        print_fn(tr("review_gate_quota", lang, val=plan.effective_gate_quota_profile))
     print_fn(tr("review_runtime", lang, val=plan.coordinator_runtime))
     print_fn(tr("review_ufw", lang, val=yes_str if plan.configure_ufw else no_str))
+    if plan.configure_ufw and plan.ufw_interface:
+        print_fn(tr("review_ufw_interface", lang, iface=plan.ufw_interface))
     print_fn(tr("review_ports", lang, ports=ports_display))
+    if plan.anti_kick and not plan.online_mode:
+        print_fn(tr("offline_mode_warning", lang))
     print_fn("-" * 68)
 
 
@@ -552,12 +648,24 @@ def _print_final_summary(
     if report.port_conflicts:
         ports_csv = ", ".join(str(p) for p in report.port_conflicts)
         print_fn(tr("port_conflict_warn", lang, ports=ports_csv))
+        for detail in report.port_conflict_details:
+            print_fn(tr("port_conflict_detail", lang, detail=detail))
     if "docker_compose_missing" in report.warnings:
         print_fn(tr("docker_missing_warn", lang))
     for err in report.errors:
         print_fn(f"ERROR: {err}")
     if dry_run:
         print_fn(tr("dry_run_note", lang))
+
+    if report.errors:
+        print_fn("")
+        print_fn("=" * 68)
+        print_fn(tr("failed_header", lang))
+        print_fn("=" * 68)
+        print_fn(tr("failed_files_note", lang, path=str(rendered.env_path.parent)))
+        if report.health is not None:
+            _print_health(plan, report.health, lang, print_fn)
+        return
 
     print_fn("")
     print_fn("=" * 68)
@@ -574,6 +682,9 @@ def _print_final_summary(
         print_fn(tr("done_admin_disabled", lang))
     print_fn(tr("done_bundle", lang, path=str(rendered.onboarding_dir)))
     print_fn(tr("done_guide", lang, path=str(rendered.guide_path)))
+    if plan.anti_kick and not plan.online_mode:
+        print_fn("")
+        print_fn(tr("offline_mode_warning", lang))
     if plan.needs_caddy:
         print_fn("")
         print_fn(tr("done_le_note", lang))
@@ -690,6 +801,21 @@ def main(
             if args.coordinator is not None
             else ("systemd" if probe.has_systemd else "manual")
         )
+        online_mode = (
+            bool(args.online_mode)
+            if args.online_mode is not None
+            else _parse_env_bool(probe.existing_env, "PEERHOST_GATE_ONLINE_MODE", True)
+        )
+        gate_quota_profile: GateQuotaProfile = (
+            args.gate_quota
+            if args.gate_quota is not None
+            else _parse_env_quota_profile(probe.existing_env)
+        )
+        ufw_interface = (
+            args.ufw_interface
+            if args.ufw_interface is not None
+            else probe.existing_env.get("PEERHOST_UFW_INTERFACE", "")
+        )
         try:
             plan = SetupPlan(
                 public_mode=mode,
@@ -700,6 +826,8 @@ def main(
                 anti_kick=bool(args.anti_kick),
                 tunnel_provider=tunnel,
                 backend_kind=args.backend,
+                online_mode=online_mode,
+                gate_quota_profile=gate_quota_profile,
                 enable_admin=bool(args.admin),
                 coordinator_runtime=runtime,
                 coordinator_port=args.port,
@@ -707,6 +835,7 @@ def main(
                 frps_port=args.frps_port,
                 rathole_port=args.rathole_port,
                 configure_ufw=bool(args.ufw),
+                ufw_interface=ufw_interface,
                 target_uid=probe.target_uid,
                 target_gid=probe.target_gid,
                 target_user=probe.target_user,

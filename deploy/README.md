@@ -8,11 +8,11 @@ This stack eliminates client-side `cloudflared access tcp` completely. Players c
 
 | Component | Role | Bind Address | Typical RSS | Compose `mem_limit` |
 | --- | --- | --- | --- | --- |
-| `minekube/gate` | Full Minecraft Java proxy (`onlineMode: true`) + ConnectRPC API | `0.0.0.0:25565` (public), `127.0.0.1:8080` (internal ONLY) | ~25-50 MB | `96m` |
-| `Quozul/PicoLimbo` | Rust void fallback lobby | `127.0.0.1:25570` (internal ONLY) | ~1-2 MB (<11 MB @ 1k players) | `24m` |
-| `rathole` *(profile `rathole`)* | Noise-encrypted reverse tunnel (recommended for 512 MB VPS) | `0.0.0.0:2333` (public), `127.0.0.1:25600-25631` (internal ONLY) | ~8 MB | `24m` |
-| `frps` *(profile `frp`)* | TLS reverse tunnel with dynamic per-epoch ports | `0.0.0.0:7000` (public), `127.0.0.1:25600-25631` (internal ONLY) | ~15-25 MB (~66 MB heavy) | `64m` |
-| PeerHost Coordinator | FastAPI + SQLite WAL sync, WS heartbeat, election, Admin UI | `127.0.0.1:8000` (behind Caddy/Nginx HTTPS) | ~60-110 MB | `192m` (optional container) |
+| `minekube/gate` (`v0.84.17`) | Full Minecraft Java proxy (`onlineMode: true` by default; supports up to MC `26.4`) + ConnectRPC API | `0.0.0.0:25565` (public), `127.0.0.1:8080` (internal ONLY) | ~25-60 MB (`GOMEMLIMIT=104MiB`) | `128m` |
+| `Quozul/PicoLimbo` (`v1.16.1-mc26.4.1`) | Rust void fallback lobby | `127.0.0.1:25570` (internal ONLY) | ~1-2 MB (<11 MB @ 1k players) | `24m` |
+| `rathole` (`v0.5.0`, *profile `rathole`*) | Noise-encrypted reverse tunnel (recommended for 512 MB VPS) | `0.0.0.0:2333` (public), `127.0.0.1:25600-25631` (internal ONLY) | ~8 MB | `24m` |
+| `frps` (`v0.72.1`, *profile `frp`*) | TLS reverse tunnel with dynamic per-epoch ports | `0.0.0.0:7000` (public), `127.0.0.1:25600-25631` (internal ONLY) | ~15-25 MB (`GOMEMLIMIT=48MiB`) | `64m` |
+| PeerHost Coordinator | FastAPI + SQLite WAL sync, WS heartbeat, election, Admin UI | `127.0.0.1:8000` (behind Caddy/Nginx HTTPS) | ~60-200 MB (`MemoryHigh=384M`, `MemoryMax=512M`) | `512m` (optional container) |
 
 - **Total typical RSS (`rathole` + Gate + PicoLimbo + Coordinator):** ~95-170 MB (comfortable on a 512 MB VPS with swap headroom).
 - **Why `network_mode: host`?** Gate's ConnectRPC API (`127.0.0.1:8080`), PicoLimbo (`127.0.0.1:25570`), and forwarded backend slots (`127.0.0.1:25600-25631`) must share the Linux host loopback interface (`lo`). This keeps every internal control and backend socket unreachable from outside the VPS, prevents Docker bridge `iptables` rules from bypassing `ufw`, and satisfies the Coordinator's strict loopback-only `RegisterServer` validator.
@@ -41,7 +41,7 @@ openssl rand -hex 32
 
 # 4a. If using rathole: shared token + Noise X25519 keypair
 openssl rand -hex 32
-docker run --rm rapiz1/rathole:latest --genkey
+docker run --rm rapiz1/rathole:v0.5.0 --genkey
 
 # 4b. If using frps: shared auth token
 openssl rand -hex 32
@@ -56,6 +56,10 @@ PEERHOST_API_KEY=<generated-api-key>
 # Optional — leave empty to keep /admin disabled (HTTP 404):
 PEERHOST_ADMIN_KEY=
 PEERHOST_GAME_HOSTNAME=mc.example.com
+# Gate authentication mode (default: true; set false via `./setup.sh --no-online-mode` for trusted LAN/VPN offline launchers)
+PEERHOST_GATE_ONLINE_MODE=true
+# Gate per-IP connection/login quota profile: auto (strict public, relaxed LAN), strict, or lan
+PEERHOST_GATE_QUOTA_PROFILE=auto
 
 # Choose ONE tunnel provider (frp is the default; rathole is available for <= 512 MB VPS):
 PEERHOST_TUNNEL_PROVIDER=frp
@@ -172,15 +176,16 @@ docker compose --profile frp --profile coordinator up -d
 
 ### Production Image Digest Pinning
 
-Before production rollout, replace floating `:latest` and `python:3.12-slim` tags in `deploy/docker-compose.yml` with verified immutable `@sha256:<digest>` references:
+All service images in `deploy/docker-compose.yml` and `peerhost-setup` are pinned to immutable versioned release tags (never floating `:latest` — note that upstream `ghcr.io/fatedier/frps` does not publish a `:latest` tag). For strict supply-chain pinning in production, resolve and append `@sha256:<digest>`:
 
 ```bash
 for img in \
-  ghcr.io/minekube/gate:latest \
-  ghcr.io/quozul/picolimbo:latest \
-  rapiz1/rathole:latest \
-  ghcr.io/fatedier/frps:latest \
-  python:3.12-slim; do
+  ghcr.io/minekube/gate:v0.84.17 \
+  ghcr.io/quozul/picolimbo:v1.16.1-mc26.4.1 \
+  rapiz1/rathole:v0.5.0 \
+  ghcr.io/fatedier/frps:v0.72.1 \
+  caddy:2.11.9-alpine \
+  python:3.12.16-slim; do
   docker pull "$img" >/dev/null
   docker inspect --format='{{index .RepoDigests 0}}' "$img"
 done
@@ -218,7 +223,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/opt/peerhost/app/storage
-MemoryMax=220M
+MemoryHigh=384M
+MemoryMax=512M
 
 [Install]
 WantedBy=multi-user.target
@@ -256,6 +262,12 @@ sudo ufw allow 25565/tcp comment "Minekube Gate Minecraft proxy"
 sudo ufw allow 2333/tcp comment "rathole Noise control"
 # sudo ufw allow 7000/tcp comment "frps TLS control"
 
+# Optional: scope PeerHost service UFW rules to a VPN/Tailscale interface
+# (or pass `--ufw --ufw-interface tailscale0` to ./setup.sh; SSH stays unscoped to avoid lockout):
+# sudo ufw allow 22/tcp comment "SSH"
+# sudo ufw allow in on tailscale0 to any port 25565 proto tcp comment "Minekube Gate Minecraft proxy"
+# sudo ufw allow in on tailscale0 to any port 7000 proto tcp comment "frps TLS control"
+
 sudo ufw enable
 ```
 
@@ -285,11 +297,15 @@ curl -sf http://127.0.0.1:8000/health
 
 ## 7. Backend Forwarding Compatibility Matrix
 
-In full proxy mode (`onlineMode: true` on Gate), backend Minecraft servers run with `online-mode=false` in `server.properties` and trust forwarded player identity from Gate only.
+In full proxy mode (`onlineMode: true` on Gate by default), backend Minecraft servers run with `online-mode=false` in `server.properties` and trust forwarded player identity from Gate only.
+
+> **Offline / Cracked Launchers (`--no-online-mode`):** When running on a trusted LAN, Tailscale, or VPN network for offline launchers, pass `--no-online-mode` to `./setup.sh` (persisted as `PEERHOST_GATE_ONLINE_MODE=false` in `deploy/.env`). This sets both `onlineMode: false` and `forceKeyAuthentication: false` in `deploy/gate.yml`. On Paper/Purpur/Folia backends, you MUST also set `proxies.velocity.online-mode: false` in `config/paper-global.yml`. **Security warning:** Never expose offline mode on a public internet port without a VPN/Tailscale allowlist or authentication plugin.
+>
+> **Minecraft `26.4.1` Proxy Note:** Upstream `ghcr.io/quozul/picolimbo:v1.16.1-mc26.4.1` supports Minecraft `26.4.1`, while upstream `ghcr.io/minekube/gate:v0.84.17` (latest release) currently supports up to Minecraft `26.4` (protocol `778`). Players on `26.4.1` should use `26.4` or `1.21.4` until Minekube Gate publishes `26.4.1` protocol support.
 
 | Backend Type | Gate `forwarding.mode` | PicoLimbo `forwarding.method` | Backend Requirement | Real Online UUIDs & Skins? |
 | --- | --- | --- | --- | --- |
-| **Paper / Purpur / Folia** (1.13.2+) | `velocity` | `MODERN` | `config/paper-global.yml`: `proxies.velocity.enabled: true`, `online-mode: true`, `secret: <secret>` | Yes |
+| **Paper / Purpur / Folia** (1.13.2+) | `velocity` | `MODERN` | `config/paper-global.yml`: `proxies.velocity.enabled: true`, `online-mode: true` (or `online-mode: false` when Gate runs `--no-online-mode`), `secret: <secret>` | Yes (online mode) / Offline UUIDs (offline mode) |
 | **Fabric** | `velocity` | `MODERN` | Install `FabricProxy-Lite` mod + configure Velocity secret | Yes |
 | **NeoForge / Forge** | `velocity` | `MODERN` | Install `Proxy Compatible Forge` (PCF) mod + configure Velocity secret | Yes |
 | **Pure Unmodified Vanilla `server.jar`** | `none` | `NONE` | `server.properties`: `online-mode=false` (no plugin/mod support) | **No** (offline UUIDs; use Paper/Fabric for online UUIDs) |

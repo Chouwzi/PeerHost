@@ -1733,3 +1733,390 @@ class TestPruneWorldCli:
         ).read_text(encoding="utf-8")
         assert "peerhost.server" not in pruner_src
         assert all(ord(ch) < 0x1F000 for ch in pruner_src)
+
+
+# ---------------------------------------------------------------------------
+# Review Round 1 Hardening Regressions (Findings 1, 2, 3)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewHardeningRegressions:
+    def test_session_lock_appearing_before_pass3_aborts_without_modifying_mca(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import peerhost.client.pruner as pruner_mod
+
+        world = tmp_path / "world"
+        mca = _write_region_mca(
+            world / "region",
+            0,
+            0,
+            {
+                (0, 0): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=100)),
+                    COMPRESSION_ZLIB,
+                    1,
+                ),
+                (10, 10): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=0)),
+                    COMPRESSION_ZLIB,
+                    2,
+                ),
+            },
+        )
+        before_bytes = mca.read_bytes()
+        real_plan = pruner_mod._plan_dimension
+
+        def _plan_then_create_lock(dim: Any, opts: PruneOptions) -> Any:
+            plan = real_plan(dim, opts)
+            (world / "session.lock").write_bytes(b"live-server-started")
+            return plan
+
+        monkeypatch.setattr(pruner_mod, "_plan_dimension", _plan_then_create_lock)
+
+        # Case 1: default ignore_stale_session_lock=False
+        with pytest.raises(PrunerSafetyError, match="session.lock"):
+            prune_world_offline(world, PruneOptions(dry_run=False))
+        assert mca.read_bytes() == before_bytes
+
+        # Case 2: even with ignore_stale_session_lock=True, a brand-new session.lock
+        # appearing mid-scan MUST abort Pass 3 without modifying any .mca!
+        (world / "session.lock").unlink()
+        with pytest.raises(PrunerSafetyError, match="session.lock"):
+            prune_world_offline(
+                world,
+                PruneOptions(dry_run=False, ignore_stale_session_lock=True),
+            )
+        assert mca.read_bytes() == before_bytes
+
+    def test_mca_modified_between_pass1_and_pass3_aborts_compact_and_delete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import peerhost.client.pruner as pruner_mod
+
+        # 1. Concurrent modification before "compact" mutation
+        w_compact = tmp_path / "w_compact"
+        mca_compact = _write_region_mca(
+            w_compact / "region",
+            0,
+            0,
+            {
+                (0, 0): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=100)),
+                    COMPRESSION_ZLIB,
+                    1,
+                ),
+                (10, 10): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=0)),
+                    COMPRESSION_ZLIB,
+                    2,
+                ),
+            },
+        )
+        concurrent_bytes = _build_mca(
+            {
+                (0, 0): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=100)),
+                    COMPRESSION_ZLIB,
+                    1,
+                ),
+                (10, 10): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=5000)),
+                    COMPRESSION_ZLIB,
+                    99,
+                ),
+            },
+            trailing_hole_sectors=1,
+        )
+        real_plan = pruner_mod._plan_dimension
+
+        def _plan_then_mutate_compact(dim: Any, opts: PruneOptions) -> Any:
+            plan = real_plan(dim, opts)
+            mca_compact.write_bytes(concurrent_bytes)
+            return plan
+
+        monkeypatch.setattr(pruner_mod, "_plan_dimension", _plan_then_mutate_compact)
+        with pytest.raises(PrunerSafetyError, match="modified concurrently"):
+            prune_world_offline(w_compact, PruneOptions(dry_run=False))
+        # Must NOT overwrite the concurrently modified .mca!
+        assert mca_compact.read_bytes() == concurrent_bytes
+
+        # 2. Concurrent modification before "delete" (0-chunk) mutation
+        w_delete = tmp_path / "w_delete"
+        mca_delete = _write_region_mca(
+            w_delete / "region",
+            0,
+            0,
+            {(10, 10): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 2)},
+        )
+
+        def _plan_then_mutate_delete(dim: Any, opts: PruneOptions) -> Any:
+            plan = real_plan(dim, opts)
+            mca_delete.write_bytes(concurrent_bytes)
+            return plan
+
+        monkeypatch.setattr(pruner_mod, "_plan_dimension", _plan_then_mutate_delete)
+        with pytest.raises(PrunerSafetyError, match="modified concurrently"):
+            prune_world_offline(
+                w_delete,
+                PruneOptions(dry_run=False, allow_high_delete=True),
+            )
+        # Must NOT unlink the concurrently modified .mca!
+        assert mca_delete.exists()
+        assert mca_delete.read_bytes() == concurrent_bytes
+
+    def test_stale_session_lock_held_exclusively_across_pass1_to_pass3_and_released(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import peerhost.client.pruner as pruner_mod
+
+        world = tmp_path / "world"
+        _write_region_mca(
+            world / "region",
+            0,
+            0,
+            {
+                (0, 0): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=100)),
+                    COMPRESSION_ZLIB,
+                    1,
+                ),
+                (10, 10): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=0)),
+                    COMPRESSION_ZLIB,
+                    2,
+                ),
+            },
+        )
+        lock_file = world / "session.lock"
+        lock_file.write_bytes(b"stale")
+        observed_locked_during_scan: list[bool] = []
+        real_plan = pruner_mod._plan_dimension
+
+        def _check_lock_held(dim: Any, opts: PruneOptions) -> Any:
+            with lock_file.open("r+b") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    observed_locked_during_scan.append(True)
+                else:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                    observed_locked_during_scan.append(False)
+            return real_plan(dim, opts)
+
+        monkeypatch.setattr(pruner_mod, "_plan_dimension", _check_lock_held)
+
+        # Normal exit: held during Pass 1..3, released cleanly after return
+        report = prune_world_offline(
+            world,
+            PruneOptions(dry_run=False, ignore_stale_session_lock=True),
+        )
+        assert report.chunks_deleted == 1
+        assert observed_locked_during_scan == [True]
+        with lock_file.open("r+b") as after_ok:
+            fcntl.flock(after_ok.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(after_ok.fileno(), fcntl.LOCK_UN)
+
+        # Error exit (high-delete abort): still held during scan, released cleanly on error
+        observed_locked_during_scan.clear()
+        _write_region_mca(
+            world / "region",
+            1,
+            0,
+            {
+                (x, 0): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=0)),
+                    COMPRESSION_ZLIB,
+                    x + 1,
+                )
+                for x in range(15)
+            },
+        )
+        with pytest.raises(PrunerSafetyError, match="max_delete_ratio"):
+            prune_world_offline(
+                world,
+                PruneOptions(
+                    buffer_radius=0,
+                    dry_run=False,
+                    allow_high_delete=False,
+                    ignore_stale_session_lock=True,
+                ),
+            )
+        assert observed_locked_during_scan == [True]
+        with lock_file.open("r+b") as after_err:
+            fcntl.flock(after_err.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(after_err.fileno(), fcntl.LOCK_UN)
+
+    def test_corrupt_poi_preserves_poi_mcc_and_corrupt_or_external_entities_preserved_in_safe_mode(
+        self, tmp_path: Path
+    ) -> None:
+        # (a) Corrupt poi/r.0.0.mca + poi/c.0.0.mcc preserves poi/c.0.0.mcc on prune
+        w_poi = tmp_path / "w_corrupt_poi"
+        reg_poi = _write_region_mca(
+            w_poi / "region",
+            0,
+            0,
+            {
+                (0, 0): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 1),
+                (10, 10): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=100)),
+                    COMPRESSION_ZLIB,
+                    2,
+                ),
+            },
+        )
+        (w_poi / "poi").mkdir()
+        corrupt_poi = w_poi / "poi" / "r.0.0.mca"
+        corrupt_poi.write_bytes(b"CORRUPT_POI_MCA")
+        poi_mcc = w_poi / "poi" / "c.0.0.mcc"
+        poi_mcc.write_bytes(b"poi-mcc-bytes")
+        reg_mcc = w_poi / "region" / "c.0.0.mcc"
+        reg_mcc.write_bytes(b"reg-mcc-bytes")
+
+        rep_poi = prune_world_offline(
+            w_poi,
+            PruneOptions(mode="safe", buffer_radius=0, dry_run=False),
+        )
+        assert rep_poi.chunks_deleted == 1
+        assert _occupied_local_coords(reg_poi) == {(10, 10)}
+        assert not reg_mcc.exists()
+        assert corrupt_poi.read_bytes() == b"CORRUPT_POI_MCA"
+        assert poi_mcc.exists()
+        assert poi_mcc.read_bytes() == b"poi-mcc-bytes"
+
+        # (b) Corrupt entities/r.0.0.mca + entities/c.0.0.mcc in mode="safe" preserves both & chunk
+        w_ent = tmp_path / "w_corrupt_ent_safe"
+        reg_ent = _write_region_mca(
+            w_ent / "region",
+            0,
+            0,
+            {
+                (0, 0): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 1),
+                (10, 10): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=100)),
+                    COMPRESSION_ZLIB,
+                    2,
+                ),
+            },
+        )
+        (w_ent / "entities").mkdir()
+        corrupt_ent = w_ent / "entities" / "r.0.0.mca"
+        corrupt_ent.write_bytes(b"CORRUPT_ENT_MCA")
+        ent_mcc = w_ent / "entities" / "c.0.0.mcc"
+        ent_mcc.write_bytes(b"ent-mcc-bytes")
+
+        rep_ent = prune_world_offline(
+            w_ent,
+            PruneOptions(mode="safe", buffer_radius=0, dry_run=False),
+        )
+        assert rep_ent.chunks_deleted == 0
+        assert _occupied_local_coords(reg_ent) == {(0, 0), (10, 10)}
+        assert corrupt_ent.read_bytes() == b"CORRUPT_ENT_MCA"
+        assert ent_mcc.exists()
+        assert ent_mcc.read_bytes() == b"ent-mcc-bytes"
+
+        # (c) External entities/r.0.0.mca slot (and external poi/ slot) in mode="safe" keeps
+        # chunk AND sibling external .mcc!
+        w_ext = tmp_path / "w_ext_aux_safe"
+        reg_ext = _write_region_mca(
+            w_ext / "region",
+            0,
+            0,
+            {
+                (0, 0): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 1),
+                (4, 0): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 2),
+                (8, 0): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 3),
+                (12, 0): (
+                    _encode_chunk_payload(_chunk_nbt(inhabited_time=100)),
+                    COMPRESSION_ZLIB,
+                    4,
+                ),
+            },
+        )
+        _write_region_mca(
+            w_ext / "entities",
+            0,
+            0,
+            {(0, 0): (b"", EXTERNAL_CHUNK_FLAG | COMPRESSION_ZLIB, 1)},
+        )
+        ext_ent_mcc = w_ext / "entities" / "c.0.0.mcc"
+        ext_ent_mcc.write_bytes(b"external-entities-chunk")
+        _write_region_mca(
+            w_ext / "poi",
+            0,
+            0,
+            {(4, 0): (b"", EXTERNAL_CHUNK_FLAG | COMPRESSION_ZLIB, 2)},
+        )
+        ext_poi_mcc = w_ext / "poi" / "c.4.0.mcc"
+        ext_poi_mcc.write_bytes(b"external-poi-chunk")
+
+        rep_ext = prune_world_offline(
+            w_ext,
+            PruneOptions(mode="safe", buffer_radius=0, dry_run=False),
+        )
+        assert rep_ext.chunks_total == 4
+        assert rep_ext.chunks_deleted == 1
+        assert _occupied_local_coords(reg_ext) == {(0, 0), (4, 0), (12, 0)}
+        assert ext_ent_mcc.exists()
+        assert ext_ent_mcc.read_bytes() == b"external-entities-chunk"
+        assert ext_poi_mcc.exists()
+        assert ext_poi_mcc.read_bytes() == b"external-poi-chunk"
+
+    def test_relative_dot_world_dir_discovers_paper_siblings_and_enforces_session_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        server = tmp_path / "paper_server"
+        world = server / "world"
+        nether = server / "world_nether"
+        end = server / "world_the_end"
+        (world / "sub").mkdir(parents=True)
+
+        for reg_dir in (
+            world / "region",
+            nether / "DIM-1" / "region",
+            end / "DIM1" / "region",
+        ):
+            _write_region_mca(
+                reg_dir,
+                0,
+                0,
+                {
+                    (0, 0): (
+                        _encode_chunk_payload(_chunk_nbt(inhabited_time=50)),
+                        COMPRESSION_ZLIB,
+                        1,
+                    ),
+                    (5, 5): (
+                        _encode_chunk_payload(_chunk_nbt(inhabited_time=0)),
+                        COMPRESSION_ZLIB,
+                        2,
+                    ),
+                },
+            )
+
+        monkeypatch.chdir(world)
+
+        # Sibling session.lock MUST be enforced for both Path(".") and Path("sub/..")
+        nether_lock = nether / "session.lock"
+        nether_lock.write_bytes(b"locked")
+        with pytest.raises(PrunerSafetyError, match="session.lock"):
+            prune_world_offline(Path("."), PruneOptions(dry_run=True))
+        with pytest.raises(PrunerSafetyError, match="session.lock"):
+            prune_world_offline(Path("sub/.."), PruneOptions(dry_run=True))
+
+        # Removing lock discovers and prunes all 3 Paper dimensions from '.' and 'sub/..'
+        nether_lock.unlink()
+        dry_sub = prune_world_offline(Path("sub/.."), PruneOptions(dry_run=True))
+        assert len(dry_sub.dimensions) == 3
+        assert dry_sub.chunks_total == 6
+        assert dry_sub.chunks_deleted == 3
+
+        applied_dot = prune_world_offline(Path("."), PruneOptions(dry_run=False))
+        assert len(applied_dot.dimensions) == 3
+        assert applied_dot.chunks_total == 6
+        assert applied_dot.chunks_deleted == 3
+        assert {d.name for d in applied_dot.dimensions} == {
+            "overworld",
+            "world_nether/DIM-1",
+            "world_the_end/DIM1",
+        }

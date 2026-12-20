@@ -245,6 +245,10 @@ class _DiscoveredDimension:
     data_roots: tuple[Path, ...]
 
 
+_FileStatFingerprint = tuple[int, int, int, int]
+_HeldLockInfo = tuple[int, int]
+
+
 @dataclass(frozen=True, slots=True)
 class _RegionMeta:
     rx: int
@@ -254,6 +258,15 @@ class _RegionMeta:
     compacted_size: int
     is_empty: bool
     slot_sectors: dict[int, int]
+    stat_fp: _FileStatFingerprint
+
+
+@dataclass(frozen=True, slots=True)
+class _AuxRegionMeta:
+    path: Path
+    raw_size: int
+    slot_sectors: dict[int, int]
+    stat_fp: _FileStatFingerprint
 
 
 _McaAction = Literal["keep", "compact", "delete"]
@@ -264,18 +277,23 @@ class _PlannedMcaMutation:
     path: Path
     action: _McaAction
     deleted_slot_indices: frozenset[int]
+    expected_stat: _FileStatFingerprint | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _DimensionPlan:
     stats: PruneDimensionStats
     mca_mutations: tuple[_PlannedMcaMutation, ...]
-    mccs_to_delete: tuple[Path, ...]
+    mccs_to_delete: tuple[tuple[Path, _FileStatFingerprint], ...]
 
 
 # ---------------------------------------------------------------------------
 # Low-level symlink-safe & atomic I/O helpers
 # ---------------------------------------------------------------------------
+
+
+def _stat_fingerprint(st: os.stat_result) -> _FileStatFingerprint:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _assert_not_symlink(path: Path, *, label: str) -> None:
@@ -288,8 +306,56 @@ def _assert_not_symlink(path: Path, *, label: str) -> None:
         raise PrunerSafetyError(f"Unable to inspect {label} at {path}: {exc}") from exc
 
 
-def _read_file_nofollow(path: Path, *, max_bytes: int, label: str) -> bytes:
-    """Read a regular non-symlink file bounded at ``max_bytes`` using ``O_NOFOLLOW``."""
+def _assert_world_dir_no_symlink(world_dir: Path) -> None:
+    """Reject symlinked ``world_dir`` and symlinked intermediate relative segments before ``..``."""
+    _assert_not_symlink(world_dir, label="world directory")
+    if not world_dir.is_absolute() and ".." in world_dir.parts:
+        prefix = Path()
+        for part in world_dir.parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                break
+            prefix = prefix / part
+            _assert_not_symlink(prefix, label="world directory component")
+
+
+def _verify_unchanged_before_mutation(
+    path: Path,
+    expected_stat: _FileStatFingerprint | None,
+    *,
+    label: str,
+) -> None:
+    """Verify ``path`` is a regular non-symlink file whose stat still matches ``expected_stat``."""
+    _assert_not_symlink(path, label=label)
+    if expected_stat is None:
+        return
+    try:
+        st = path.lstat()
+    except FileNotFoundError as exc:
+        raise PrunerSafetyError(
+            f"Refusing to mutate {label} modified concurrently since scan (removed): {path}"
+        ) from exc
+    except OSError as exc:
+        raise PrunerSafetyError(f"Unable to inspect {label} at {path}: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise PrunerSafetyError(f"Refusing symlinked {label}: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise PrunerSafetyError(f"Refusing non-regular {label}: {path}")
+    if _stat_fingerprint(st) != expected_stat:
+        raise PrunerSafetyError(
+            f"Refusing to mutate {label} modified concurrently since scan: {path}"
+        )
+
+
+def _read_file_nofollow_with_stat(
+    path: Path,
+    *,
+    max_bytes: int,
+    label: str,
+) -> tuple[bytes, _FileStatFingerprint]:
+    """Read a regular non-symlink file via ``O_NOFOLLOW`` and return ``(data, stat_fp)``."""
     _assert_not_symlink(path, label=label)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
@@ -300,12 +366,13 @@ def _read_file_nofollow(path: Path, *, max_bytes: int, label: str) -> bytes:
         raise
 
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        st_before = os.fstat(fd)
+        if not stat.S_ISREG(st_before.st_mode):
             raise PrunerSafetyError(f"Refusing non-regular {label}: {path}")
-        if st.st_size > max_bytes:
+        if st_before.st_size > max_bytes:
             raise _FileTooLargeError(
-                f"{label} {path} size {st.st_size} exceeds maximum allowed {max_bytes} bytes."
+                f"{label} {path} size {st_before.st_size} exceeds maximum "
+                f"allowed {max_bytes} bytes."
             )
         chunks: list[bytes] = []
         total = 0
@@ -319,9 +386,19 @@ def _read_file_nofollow(path: Path, *, max_bytes: int, label: str) -> bytes:
                     f"{label} {path} grew beyond maximum allowed {max_bytes} bytes."
                 )
             chunks.append(piece)
-        return b"".join(chunks)
+        st_after = os.fstat(fd)
+        fp_before = _stat_fingerprint(st_before)
+        if _stat_fingerprint(st_after) != fp_before:
+            raise PrunerSafetyError(f"{label} modified concurrently while reading: {path}")
+        return b"".join(chunks), fp_before
     finally:
         os.close(fd)
+
+
+def _read_file_nofollow(path: Path, *, max_bytes: int, label: str) -> bytes:
+    """Read a regular non-symlink file bounded at ``max_bytes`` using ``O_NOFOLLOW``."""
+    data, _ = _read_file_nofollow_with_stat(path, max_bytes=max_bytes, label=label)
+    return data
 
 
 def _fsync_directory_best_effort(directory: Path) -> None:
@@ -339,11 +416,16 @@ def _fsync_directory_best_effort(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def _atomic_write_nofollow(target: Path, data: bytes) -> None:
+def _atomic_write_nofollow(
+    target: Path,
+    data: bytes,
+    *,
+    expected_stat: _FileStatFingerprint | None = None,
+) -> None:
     """Atomically replace ``target`` via ``O_NOFOLLOW`` temp file, ``fsync``, and replace."""
     parent = target.parent
     _assert_not_symlink(parent, label="region directory")
-    _assert_not_symlink(target, label=".mca file")
+    _verify_unchanged_before_mutation(target, expected_stat, label=".mca file")
 
     tmp_path = parent / f".ph-prune-{secrets.token_hex(8)}.tmp"
     flags = (
@@ -368,7 +450,7 @@ def _atomic_write_nofollow(target: Path, data: bytes) -> None:
         os.close(fd)
         fd = None
 
-        _assert_not_symlink(target, label=".mca file")
+        _verify_unchanged_before_mutation(target, expected_stat, label=".mca file")
         os.replace(tmp_path, target)
         _fsync_directory_best_effort(parent)
     except BaseException:
@@ -379,8 +461,18 @@ def _atomic_write_nofollow(target: Path, data: bytes) -> None:
         raise
 
 
-def _safe_unlink(path: Path, *, label: str) -> None:
-    """Unlink ``path`` only after verifying it is a regular non-symlink file."""
+def _safe_unlink(
+    path: Path,
+    *,
+    label: str,
+    expected_stat: _FileStatFingerprint | None = None,
+) -> None:
+    """Unlink ``path`` only after verifying it is regular, non-symlink, and unchanged."""
+    if expected_stat is not None:
+        _verify_unchanged_before_mutation(path, expected_stat, label=label)
+        path.unlink()
+        return
+
     _assert_not_symlink(path, label=label)
     try:
         st = path.lstat()
@@ -398,13 +490,48 @@ def _safe_unlink(path: Path, *, label: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _probe_session_lock(lock_path: Path, *, ignore_stale: bool) -> None:
-    """Verify ``session.lock`` is absent, or unlocked when ``ignore_stale=True``."""
+def _release_posix_lock(fd: int, *, flock_acquired: bool, lockf_acquired: bool) -> None:
+    if sys.platform != "win32":
+        import fcntl
+
+        if lockf_acquired:
+            with contextlib.suppress(OSError):
+                fcntl.lockf(fd, fcntl.LOCK_UN)
+        if flock_acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _release_win32_lock(fd: int, *, locked: bool) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        if locked:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def _probe_session_lock(
+    lock_path: Path,
+    *,
+    ignore_stale: bool,
+    hold_stack: contextlib.ExitStack | None = None,
+) -> _HeldLockInfo | None:
+    """Verify ``session.lock`` is absent, or unlocked when ``ignore_stale=True``.
+
+    When ``hold_stack`` is provided and an unlocked stale ``session.lock`` exists,
+    keeps the non-truncating exclusive lock held in ``hold_stack`` until exit.
+    """
     _assert_not_symlink(lock_path, label="session.lock")
     try:
         st = lock_path.lstat()
     except FileNotFoundError:
-        return
+        return None
     except OSError as exc:
         raise PrunerSafetyError(f"Unable to inspect session.lock at {lock_path}: {exc}") from exc
 
@@ -442,8 +569,10 @@ def _probe_session_lock(lock_path: Path, *, ignore_stale: bool) -> None:
 
         flock_acquired = False
         lockf_acquired = False
+        transferred = False
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            fd_st = os.fstat(fd)
+            if not stat.S_ISREG(fd_st.st_mode):
                 raise PrunerSafetyError(f"Refusing non-regular session.lock: {lock_path}")
             # Test BOTH BSD flock and POSIX lockf/F_SETLK (Java FileChannel.tryLock).
             try:
@@ -461,14 +590,24 @@ def _probe_session_lock(lock_path: Path, *, ignore_stale: bool) -> None:
                 raise PrunerSafetyError(
                     f"session.lock is actively locked by a running process: {lock_path}"
                 ) from exc
+
+            dev_ino = (fd_st.st_dev, fd_st.st_ino)
+            if hold_stack is not None:
+                hold_stack.callback(
+                    _release_posix_lock,
+                    fd,
+                    flock_acquired=flock_acquired,
+                    lockf_acquired=lockf_acquired,
+                )
+                transferred = True
+            return dev_ino
         finally:
-            if lockf_acquired:
-                with contextlib.suppress(OSError):
-                    fcntl.lockf(fd, fcntl.LOCK_UN)
-            if flock_acquired:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            if not transferred:
+                _release_posix_lock(
+                    fd,
+                    flock_acquired=flock_acquired,
+                    lockf_acquired=lockf_acquired,
+                )
     else:
         import msvcrt
 
@@ -481,7 +620,11 @@ def _probe_session_lock(lock_path: Path, *, ignore_stale: bool) -> None:
             ) from exc
 
         locked = False
+        transferred = False
         try:
+            fd_st = os.fstat(fd)
+            if not stat.S_ISREG(fd_st.st_mode):
+                raise PrunerSafetyError(f"Refusing non-regular session.lock: {lock_path}")
             os.lseek(fd, 0, os.SEEK_SET)
             try:
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
@@ -490,12 +633,55 @@ def _probe_session_lock(lock_path: Path, *, ignore_stale: bool) -> None:
                 raise PrunerSafetyError(
                     f"session.lock is actively locked by a running process: {lock_path}"
                 ) from exc
+
+            dev_ino = (fd_st.st_dev, fd_st.st_ino)
+            if hold_stack is not None:
+                hold_stack.callback(_release_win32_lock, fd, locked=locked)
+                transferred = True
+            return dev_ino
         finally:
-            if locked:
-                with contextlib.suppress(OSError):
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            os.close(fd)
+            if not transferred:
+                _release_win32_lock(fd, locked=locked)
+
+
+def _reverify_locks_before_apply(
+    lock_roots: Sequence[Path],
+    held_locks: dict[Path, _HeldLockInfo],
+) -> None:
+    """Re-verify offline lock and Java invariants right before Pass 3 mutates disk."""
+    for lock_root in lock_roots:
+        lock_path = lock_root / "session.lock"
+        _assert_not_symlink(lock_path, label="session.lock")
+        held_dev_ino = held_locks.get(lock_root.resolve())
+        if held_dev_ino is not None:
+            try:
+                st = lock_path.lstat()
+            except OSError as exc:
+                raise PrunerSafetyError(
+                    f"Held session.lock disappeared or became unreadable before apply: {lock_path}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise PrunerSafetyError(
+                    f"Held session.lock replaced by non-regular entry before apply: {lock_path}"
+                )
+            if (st.st_dev, st.st_ino) != held_dev_ino:
+                raise PrunerSafetyError(
+                    f"Held session.lock was replaced concurrently before apply: {lock_path}"
+                )
+        else:
+            try:
+                lock_path.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise PrunerSafetyError(
+                    f"Unable to re-check session.lock at {lock_path}: {exc}"
+                ) from exc
+            else:
+                raise PrunerSafetyError(
+                    f"Refusing to apply prune: session.lock appeared during scan at {lock_path}."
+                )
+    _check_running_java_processes(lock_roots)
 
 
 def _check_running_java_processes(root_dirs: Sequence[Path]) -> None:
@@ -668,7 +854,11 @@ def _walk_dimension_tree(
     _visit(tree_root, 0)
 
 
-def _discover_dimensions(world_dir: Path) -> tuple[list[_DiscoveredDimension], list[Path]]:
+def _discover_dimensions(
+    world_dir: Path,
+    *,
+    resolved_world: Path | None = None,
+) -> tuple[list[_DiscoveredDimension], list[Path]]:
     """Discover Vanilla, Paper, modded, and MC 26.1+ dimensions without following symlinks."""
     discovered: list[_DiscoveredDimension] = []
     seen_region_dirs: set[Path] = set()
@@ -684,9 +874,16 @@ def _discover_dimensions(world_dir: Path) -> tuple[list[_DiscoveredDimension], l
     )
 
     # Paper / Spigot sibling dimensions: <world>_nether and <world>_the_end in the same parent.
-    base_name = world_dir.name
-    parent_dir = world_dir.parent
-    if parent_dir != world_dir and base_name and not base_name.endswith(("_nether", "_the_end")):
+    # Resolve from canonical_world so relative/dot paths (Path("."), Path("sub/..")) work.
+    canonical_world = world_dir.resolve() if resolved_world is None else resolved_world
+    base_name = canonical_world.name
+    parent_dir = canonical_world.parent
+    if (
+        parent_dir != canonical_world
+        and base_name
+        and base_name not in (".", "..")
+        and not base_name.endswith(("_nether", "_the_end"))
+    ):
         for suffix in ("_nether", "_the_end"):
             sibling = parent_dir / f"{base_name}{suffix}"
             if _looks_like_paper_sibling_world(sibling):
@@ -923,13 +1120,45 @@ def _expand_chebyshev_buffer(
     return buffered
 
 
+def _plan_aux_from_meta(
+    meta: _AuxRegionMeta,
+    deleted_slot_indices: frozenset[int],
+) -> tuple[_PlannedMcaMutation, int, int]:
+    """Plan lockstep deletion/compaction from already-scanned auxiliary region metadata."""
+    aux_deleted = frozenset(idx for idx in meta.slot_sectors if idx in deleted_slot_indices)
+    kept_indices = [idx for idx in meta.slot_sectors if idx not in deleted_slot_indices]
+    raw_size = meta.raw_size
+
+    if not kept_indices:
+        return (
+            _PlannedMcaMutation(meta.path, "delete", aux_deleted, meta.stat_fp),
+            raw_size,
+            0,
+        )
+
+    new_size = (2 + sum(meta.slot_sectors[idx] for idx in kept_indices)) * SECTOR_BYTES
+    if aux_deleted or new_size < raw_size:
+        return (
+            _PlannedMcaMutation(meta.path, "compact", aux_deleted, meta.stat_fp),
+            raw_size,
+            new_size,
+        )
+
+    return _PlannedMcaMutation(meta.path, "keep", frozenset(), meta.stat_fp), raw_size, raw_size
+
+
 def _plan_aux_mca(
     aux_path: Path,
     deleted_slot_indices: frozenset[int],
-) -> tuple[_PlannedMcaMutation, int, int]:
-    """Plan lockstep deletion/compaction for a sibling ``entities/`` or ``poi/`` ``.mca`` file."""
+) -> tuple[_PlannedMcaMutation, int, int, bool]:
+    """Plan lockstep deletion/compaction for a sibling ``entities/`` or ``poi/`` ``.mca`` file.
+
+    Returns ``(mutation, bytes_before, bytes_after, is_corrupt)``.
+    """
     try:
-        raw = _read_file_nofollow(aux_path, max_bytes=DEFAULT_MAX_MCA_BYTES, label="aux .mca file")
+        raw, stat_fp = _read_file_nofollow_with_stat(
+            aux_path, max_bytes=DEFAULT_MAX_MCA_BYTES, label="aux .mca file"
+        )
         split_res = split_mca_chunks(raw)
     except (AnvilFormatError, _FileTooLargeError, OSError) as exc:
         logger.warning("Skipping corrupt auxiliary .mca %s (fail-closed): %s", aux_path, exc)
@@ -937,21 +1166,16 @@ def _plan_aux_mca(
             size = aux_path.lstat().st_size
         except OSError:
             size = 0
-        return _PlannedMcaMutation(aux_path, "keep", frozenset()), size, size
+        return _PlannedMcaMutation(aux_path, "keep", frozenset()), size, size, True
 
-    slot_sectors = _slot_sectors_from_split(split_res)
-    aux_deleted = frozenset(idx for idx in slot_sectors if idx in deleted_slot_indices)
-    kept_indices = [idx for idx in slot_sectors if idx not in deleted_slot_indices]
-    raw_size = split_res.raw_size
-
-    if not kept_indices:
-        return _PlannedMcaMutation(aux_path, "delete", aux_deleted), raw_size, 0
-
-    new_size = (2 + sum(slot_sectors[idx] for idx in kept_indices)) * SECTOR_BYTES
-    if aux_deleted or new_size < raw_size:
-        return _PlannedMcaMutation(aux_path, "compact", aux_deleted), raw_size, new_size
-
-    return _PlannedMcaMutation(aux_path, "keep", frozenset()), raw_size, raw_size
+    meta = _AuxRegionMeta(
+        path=aux_path,
+        raw_size=split_res.raw_size,
+        slot_sectors=_slot_sectors_from_split(split_res),
+        stat_fp=stat_fp,
+    )
+    mut, before, after = _plan_aux_from_meta(meta, deleted_slot_indices)
+    return mut, before, after, False
 
 
 # ---------------------------------------------------------------------------
@@ -979,6 +1203,13 @@ def _plan_dimension(
     bytes_after = 0
 
     region_metas: list[_RegionMeta] = []
+    entities_metas: dict[tuple[int, int], _AuxRegionMeta] = {}
+    poi_metas: dict[tuple[int, int], _AuxRegionMeta] = {}
+    corrupt_region_regions: set[tuple[int, int]] = set()
+    corrupt_entities_regions: set[tuple[int, int]] = set()
+    corrupt_poi_regions: set[tuple[int, int]] = set()
+    corrupt_aux_sizes: dict[tuple[str, int, int], int] = {}
+
     all_chunks: set[tuple[int, int]] = set()
     core_kept: set[tuple[int, int]] = set()
     buffer_extra_seeds: set[tuple[int, int]] = set()
@@ -987,13 +1218,14 @@ def _plan_dimension(
     for (rx, rz), reg_path in sorted(region_mcas.items()):
         regions_scanned += 1
         try:
-            raw_bytes = _read_file_nofollow(
+            raw_bytes, reg_stat_fp = _read_file_nofollow_with_stat(
                 reg_path, max_bytes=DEFAULT_MAX_MCA_BYTES, label="region .mca file"
             )
             reg_split = split_mca_chunks(raw_bytes)
         except (AnvilFormatError, _FileTooLargeError, OSError) as exc:
             logger.warning("Keeping corrupt region .mca %s untouched: %s", reg_path, exc)
             regions_corrupt += 1
+            corrupt_region_regions.add((rx, rz))
             buffer_extra_seeds.update(_region_perimeter_coords(rx, rz))
             try:
                 corrupt_size = reg_path.lstat().st_size
@@ -1003,26 +1235,63 @@ def _plan_dimension(
             bytes_after += corrupt_size
             continue
 
-        # In aggressive mode, lazily load sibling entities/r.<rx>.<rz>.mca for this region only.
+        # Load sibling entities/ and poi/ .mca for this region in BOTH safe and aggressive
+        # modes so corrupt auxiliary files and external .mcc slots fail closed.
         ent_split: SplitMcaResult | None = None
         entities_corrupt = False
-        if options.mode == "aggressive":
-            ent_path = entities_mcas.get((rx, rz))
-            if ent_path is not None:
+        ent_path = entities_mcas.get((rx, rz))
+        if ent_path is not None:
+            try:
+                ent_raw, ent_stat_fp = _read_file_nofollow_with_stat(
+                    ent_path, max_bytes=DEFAULT_MAX_MCA_BYTES, label="entities .mca file"
+                )
+                ent_split = split_mca_chunks(ent_raw)
+                entities_metas[(rx, rz)] = _AuxRegionMeta(
+                    path=ent_path,
+                    raw_size=ent_split.raw_size,
+                    slot_sectors=_slot_sectors_from_split(ent_split),
+                    stat_fp=ent_stat_fp,
+                )
+            except (AnvilFormatError, _FileTooLargeError, OSError) as exc:
+                logger.warning(
+                    "Entities .mca %s is unreadable; protecting region (%d, %d): %s",
+                    ent_path,
+                    rx,
+                    rz,
+                    exc,
+                )
+                entities_corrupt = True
+                corrupt_entities_regions.add((rx, rz))
                 try:
-                    ent_raw = _read_file_nofollow(
-                        ent_path, max_bytes=DEFAULT_MAX_MCA_BYTES, label="entities .mca file"
-                    )
-                    ent_split = split_mca_chunks(ent_raw)
-                except (AnvilFormatError, _FileTooLargeError, OSError) as exc:
-                    logger.warning(
-                        "Entities .mca %s is unreadable; protecting region (%d, %d): %s",
-                        ent_path,
-                        rx,
-                        rz,
-                        exc,
-                    )
-                    entities_corrupt = True
+                    corrupt_aux_sizes[("entities", rx, rz)] = ent_path.lstat().st_size
+                except OSError:
+                    corrupt_aux_sizes[("entities", rx, rz)] = 0
+
+        poi_split: SplitMcaResult | None = None
+        poi_path = poi_mcas.get((rx, rz))
+        if poi_path is not None:
+            try:
+                poi_raw, poi_stat_fp = _read_file_nofollow_with_stat(
+                    poi_path, max_bytes=DEFAULT_MAX_MCA_BYTES, label="poi .mca file"
+                )
+                poi_split = split_mca_chunks(poi_raw)
+                poi_metas[(rx, rz)] = _AuxRegionMeta(
+                    path=poi_path,
+                    raw_size=poi_split.raw_size,
+                    slot_sectors=_slot_sectors_from_split(poi_split),
+                    stat_fp=poi_stat_fp,
+                )
+            except (AnvilFormatError, _FileTooLargeError, OSError) as exc:
+                logger.warning(
+                    "Skipping corrupt auxiliary .mca %s (fail-closed): %s",
+                    poi_path,
+                    exc,
+                )
+                corrupt_poi_regions.add((rx, rz))
+                try:
+                    corrupt_aux_sizes[("poi", rx, rz)] = poi_path.lstat().st_size
+                except OSError:
+                    corrupt_aux_sizes[("poi", rx, rz)] = 0
 
         region_metas.append(
             _RegionMeta(
@@ -1033,6 +1302,7 @@ def _plan_dimension(
                 compacted_size=reg_split.compacted_size,
                 is_empty=reg_split.is_empty,
                 slot_sectors=_slot_sectors_from_split(reg_split),
+                stat_fp=reg_stat_fp,
             )
         )
 
@@ -1046,6 +1316,17 @@ def _plan_dimension(
 
             # Fail-safe KEEP rules (both safe and aggressive modes)
             if slot.is_external:
+                core_kept.add(coord)
+                continue
+            if entities_corrupt:
+                core_kept.add(coord)
+                continue
+            ent_slot = ent_split.slots[slot.slot_idx] if ent_split is not None else None
+            if ent_slot is not None and ent_slot.is_external:
+                core_kept.add(coord)
+                continue
+            poi_slot = poi_split.slots[slot.slot_idx] if poi_split is not None else None
+            if poi_slot is not None and poi_slot.is_external:
                 core_kept.add(coord)
                 continue
             if coord in forced_chunks:
@@ -1099,27 +1380,22 @@ def _plan_dimension(
                     core_kept.add(coord)
                     continue
 
-                if entities_corrupt:
-                    core_kept.add(coord)
-                    continue
-                if ent_split is not None:
-                    ent_slot = ent_split.slots[slot.slot_idx]
-                    if ent_slot is not None:
-                        if ent_slot.is_external or ent_slot.payload_size == 0:
+                if ent_split is not None and ent_slot is not None:
+                    if ent_slot.payload_size == 0:
+                        core_kept.add(coord)
+                        continue
+                    try:
+                        ent_nbt = decode_anvil_chunk_nbt(
+                            ent_slot.compression_type,
+                            ent_split.blobs[ent_slot.blob_hash],
+                            max_raw_bytes=MAX_RAW_NBT_BYTES,
+                        )
+                        if parse_entities_have_protected(ent_nbt):
                             core_kept.add(coord)
                             continue
-                        try:
-                            ent_nbt = decode_anvil_chunk_nbt(
-                                ent_slot.compression_type,
-                                ent_split.blobs[ent_slot.blob_hash],
-                                max_raw_bytes=MAX_RAW_NBT_BYTES,
-                            )
-                            if parse_entities_have_protected(ent_nbt):
-                                core_kept.add(coord)
-                                continue
-                        except (NbtCodecError, AnvilFormatError, KeyError, OSError):
-                            core_kept.add(coord)
-                            continue
+                    except (NbtCodecError, AnvilFormatError, KeyError, OSError):
+                        core_kept.add(coord)
+                        continue
 
     # Pass 2: cross-region Chebyshev buffer expansion across the entire dimension
     candidate_deletes = all_chunks - core_kept
@@ -1138,6 +1414,7 @@ def _plan_dimension(
     mca_mutations: list[_PlannedMcaMutation] = []
 
     for meta in region_metas:
+        reg_key = (meta.rx, meta.rz)
         reg_deleted_slots = frozenset(
             idx
             for idx in meta.slot_sectors
@@ -1148,41 +1425,64 @@ def _plan_dimension(
         bytes_before += meta.raw_size
         if not kept_indices:
             regions_deleted += 1
-            mca_mutations.append(_PlannedMcaMutation(meta.path, "delete", reg_deleted_slots))
+            mca_mutations.append(
+                _PlannedMcaMutation(meta.path, "delete", reg_deleted_slots, meta.stat_fp)
+            )
         else:
             new_size = (2 + sum(meta.slot_sectors[idx] for idx in kept_indices)) * SECTOR_BYTES
             if reg_deleted_slots or new_size < meta.raw_size:
                 regions_compacted += 1
                 bytes_after += new_size
-                mca_mutations.append(_PlannedMcaMutation(meta.path, "compact", reg_deleted_slots))
+                mca_mutations.append(
+                    _PlannedMcaMutation(meta.path, "compact", reg_deleted_slots, meta.stat_fp)
+                )
             else:
                 bytes_after += meta.raw_size
 
         # Plan lockstep mutations for sibling entities/ and poi/ .mca files
-        for aux_map in (entities_mcas, poi_mcas):
-            aux_path = aux_map.get((meta.rx, meta.rz))
-            if aux_path is None:
+        for aux_kind, aux_metas, corrupt_aux_set in (
+            ("entities", entities_metas, corrupt_entities_regions),
+            ("poi", poi_metas, corrupt_poi_regions),
+        ):
+            if reg_key in corrupt_aux_set:
+                c_size = corrupt_aux_sizes.get((aux_kind, meta.rx, meta.rz), 0)
+                bytes_before += c_size
+                bytes_after += c_size
                 continue
-            aux_mut, aux_before, aux_after = _plan_aux_mca(aux_path, reg_deleted_slots)
+            aux_meta = aux_metas.get(reg_key)
+            if aux_meta is None:
+                continue
+            aux_mut, aux_before, aux_after = _plan_aux_from_meta(aux_meta, reg_deleted_slots)
             bytes_before += aux_before
             bytes_after += aux_after
             if aux_mut.action != "keep":
                 mca_mutations.append(aux_mut)
 
-    # Plan sibling .mcc removals strictly for deleted chunks across region/, entities/, poi/
-    mccs_to_delete: list[Path] = []
+    # Plan sibling .mcc removals strictly for deleted chunks across non-corrupt directories
+    mccs_to_delete: list[tuple[Path, _FileStatFingerprint]] = []
     for coord in sorted(deleted_chunks):
-        for mcc_map in (region_mccs, entities_mccs, poi_mccs):
+        reg_key = (coord[0] >> 5, coord[1] >> 5)
+        for mcc_map, corrupt_set in (
+            (region_mccs, corrupt_region_regions),
+            (entities_mccs, corrupt_entities_regions),
+            (poi_mccs, corrupt_poi_regions),
+        ):
+            if reg_key in corrupt_set:
+                continue
             mcc_path = mcc_map.get(coord)
             if mcc_path is None:
                 continue
             _assert_not_symlink(mcc_path, label=".mcc file")
             try:
-                mcc_size = mcc_path.lstat().st_size
-            except OSError:
-                mcc_size = 0
-            bytes_before += mcc_size
-            mccs_to_delete.append(mcc_path)
+                mcc_st = mcc_path.lstat()
+            except OSError as exc:
+                raise PrunerSafetyError(
+                    f"Unable to inspect .mcc file at {mcc_path}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(mcc_st.st_mode) or not stat.S_ISREG(mcc_st.st_mode):
+                raise PrunerSafetyError(f"Refusing non-regular .mcc file: {mcc_path}")
+            bytes_before += mcc_st.st_size
+            mccs_to_delete.append((mcc_path, _stat_fingerprint(mcc_st)))
 
     stats = PruneDimensionStats(
         name=dim.name,
@@ -1212,21 +1512,39 @@ def _apply_mca_mutation(mutation: _PlannedMcaMutation) -> None:
     if mutation.action == "keep":
         return
     if mutation.action == "delete":
-        _safe_unlink(mutation.path, label=".mca file")
+        _safe_unlink(
+            mutation.path,
+            label=".mca file",
+            expected_stat=mutation.expected_stat,
+        )
         return
 
-    raw = _read_file_nofollow(mutation.path, max_bytes=DEFAULT_MAX_MCA_BYTES, label=".mca file")
+    raw, current_stat = _read_file_nofollow_with_stat(
+        mutation.path, max_bytes=DEFAULT_MAX_MCA_BYTES, label=".mca file"
+    )
+    if mutation.expected_stat is not None and current_stat != mutation.expected_stat:
+        raise PrunerSafetyError(
+            f"Refusing to compact .mca file modified concurrently since scan: {mutation.path}"
+        )
     split_res = split_mca_chunks(raw)
     kept_slots = tuple(
         None if idx in mutation.deleted_slot_indices else slot
         for idx, slot in enumerate(split_res.slots)
     )
     if all(slot is None for slot in kept_slots):
-        _safe_unlink(mutation.path, label=".mca file")
+        _safe_unlink(
+            mutation.path,
+            label=".mca file",
+            expected_stat=mutation.expected_stat,
+        )
         return
 
     compacted = assemble_mca(kept_slots, split_res.blobs.__getitem__)
-    _atomic_write_nofollow(mutation.path, compacted)
+    _atomic_write_nofollow(
+        mutation.path,
+        compacted,
+        expected_stat=mutation.expected_stat,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1251,7 +1569,7 @@ def prune_world_offline(
         world_dir = Path(world_dir)
 
     # 1. Validate world_dir itself (symlink check BEFORE exists/is_dir)
-    _assert_not_symlink(world_dir, label="world directory")
+    _assert_world_dir_no_symlink(world_dir)
     if not world_dir.exists() or not world_dir.is_dir():
         raise PrunerSafetyError(
             f"World directory does not exist or is not a directory: {world_dir}"
@@ -1261,51 +1579,59 @@ def prune_world_offline(
         raise PrunerSafetyError(f"Refusing to prune filesystem root: {resolved_world}")
 
     # 2. Discover dimensions & lock roots (rejects symlinks everywhere)
-    dimensions, lock_roots = _discover_dimensions(world_dir)
+    dimensions, lock_roots = _discover_dimensions(world_dir, resolved_world=resolved_world)
 
-    # 3. Strict offline safety verification across all lock roots
-    for lock_root in lock_roots:
-        _probe_session_lock(
-            lock_root / "session.lock",
-            ignore_stale=options.ignore_stale_session_lock,
-        )
-    _check_running_java_processes(lock_roots)
+    with contextlib.ExitStack() as lock_stack:
+        # 3. Strict offline safety verification across all lock roots; when dry_run=False
+        # and ignore_stale_session_lock=True, keep exclusive lock fd(s) held until Pass 3 ends.
+        held_locks: dict[Path, _HeldLockInfo] = {}
+        hold_for_apply = lock_stack if not options.dry_run else None
+        for lock_root in lock_roots:
+            held = _probe_session_lock(
+                lock_root / "session.lock",
+                ignore_stale=options.ignore_stale_session_lock,
+                hold_stack=hold_for_apply,
+            )
+            if held is not None and hold_for_apply is not None:
+                held_locks[lock_root.resolve()] = held
+        _check_running_java_processes(lock_roots)
 
-    # 4. Pass 1 + Pass 2: read-only scan and plan across ALL dimensions (zero mutations)
-    dim_plans = [_plan_dimension(dim, options) for dim in dimensions]
+        # 4. Pass 1 + Pass 2: read-only scan and plan across ALL dimensions (zero mutations)
+        dim_plans = [_plan_dimension(dim, options) for dim in dimensions]
 
-    dim_stats = tuple(plan.stats for plan in dim_plans)
-    total_regions_scanned = sum(s.regions_scanned for s in dim_stats)
-    total_regions_compacted = sum(s.regions_compacted for s in dim_stats)
-    total_regions_deleted = sum(s.regions_deleted for s in dim_stats)
-    total_regions_corrupt = sum(s.regions_corrupt for s in dim_stats)
-    total_chunks = sum(s.chunks_total for s in dim_stats)
-    total_kept = sum(s.chunks_kept for s in dim_stats)
-    total_deleted = sum(s.chunks_deleted for s in dim_stats)
-    total_buffered = sum(s.chunks_buffered for s in dim_stats)
-    total_mcc_deleted = sum(s.mcc_deleted for s in dim_stats)
-    total_bytes_before = sum(s.bytes_before for s in dim_stats)
-    total_bytes_after = sum(s.bytes_after for s in dim_stats)
+        dim_stats = tuple(plan.stats for plan in dim_plans)
+        total_regions_scanned = sum(s.regions_scanned for s in dim_stats)
+        total_regions_compacted = sum(s.regions_compacted for s in dim_stats)
+        total_regions_deleted = sum(s.regions_deleted for s in dim_stats)
+        total_regions_corrupt = sum(s.regions_corrupt for s in dim_stats)
+        total_chunks = sum(s.chunks_total for s in dim_stats)
+        total_kept = sum(s.chunks_kept for s in dim_stats)
+        total_deleted = sum(s.chunks_deleted for s in dim_stats)
+        total_buffered = sum(s.chunks_buffered for s in dim_stats)
+        total_mcc_deleted = sum(s.mcc_deleted for s in dim_stats)
+        total_bytes_before = sum(s.bytes_before for s in dim_stats)
+        total_bytes_after = sum(s.bytes_after for s in dim_stats)
 
-    delete_ratio = (total_deleted / total_chunks) if total_chunks > 0 else 0.0
-    exceeds_max = total_chunks > 0 and delete_ratio > float(options.max_delete_ratio)
+        delete_ratio = (total_deleted / total_chunks) if total_chunks > 0 else 0.0
+        exceeds_max = total_chunks > 0 and delete_ratio > float(options.max_delete_ratio)
 
-    # 5. Global max_delete_ratio abort BEFORE touching a single file on disk
-    if not options.dry_run and exceeds_max and not options.allow_high_delete:
-        raise PrunerSafetyError(
-            f"Aborting prune before modifying any files: planned deletion "
-            f"{total_deleted}/{total_chunks} chunks ({delete_ratio * 100.0:.1f}%) "
-            f"exceeds max_delete_ratio ({float(options.max_delete_ratio) * 100.0:.1f}%). "
-            "Pass allow_high_delete=True (--allow-high-delete) to override."
-        )
+        # 5. Global max_delete_ratio abort BEFORE touching a single file on disk
+        if not options.dry_run and exceeds_max and not options.allow_high_delete:
+            raise PrunerSafetyError(
+                f"Aborting prune before modifying any files: planned deletion "
+                f"{total_deleted}/{total_chunks} chunks ({delete_ratio * 100.0:.1f}%) "
+                f"exceeds max_delete_ratio ({float(options.max_delete_ratio) * 100.0:.1f}%). "
+                "Pass allow_high_delete=True (--allow-high-delete) to override."
+            )
 
-    # 6. Pass 3: apply atomic mutations only when dry_run=False
-    if not options.dry_run:
-        for plan in dim_plans:
-            for mutation in plan.mca_mutations:
-                _apply_mca_mutation(mutation)
-            for mcc_path in plan.mccs_to_delete:
-                _safe_unlink(mcc_path, label=".mcc file")
+        # 6. Pass 3: re-verify offline invariants and apply atomic mutations only if dry_run=False
+        if not options.dry_run:
+            _reverify_locks_before_apply(lock_roots, held_locks)
+            for plan in dim_plans:
+                for mutation in plan.mca_mutations:
+                    _apply_mca_mutation(mutation)
+                for mcc_path, mcc_stat in plan.mccs_to_delete:
+                    _safe_unlink(mcc_path, label=".mcc file", expected_stat=mcc_stat)
 
     return PruneReport(
         world_dir=world_dir,

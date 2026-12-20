@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import hashlib
@@ -78,6 +79,7 @@ from peerhost.server.snapshot_store import (
     SnapshotNotFoundError,
     SnapshotPolicyError,
     SnapshotStore,
+    SnapshotStoreError,
     SnapshotValidationError,
 )
 from peerhost.server.world_store import (
@@ -93,6 +95,7 @@ from peerhost.server.world_store import (
 )
 from peerhost.server.ws_hub import WsHub
 from peerhost.shared.paths import validate_safe_identifier
+from peerhost.shared.phb1 import Phb1Error, Phb1TooLargeError, decompress_zstd_strict
 from peerhost.shared.protocol import (
     API_KEY_HEADER,
     BLOB_BATCH_CONTENT_TYPE,
@@ -104,6 +107,7 @@ from peerhost.shared.protocol import (
     ROUTE_WORLD_BLOBS_BATCH,
     ROUTE_WORLD_BLOBS_FETCH,
     ROUTE_WORLD_BLOBS_MISSING,
+    ROUTE_WORLD_BLOBS_PRESIGN,
     ROUTE_WORLD_CONFIG,
     ROUTE_WORLD_EVENTS,
     ROUTE_WORLD_FILES,
@@ -111,11 +115,14 @@ from peerhost.shared.protocol import (
     ROUTE_WORLD_SNAPSHOTS,
     ROUTE_WORLD_WS_CONTROL,
     BlobBatchUploadResponse,
+    BlobPresignRequest,
+    BlobPresignResponse,
     BlobsFetchRequest,
     BlobsMissingRequest,
     BlobsMissingResponse,
     FileUploadResponse,
     SnapshotCommitRequest,
+    SnapshotDeltaResponse,
     SnapshotDetailResponse,
     SnapshotDiffResponse,
     SnapshotListResponse,
@@ -128,6 +135,9 @@ _ALLOWED_BLOB_BATCH_MEDIA_TYPES: frozenset[str] = frozenset(
     {BLOB_BATCH_CONTENT_TYPE, "application/octet-stream"}
 )
 _ZSTD_MEDIA_TYPE: str = "application/zstd"
+_SNAPSHOT_COMMIT_ZSTD_MAX_RATIO: int = 20
+_SNAPSHOT_COMMIT_COMPRESSED_WIRE_CAP_BYTES: int = 32 * 1024 * 1024
+_SNAPSHOT_COMMIT_COMPRESSED_OVERHEAD_BYTES: int = 128
 
 router = APIRouter(tags=["world"])
 
@@ -457,6 +467,9 @@ async def upload_world_file(
     except (InvalidWorldPathError, IntegrityMismatchError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    admin_files = getattr(request.app.state, "admin_files", None)
+    if admin_files is not None:
+        admin_files.invalidate_usage_cache()
     return FileUploadResponse(message="File uploaded successfully")
 
 
@@ -492,6 +505,7 @@ async def download_world_file(
 )
 async def delete_world_file(
     file_path: str,
+    request: Request,
     host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
@@ -527,6 +541,9 @@ async def delete_world_file(
     except InvalidWorldPathError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    admin_files = getattr(request.app.state, "admin_files", None)
+    if admin_files is not None:
+        admin_files.invalidate_usage_cache()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -615,7 +632,7 @@ async def find_missing_blobs(
 )
 async def upload_blob_batch(
     request: Request,
-    host_session: Annotated[tuple[str, VerifiedToken], Depends(require_host_session)],
+    token: Annotated[str, Depends(require_bearer_token)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
@@ -626,8 +643,27 @@ async def upload_blob_batch(
     content_length: Annotated[str | None, Header(alias="Content-Length")] = None,
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> BlobBatchUploadResponse:
-    """Ingest a ``PHB1`` binary blob batch atomically under active Host epoch fencing."""
-    token, verified = host_session
+    """Ingest a ``PHB1`` binary blob batch using lock-free Phase-1 check and Phase-2 fencing."""
+    verified = decode_and_check_revoked_bearer(
+        token, session_store, auth_failure_limiter, client_ip
+    )
+    try:
+        await session_store.verify_active_host_epoch_fast(
+            token,
+            expected_epoch=expected_epoch,
+            verified=verified,
+        )
+    except EpochStaleError:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise
+    except SessionUnauthorizedError as exc:
+        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
     enforce_jti_batch_rate_limit(rate_limiter, settings, "blob_batch", verified.jti)
 
     if content_type is not None and content_type.strip():
@@ -734,6 +770,29 @@ async def fetch_blob_batch(
     )
 
 
+@router.post(
+    ROUTE_WORLD_BLOBS_PRESIGN,
+    status_code=status.HTTP_200_OK,
+    response_model=BlobPresignResponse,
+    dependencies=[
+        Depends(check_download_rate_limit("blob_fetch")),
+        Depends(require_read_auth),
+    ],
+)
+async def presign_blobs(
+    payload: BlobPresignRequest,
+    response: Response,
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+) -> BlobPresignResponse:
+    """Return grouped presigned pack ``Range`` descriptors and fallback/missing hashes."""
+    try:
+        result = await snapshot_store.presign_blob_ranges(payload.hashes)
+    except (InvalidBlobHashError, BlobFormatError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
 @router.get(
     f"{ROUTE_WORLD_BLOBS}/{{blob_hash}}",
     status_code=status.HTTP_200_OK,
@@ -748,9 +807,9 @@ async def get_blob(
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
 ) -> Response:
-    """Stream a single immutable uncompressed BLAKE3 blob via an ``O_NOFOLLOW`` descriptor."""
+    """Serve a single immutable uncompressed BLAKE3 blob from loose shard or packfile."""
     try:
-        fd, size = await snapshot_store.open_blob_handle(blob_hash)
+        _size, is_packed = await snapshot_store.get_blob_info(blob_hash)
     except InvalidBlobHashError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except BlobNotFoundError as exc:
@@ -762,6 +821,38 @@ async def get_blob(
         "Cache-Control": f"{cache_visibility}, max-age=31536000, immutable",
         "ETag": etag,
     }
+    if is_packed:
+        if etag_matches(if_none_match, etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        try:
+            raw_bytes = await snapshot_store.read_blob_bytes(blob_hash)
+        except InvalidBlobHashError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except BlobNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except BlobTooLargeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)
+            ) from exc
+        except (BlobHashMismatchError, BlobFormatError, SnapshotStoreError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Snapshot blob integrity verification failed.",
+            ) from exc
+        return Response(
+            content=raw_bytes,
+            status_code=status.HTTP_200_OK,
+            media_type="application/octet-stream",
+            headers={**headers, "Content-Length": str(len(raw_bytes))},
+        )
+
+    try:
+        fd, size = await snapshot_store.open_blob_handle(blob_hash)
+    except InvalidBlobHashError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except BlobNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
     if etag_matches(if_none_match, etag):
         with contextlib.suppress(OSError):
             os.close(fd)
@@ -771,8 +862,109 @@ async def get_blob(
 
 
 # ---------------------------------------------------------------------------
-# v3 Atomic snapshot endpoints (static /latest* strictly before /{rev:int})
+# v3 Atomic snapshot endpoints (static /latest* & /*/manifest.zst strictly before /{rev:int})
 # ---------------------------------------------------------------------------
+
+
+async def _serve_manifest_zstd(
+    *,
+    rev: int | None,
+    settings: ServerSettings,
+    session_store: SessionStore,
+    snapshot_store: SnapshotStore,
+    ws_hub: WsHub,
+    if_none_match: str | None,
+    node_id: str | None,
+    x_api_key: str | None,
+    authorization: str | None,
+) -> Response:
+    """Stream a ``zstd``-compressed ``SnapshotDetailResponse`` manifest with ETag / 304."""
+    try:
+        summary = await snapshot_store.get_snapshot_summary(rev)
+    except SnapshotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    etag = summary.etag
+    is_not_modified = etag_matches(if_none_match, etag)
+    if not (is_not_modified and _is_wildcard_if_none_match(if_none_match)):
+        await _record_peer_snapshot_sync(
+            node_id=node_id,
+            rev=summary.rev,
+            settings=settings,
+            session_store=session_store,
+            ws_hub=ws_hub,
+            x_api_key=x_api_key,
+            authorization=authorization,
+        )
+    if is_not_modified:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+
+    iterator = snapshot_store.iter_snapshot_manifest_zstd(summary.rev).__aiter__()
+    try:
+        first_chunk = await iterator.__anext__()
+    except StopAsyncIteration:
+        first_chunk = b""
+    except SnapshotNotFoundError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except BaseException:
+        await _close_async_iter(iterator)
+        raise
+
+    headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+    if etag:
+        headers["ETag"] = etag
+    return StreamingResponse(
+        prepend_first_chunk(first_chunk, iterator),
+        media_type=_ZSTD_MEDIA_TYPE,
+        headers=headers,
+    )
+
+
+async def _serve_snapshot_delta(
+    *,
+    base_rev: int,
+    target_rev: int | None,
+    response: Response,
+    settings: ServerSettings,
+    session_store: SessionStore,
+    snapshot_store: SnapshotStore,
+    ws_hub: WsHub,
+    if_none_match: str | None,
+    node_id: str | None,
+    x_api_key: str | None,
+    authorization: str | None,
+) -> SnapshotDeltaResponse | Response:
+    """Return incremental snapshot delta between ``base_rev`` and ``target_rev``."""
+    try:
+        delta = await snapshot_store.get_snapshot_delta(base_rev, target_rev)
+    except SnapshotNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (SnapshotValidationError, ValueError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    etag = delta.summary.etag
+    is_not_modified = etag_matches(if_none_match, etag)
+    if not (is_not_modified and _is_wildcard_if_none_match(if_none_match)):
+        await _record_peer_snapshot_sync(
+            node_id=node_id,
+            rev=delta.summary.rev,
+            settings=settings,
+            session_store=session_store,
+            ws_hub=ws_hub,
+            x_api_key=x_api_key,
+            authorization=authorization,
+        )
+    if is_not_modified:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+    if etag:
+        response.headers["ETag"] = etag
+    return delta
 
 
 @router.get(
@@ -810,17 +1002,19 @@ async def commit_world_snapshot(
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
+    content_encoding: Annotated[str | None, Header(alias="Content-Encoding")] = None,
+    content_length: Annotated[str | None, Header(alias="Content-Length")] = None,
     header_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> SnapshotSummary | JSONResponse:
-    """Atomically commit a new Snapshot inside ``SessionStore.run_if_active_host``."""
-    # DRA-01: Run Bearer auth, revocation, active-host fencing, and JTI rate limit
-    # strictly BEFORE buffering or parsing up to 32 MiB of JSON request body.
+    """Atomically commit a new Snapshot using 2-phase host fencing and optional zstd body."""
+    # DRA-01: Run Bearer auth, revocation, Phase-1 lock-free host fencing, and JTI rate limit
+    # strictly BEFORE reading or decompressing request body bytes.
     verified = decode_and_check_revoked_bearer(
         token, session_store, auth_failure_limiter, client_ip
     )
     enforce_jti_batch_rate_limit(rate_limiter, settings, "snapshot_commit", verified.jti)
     try:
-        await session_store.verify_active_host_claims(
+        await session_store.verify_active_host_epoch_fast(
             token,
             expected_epoch=verified.epoch,
             verified=verified,
@@ -836,7 +1030,91 @@ async def commit_world_snapshot(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    raw_body = await request.body()
+    encoding_normalized = (content_encoding or "").strip().lower()
+    if encoding_normalized in ("", "identity"):
+        is_zstd = False
+    elif encoding_normalized == "zstd":
+        is_zstd = True
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=(
+                f"Unsupported Content-Encoding '{content_encoding}'; "
+                "expected 'identity' or 'zstd'."
+            ),
+        )
+
+    max_raw_bytes = settings.max_snapshot_commit_raw_bytes
+    max_wire_bytes = (
+        min(
+            _SNAPSHOT_COMMIT_COMPRESSED_WIRE_CAP_BYTES,
+            max_raw_bytes + _SNAPSHOT_COMMIT_COMPRESSED_OVERHEAD_BYTES,
+        )
+        if is_zstd
+        else max_raw_bytes
+    )
+
+    if content_length is not None:
+        try:
+            declared_len = int(content_length)
+        except ValueError:
+            declared_len = -1
+        if declared_len > max_wire_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Snapshot commit body exceeds maximum allowed size ({max_wire_bytes} bytes)."
+                ),
+            )
+
+    wire_buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(wire_buf) + len(chunk) > max_wire_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=(
+                    f"Snapshot commit body exceeds maximum allowed size ({max_wire_bytes} bytes)."
+                ),
+            )
+        wire_buf.extend(chunk)
+    wire_bytes = bytes(wire_buf)
+    del wire_buf
+
+    if is_zstd:
+        zstd_sem: asyncio.Semaphore | None = getattr(
+            request.app.state, "snapshot_commit_zstd_semaphore", None
+        )
+        if zstd_sem is None:
+            zstd_sem = asyncio.Semaphore(2)
+            request.app.state.snapshot_commit_zstd_semaphore = zstd_sem
+        try:
+            async with zstd_sem:
+                raw_body = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        decompress_zstd_strict,
+                        wire_bytes,
+                        max_raw_bytes=max_raw_bytes,
+                        max_ratio=_SNAPSHOT_COMMIT_ZSTD_MAX_RATIO,
+                    )
+                )
+        except Phb1TooLargeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=str(exc),
+            ) from exc
+        except Phb1Error as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        finally:
+            del wire_bytes
+    else:
+        raw_body = wire_bytes
+        del wire_bytes
+
     try:
         payload = await anyio.to_thread.run_sync(
             SnapshotCommitRequest.model_validate_json, raw_body
@@ -846,6 +1124,8 @@ async def commit_world_snapshot(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=jsonable_encoder(exc.errors(include_url=False)),
         ) from exc
+    finally:
+        del raw_body
 
     if header_epoch is not None and header_epoch != payload.expected_epoch:
         raise HTTPException(
@@ -874,6 +1154,7 @@ async def commit_world_snapshot(
             raw_bytes_equivalent=payload.raw_bytes_equivalent,
             uploaded_bytes=payload.uploaded_bytes,
             commit_guard=commit_guard,
+            include_files=False,
         )
     except EpochStaleError:
         record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
@@ -915,6 +1196,8 @@ async def commit_world_snapshot(
 
     summary = detail.summary
     request.app.state.head_rev = summary.rev
+    request.app.state.head_world_bytes = summary.total_raw_bytes
+    ws_hub.sync_head_world_bytes(summary.total_raw_bytes)
     ws_hub.record_synced_rev(verified.subject, summary.rev)
     standby_id = ws_hub.election.designated_standby(verified.subject, summary.rev)
     event_payload = {
@@ -945,6 +1228,53 @@ async def commit_world_snapshot(
         response.headers["ETag"] = summary.etag
     response.headers[EPOCH_HEADER] = str(summary.host_epoch)
     return summary
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/latest/manifest.zst",
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(check_rate_limit("manifest")),
+        Depends(require_read_auth),
+    ],
+)
+async def get_latest_world_snapshot_manifest_zstd(
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> Response:
+    """Stream the latest Snapshot JSON manifest compressed with ``zstd``."""
+    return await _serve_manifest_zstd(
+        rev=None,
+        settings=settings,
+        session_store=session_store,
+        snapshot_store=snapshot_store,
+        ws_hub=ws_hub,
+        if_none_match=if_none_match,
+        node_id=node_id,
+        x_api_key=x_api_key,
+        authorization=authorization,
+    )
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/latest/archive",
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(check_download_rate_limit("snapshot_archive")),
+        Depends(require_read_auth),
+    ],
+)
+async def download_latest_world_snapshot_archive(
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+) -> StreamingResponse:
+    """Stream the latest Snapshot revision as a linear ``zstd``-compressed POSIX tar."""
+    return await _start_archive_stream(snapshot_store, None, filename="world-latest.tar.zst")
 
 
 @router.get(
@@ -990,18 +1320,78 @@ async def get_latest_world_snapshot(
 
 
 @router.get(
-    f"{ROUTE_WORLD_SNAPSHOTS}/latest/archive",
+    f"{ROUTE_WORLD_SNAPSHOTS}/{{base_rev:int}}/delta/latest",
     status_code=status.HTTP_200_OK,
+    response_model=SnapshotDeltaResponse,
     dependencies=[
-        Depends(check_download_rate_limit("snapshot_archive")),
+        Depends(check_rate_limit("manifest")),
         Depends(require_read_auth),
     ],
 )
-async def download_latest_world_snapshot_archive(
+async def get_world_snapshot_delta_latest(
+    base_rev: Annotated[int, Path(ge=0, le=MAX_SQLITE_INT64)],
+    response: Response,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
-) -> StreamingResponse:
-    """Stream the latest Snapshot revision as a linear ``zstd``-compressed POSIX tar."""
-    return await _start_archive_stream(snapshot_store, None, filename="world-latest.tar.zst")
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> SnapshotDeltaResponse | Response:
+    """Return incremental file delta from ``base_rev`` to the latest Snapshot revision."""
+    return await _serve_snapshot_delta(
+        base_rev=base_rev,
+        target_rev=None,
+        response=response,
+        settings=settings,
+        session_store=session_store,
+        snapshot_store=snapshot_store,
+        ws_hub=ws_hub,
+        if_none_match=if_none_match,
+        node_id=node_id,
+        x_api_key=x_api_key,
+        authorization=authorization,
+    )
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/{{base_rev:int}}/delta/{{target_rev:int}}",
+    status_code=status.HTTP_200_OK,
+    response_model=SnapshotDeltaResponse,
+    dependencies=[
+        Depends(check_rate_limit("manifest")),
+        Depends(require_read_auth),
+    ],
+)
+async def get_world_snapshot_delta(
+    base_rev: Annotated[int, Path(ge=0, le=MAX_SQLITE_INT64)],
+    target_rev: Annotated[int, Path(ge=1, le=MAX_SQLITE_INT64)],
+    response: Response,
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> SnapshotDeltaResponse | Response:
+    """Return incremental file delta from ``base_rev`` to ``target_rev``."""
+    return await _serve_snapshot_delta(
+        base_rev=base_rev,
+        target_rev=target_rev,
+        response=response,
+        settings=settings,
+        session_store=session_store,
+        snapshot_store=snapshot_store,
+        ws_hub=ws_hub,
+        if_none_match=if_none_match,
+        node_id=node_id,
+        x_api_key=x_api_key,
+        authorization=authorization,
+    )
 
 
 @router.get(
@@ -1025,6 +1415,39 @@ async def diff_world_snapshots(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (SnapshotValidationError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get(
+    f"{ROUTE_WORLD_SNAPSHOTS}/{{rev:int}}/manifest.zst",
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(check_rate_limit("manifest")),
+        Depends(require_read_auth),
+    ],
+)
+async def get_world_snapshot_manifest_zstd(
+    rev: Annotated[int, Path(ge=1, le=MAX_SQLITE_INT64)],
+    settings: Annotated[ServerSettings, Depends(get_settings)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
+    if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+    node_id: Annotated[str | None, Header(alias=NODE_ID_HEADER)] = None,
+    x_api_key: Annotated[str | None, Header(alias=API_KEY_HEADER)] = None,
+    authorization: Annotated[str | None, Header(alias="Authorization")] = None,
+) -> Response:
+    """Stream Snapshot ``rev`` JSON manifest compressed with ``zstd``."""
+    return await _serve_manifest_zstd(
+        rev=rev,
+        settings=settings,
+        session_store=session_store,
+        snapshot_store=snapshot_store,
+        ws_hub=ws_hub,
+        if_none_match=if_none_match,
+        node_id=node_id,
+        x_api_key=x_api_key,
+        authorization=authorization,
+    )
 
 
 @router.get(

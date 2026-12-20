@@ -31,6 +31,11 @@ StandbyMode = Literal["off", "warm", "hot_paper"]
 
 DEFAULT_MIN_RAM_MB: int = 2048
 DEFAULT_MIN_DISK_MB: int = 1024
+DEFAULT_DYNAMIC_DISK_FLOOR_MB: int = 2048
+DEFAULT_WORLD_DISK_MULTIPLIER: float = 1.5
+DEFAULT_MAX_SYNC_STANDBYS: int = 2
+DEFAULT_INCUMBENCY_HYSTERESIS_BONUS: float = 0.08
+DEFAULT_INCUMBENCY_DWELL_SECONDS: float = 900.0
 DEFAULT_COOLDOWN_SECONDS: float = 60.0
 DEFAULT_UNMEASURED_RTT_MS: float = 500.0
 
@@ -138,6 +143,7 @@ class _PeerState:
     ram_free_mb: int = 0
     ram_total_mb: int = 0
     disk_free_mb: int = 0
+    local_world_mb: int = 0
     upload_mbps: float = 0.0
     uptime_seconds: float = 0.0
     crash_count_recent: int = 0
@@ -156,6 +162,9 @@ class StandbyElection:
         min_disk_mb: int = DEFAULT_MIN_DISK_MB,
         default_cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
         default_rtt_ms: float = DEFAULT_UNMEASURED_RTT_MS,
+        max_sync_standbys: int = DEFAULT_MAX_SYNC_STANDBYS,
+        incumbency_bonus: float = DEFAULT_INCUMBENCY_HYSTERESIS_BONUS,
+        incumbency_dwell_seconds: float = DEFAULT_INCUMBENCY_DWELL_SECONDS,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._min_ram_mb = _validate_non_negative_int(min_ram_mb, name="min_ram_mb")
@@ -164,12 +173,24 @@ class StandbyElection:
             default_cooldown_seconds, name="default_cooldown_seconds"
         )
         self._default_rtt_ms = _validate_finite_non_negative(default_rtt_ms, name="default_rtt_ms")
+        validated_k = _validate_non_negative_int(max_sync_standbys, name="max_sync_standbys")
+        if validated_k < 1:
+            raise ValueError("Invalid max_sync_standbys: must be at least 1.")
+        self._max_sync_standbys = validated_k
+        self._incumbency_bonus = _validate_finite_non_negative(
+            incumbency_bonus, name="incumbency_bonus"
+        )
+        self._incumbency_dwell_seconds = _validate_finite_non_negative(
+            incumbency_dwell_seconds, name="incumbency_dwell_seconds"
+        )
         self._clock = clock if clock is not None else time.monotonic
         self._lock = threading.Lock()
         self._peers: dict[str, _PeerState] = {}
         self._cooldowns: dict[str, float] = {}
         self._synced_revs: dict[str, int] = {}
         self._pending_rtts: dict[str, float] = {}
+        self._world_bytes: int = 0
+        self._sync_lease_holders: dict[str, float] = {}
 
     @property
     def min_ram_mb(self) -> int:
@@ -180,6 +201,23 @@ class StandbyElection:
     def min_disk_mb(self) -> int:
         """Minimum free disk space in MiB required for Standby eligibility."""
         return self._min_disk_mb
+
+    @property
+    def max_sync_standbys(self) -> int:
+        """Maximum number of eligible non-active Standbys granted a ``sync_lease``."""
+        return self._max_sync_standbys
+
+    @property
+    def world_bytes(self) -> int:
+        """Latest known committed world size in bytes used for dynamic disk eligibility."""
+        with self._lock:
+            return self._world_bytes
+
+    def set_world_bytes(self, world_bytes: int) -> None:
+        """Update the latest committed head snapshot ``total_raw_bytes`` for disk checks."""
+        validated = _validate_non_negative_int(world_bytes, name="world_bytes")
+        with self._lock:
+            self._world_bytes = validated
 
     def _get_or_create_locked(self, safe_id: str) -> _PeerState:
         peer = self._peers.get(safe_id)
@@ -227,6 +265,7 @@ class StandbyElection:
         with self._lock:
             self._peers.pop(host_id, None)
             self._pending_rtts.pop(host_id, None)
+            self._sync_lease_holders.pop(host_id, None)
 
     def update_peer_metrics(
         self,
@@ -239,6 +278,7 @@ class StandbyElection:
         free_ram_mb: int | None = None,
         ram_total_mb: int | None = None,
         free_disk_mb: int | None = None,
+        local_world_mb: int | None = None,
         upload_mbps: float | None = None,
         uptime_seconds: float | None = None,
         crash_count_recent: int | None = None,
@@ -282,6 +322,11 @@ class StandbyElection:
             if free_disk_mb is not None
             else None
         )
+        validated_local_world = (
+            _validate_non_negative_int(local_world_mb, name="local_world_mb")
+            if local_world_mb is not None
+            else None
+        )
         validated_upload = (
             _validate_finite_non_negative(upload_mbps, name="upload_mbps")
             if upload_mbps is not None
@@ -313,6 +358,9 @@ class StandbyElection:
                 peer.disk_free_mb = _validate_non_negative_int(
                     report.disk_free_mb, name="disk_free_mb"
                 )
+                peer.local_world_mb = _validate_non_negative_int(
+                    report.local_world_mb, name="local_world_mb"
+                )
                 peer.upload_mbps = _validate_finite_non_negative(
                     report.upload_mbps, name="upload_mbps"
                 )
@@ -333,6 +381,8 @@ class StandbyElection:
                 peer.ram_total_mb = validated_total_ram
             if validated_free_disk is not None:
                 peer.disk_free_mb = validated_free_disk
+            if validated_local_world is not None:
+                peer.local_world_mb = validated_local_world
             if validated_upload is not None:
                 peer.upload_mbps = validated_upload
             if validated_uptime is not None:
@@ -422,6 +472,8 @@ class StandbyElection:
         self,
         peer: _PeerState,
         cooldown_remaining: float,
+        *,
+        world_bytes: int = 0,
     ) -> str | None:
         if not peer.opt_in_host:
             return "opt_out"
@@ -429,11 +481,64 @@ class StandbyElection:
             return "java_not_ready"
         if peer.ram_free_mb < self._min_ram_mb:
             return "insufficient_ram"
-        if peer.disk_free_mb < self._min_disk_mb:
+        if world_bytes > 0:
+            floor_mb = max(self._min_disk_mb, DEFAULT_DYNAMIC_DISK_FLOOR_MB)
+            world_mb = world_bytes / (1024.0 * 1024.0)
+            required_total_mb = math.ceil(world_mb * DEFAULT_WORLD_DISK_MULTIPLIER) + floor_mb
+            if (
+                peer.disk_free_mb < floor_mb
+                or (peer.disk_free_mb + peer.local_world_mb) < required_total_mb
+            ):
+                return "insufficient_disk"
+        elif peer.disk_free_mb < self._min_disk_mb:
             return "insufficient_disk"
         if cooldown_remaining > 0.0:
             return "cooldown"
         return None
+
+    def _assign_sync_leases_locked(
+        self,
+        eligible_rows: list[tuple[float, str, float, int, float, int, int, float]],
+        current_now: float,
+    ) -> set[str]:
+        """Assign Top-K ``sync_lease`` permits with dwell and hysteresis without mutating scores."""
+        eligible_scores = {row[1]: row[0] for row in eligible_rows}
+        # Drop any incumbent no longer eligible (disconnected, active, or failed checks).
+        active_incumbents: dict[str, float] = {
+            hid: ts for hid, ts in self._sync_lease_holders.items() if hid in eligible_scores
+        }
+
+        selected: set[str] = set()
+        # 1) Retain incumbents still within their minimum dwell window (default 900s).
+        if self._incumbency_dwell_seconds > 0.0 and active_incumbents:
+            dwell_candidates = [
+                (eligible_scores[hid], hid)
+                for hid, granted_at in active_incumbents.items()
+                if 0.0 <= (current_now - granted_at) < self._incumbency_dwell_seconds
+            ]
+            dwell_candidates.sort(key=lambda item: (-item[0], item[1]))
+            for _, hid in dwell_candidates[: self._max_sync_standbys]:
+                selected.add(hid)
+
+        # 2) Fill remaining slots using incumbency hysteresis (+0.08) for retention ranking.
+        remaining_slots = self._max_sync_standbys - len(selected)
+        if remaining_slots > 0:
+            retention_candidates: list[tuple[float, float, str]] = []
+            for row in eligible_rows:
+                score = row[0]
+                hid = row[1]
+                if hid in selected:
+                    continue
+                bonus = self._incumbency_bonus if hid in active_incumbents else 0.0
+                retention_candidates.append((score + bonus, score, hid))
+            retention_candidates.sort(key=lambda item: (-item[0], -item[1], item[2]))
+            for _, _, hid in retention_candidates[:remaining_slots]:
+                selected.add(hid)
+
+        self._sync_lease_holders = {
+            hid: active_incumbents.get(hid, current_now) for hid in selected
+        }
+        return selected
 
     def rank(
         self,
@@ -451,6 +556,10 @@ class StandbyElection:
         - ``"fallback"`` for the second-highest eligible non-active peer (``#3``)
         - ``"candidate"`` for remaining eligible non-active peers
         - ``"ineligible"`` for peers failing eligibility checks or in cooldown
+
+        ``sync_lease`` is granted to the active Host and at most ``max_sync_standbys``
+        eligible non-active peers using incumbency dwell & hysteresis strictly on lease
+        retention so ``PeerRankEntry.score`` remains the exact weighted breakdown sum.
         """
         validated_head = _validate_non_negative_int(head_rev, name="head_rev")
         current_now = (
@@ -460,6 +569,7 @@ class StandbyElection:
         )
 
         with self._lock:
+            world_bytes = self._world_bytes
             snapshots = [
                 (
                     peer.host_id,
@@ -467,6 +577,7 @@ class StandbyElection:
                     peer.java_ready,
                     peer.ram_free_mb,
                     peer.disk_free_mb,
+                    peer.local_world_mb,
                     peer.upload_mbps,
                     peer.uptime_seconds,
                     peer.crash_count_recent,
@@ -487,6 +598,7 @@ class StandbyElection:
             java_ready,
             ram_free_mb,
             disk_free_mb,
+            local_world_mb,
             upload_mbps,
             uptime_seconds,
             crash_count_recent,
@@ -523,8 +635,11 @@ class StandbyElection:
                 java_ready=java_ready,
                 ram_free_mb=ram_free_mb,
                 disk_free_mb=disk_free_mb,
+                local_world_mb=local_world_mb,
             )
-            reason = self._ineligibility_reason(peer_view, cooldown_rem)
+            reason = self._ineligibility_reason(
+                peer_view, cooldown_rem, world_bytes=world_bytes
+            )
             if reason is None:
                 eligible_rows.append(
                     (
@@ -556,6 +671,9 @@ class StandbyElection:
         eligible_rows.sort(key=lambda item: (-item[0], item[1]))
         ineligible_rows.sort(key=lambda item: (-item[0], item[1]))
 
+        with self._lock:
+            leased_ids = self._assign_sync_leases_locked(eligible_rows, current_now)
+
         ranked: list[PeerRankEntry] = []
         next_rank = 1
 
@@ -584,6 +702,7 @@ class StandbyElection:
                     ram_free_mb=ram_free_mb,
                     disk_free_mb=disk_free_mb,
                     cooldown_remaining_seconds=round(cooldown_rem, 3),
+                    sync_lease=True,
                 )
             )
             next_rank += 1
@@ -620,6 +739,7 @@ class StandbyElection:
                     ram_free_mb=ram_free_mb,
                     disk_free_mb=disk_free_mb,
                     cooldown_remaining_seconds=round(cooldown_rem, 3),
+                    sync_lease=host_id in leased_ids,
                 )
             )
             next_rank += 1
@@ -650,6 +770,7 @@ class StandbyElection:
                     ram_free_mb=ram_free_mb,
                     disk_free_mb=disk_free_mb,
                     cooldown_remaining_seconds=round(cooldown_rem, 3),
+                    sync_lease=False,
                 )
             )
             next_rank += 1
@@ -685,9 +806,14 @@ class StandbyElection:
 
 __all__ = [
     "DEFAULT_COOLDOWN_SECONDS",
+    "DEFAULT_DYNAMIC_DISK_FLOOR_MB",
+    "DEFAULT_INCUMBENCY_DWELL_SECONDS",
+    "DEFAULT_INCUMBENCY_HYSTERESIS_BONUS",
+    "DEFAULT_MAX_SYNC_STANDBYS",
     "DEFAULT_MIN_DISK_MB",
     "DEFAULT_MIN_RAM_MB",
     "DEFAULT_UNMEASURED_RTT_MS",
+    "DEFAULT_WORLD_DISK_MULTIPLIER",
     "StandbyElection",
     "StandbyMode",
     "compute_stability",

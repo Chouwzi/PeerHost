@@ -51,6 +51,7 @@ from peerhost.server.config import (
 from peerhost.server.distribution import ClientDistributionStore
 from peerhost.server.election import StandbyElection
 from peerhost.server.event_bus import EventBus
+from peerhost.server.pack_store import LocalPackBackend, PackBackend, S3PackBackend
 from peerhost.server.proxy import (
     GateConnectRpcAdapter,
     NullProxyAdapter,
@@ -59,7 +60,7 @@ from peerhost.server.proxy import (
 )
 from peerhost.server.rate_limit import RateLimiter
 from peerhost.server.session_store import EpochStaleError, SessionStore
-from peerhost.server.snapshot_store import SnapshotStore
+from peerhost.server.snapshot_store import SnapshotNotFoundError, SnapshotStore
 from peerhost.server.telemetry import TelemetryCollector
 from peerhost.server.tunnel import ApiTunnelManager
 from peerhost.server.world_store import WorldStore
@@ -98,7 +99,7 @@ _RECENT_EVENTS_MAXLEN: int = 50
 _DEFAULT_ADMIN_STATIC_DIR: Path = (Path(__file__).resolve().parent / "static").resolve()
 
 _DEFAULT_BODY_LIMIT_BYTES: int = 4 * 1024 * 1024
-_SNAPSHOT_COMMIT_BODY_LIMIT_BYTES: int = 32 * 1024 * 1024
+_SNAPSHOT_COMMIT_BODY_LIMIT_BYTES: int = 64 * 1024 * 1024
 _ADMIN_FILE_CONTENT_BODY_LIMIT_BYTES: int = 3 * 1024 * 1024
 _ADMIN_UPLOAD_CHUNK_BODY_LIMIT_BYTES: int = 5 * 1024 * 1024
 _ADMIN_ADDON_BODY_LIMIT_BYTES: int = 256 * 1024 * 1024
@@ -137,7 +138,11 @@ def _resolve_body_limit(
 ) -> int:
     """Resolve the pre-auth HTTP request body-size cap in bytes for ``(method, path)``."""
     if method == "POST" and path == ROUTE_WORLD_SNAPSHOTS:
-        return _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES
+        return (
+            settings.max_snapshot_commit_raw_bytes
+            if settings is not None
+            else _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES
+        )
     if method == "PUT" and path == f"{ROUTE_ADMIN_API_PREFIX}/files/content":
         return _ADMIN_FILE_CONTENT_BODY_LIMIT_BYTES
     if method == "POST" and path == ROUTE_WORLD_BLOBS_BATCH:
@@ -381,6 +386,25 @@ def _is_session_locked_sync(app: FastAPI) -> bool:
     return datetime.now(UTC) < expires_at.astimezone(UTC)
 
 
+def _build_pack_backend(settings: ServerSettings) -> PackBackend | None:
+    """Instantiate the configured ``PackBackend`` with zero filesystem writes."""
+    if settings.pack_backend == "loose":
+        return None
+    if settings.pack_backend == "local":
+        return LocalPackBackend(settings.resolved_packs_dir)
+    if settings.pack_backend == "s3":
+        return S3PackBackend(
+            endpoint_url=settings.pack_s3_endpoint,
+            bucket=settings.pack_s3_bucket,
+            access_key_id=settings.pack_s3_access_key_id,
+            secret_access_key=settings.pack_s3_secret_access_key,
+            region=settings.pack_s3_region,
+            prefix=settings.pack_s3_prefix,
+            allow_insecure_http=settings.pack_s3_allow_insecure_http,
+        )
+    raise ValueError(f"Unsupported pack_backend: {settings.pack_backend!r}")
+
+
 def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     """Instantiate and wire all v2 + v3 server modules onto ``app.state`` with zero disk I/O."""
     policy = build_world_sync_policy(settings)
@@ -429,6 +453,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     )
 
     event_bus = EventBus()
+    pack_backend = _build_pack_backend(settings)
     snapshot_store = SnapshotStore(
         settings.resolved_meta_dir / "snapshots.db",
         settings.resolved_blobs_dir,
@@ -439,8 +464,10 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         retain_snapshots=settings.retain_snapshots,
         max_world_bytes=settings.max_world_bytes,
         max_world_files=settings.max_world_files,
+        pack_backend=pack_backend,
+        pack_target_bytes=settings.pack_target_bytes,
     )
-    election = StandbyElection()
+    election = StandbyElection(max_sync_standbys=settings.standby_max_sync_peers)
     slot_allocator = SlotAllocator(
         base_port=settings.slot_port_start,
         pool_size=settings.slot_port_count,
@@ -461,6 +488,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         suspect_seconds = dead_seconds * 0.5
 
     app.state.head_rev = 0
+    app.state.head_world_bytes = 0
     ws_hub = WsHub(
         session_store,
         election,
@@ -471,6 +499,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         require_api_key=settings.require_api_key,
         auth_failure_limiter=auth_failure_limiter,
         get_head_rev=lambda: int(getattr(app.state, "head_rev", 0)),
+        get_head_world_bytes=lambda: int(getattr(app.state, "head_world_bytes", 0)),
         limbo_server=settings.limbo_server,
         ping_interval_seconds=settings.ws_heartbeat_interval,
         suspect_seconds=suspect_seconds,
@@ -531,7 +560,9 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
     app.state.telemetry = telemetry
     app.state.recent_events = deque(maxlen=_RECENT_EVENTS_MAXLEN)
     app.state.admin_static_dir = _DEFAULT_ADMIN_STATIC_DIR
+    app.state.snapshot_commit_zstd_semaphore = asyncio.Semaphore(2)
     app.state.monitor_task = None
+    app.state.maintenance_task = None
     app.state.initialized = True
 
 
@@ -575,6 +606,50 @@ async def _monitor_sessions(
             else (interval_seconds if interval_seconds and interval_seconds >= 1 else 1)
         )
         await asyncio.sleep(sleep_seconds)
+
+
+async def _storage_maintenance_loop(
+    snapshot_store: SnapshotStore,
+    ws_hub: WsHub,
+    interval_seconds: float,
+) -> None:
+    """Periodically reclaim orphan blobs and compact fragmented packfiles.
+
+    Sleeps ``interval_seconds`` strictly before its first cycle so startup and tests
+    never race, and skips cycles while a Host handoff is active.
+    """
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            phase = ws_hub.handoff_state.phase
+            if phase not in ("IDLE", "COMPLETE", "ABORT"):
+                logger.debug(
+                    "Skipping storage maintenance cycle during active handoff phase %s.",
+                    phase,
+                )
+                continue
+            gc_res = await snapshot_store.gc_unreferenced_blobs(
+                grace_seconds=snapshot_store.orphan_staging_grace_seconds,
+            )
+            compact_res = await snapshot_store.compact_packs()
+            if (
+                gc_res.deleted_blobs > 0
+                or compact_res.compacted_packs > 0
+                or compact_res.deleted_obsolete_packs > 0
+            ):
+                logger.info(
+                    "Storage maintenance reclaimed %d blob(s) (%d bytes), "
+                    "compacted %d pack(s) into %d pack(s), deleted %d obsolete pack(s).",
+                    gc_res.deleted_blobs,
+                    gc_res.reclaimed_bytes,
+                    compact_res.compacted_packs,
+                    compact_res.new_packs,
+                    compact_res.deleted_obsolete_packs,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error during scheduled storage maintenance cycle.")
 
 
 def create_app(settings: ServerSettings | None = None) -> FastAPI:
@@ -659,7 +734,15 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
         # Threat model T2: seed monotonic host_epoch from persisted snapshot history.
         max_snap_epoch = await snapshot_store.max_epoch()
         await session_store.seed_min_epoch(max_snap_epoch)
-        application.state.head_rev = await snapshot_store.head_rev()
+        head_rev = await snapshot_store.head_rev()
+        application.state.head_rev = head_rev
+        head_world_bytes = 0
+        if head_rev > 0:
+            with contextlib.suppress(SnapshotNotFoundError):
+                head_summary = await snapshot_store.get_snapshot_summary(head_rev)
+                head_world_bytes = head_summary.total_raw_bytes
+        application.state.head_world_bytes = head_world_bytes
+        ws_hub.sync_head_world_bytes(head_world_bytes)
 
         removed_tmp = await anyio.to_thread.run_sync(world_store.cleanup_stale_temp_files)
         if removed_tmp:
@@ -686,6 +769,17 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
             name="peerhost-session-monitor",
         )
         application.state.monitor_task = monitor_task
+        maintenance_task: asyncio.Task[None] | None = None
+        if active_settings.auto_gc_interval_seconds > 0.0:
+            maintenance_task = asyncio.create_task(
+                _storage_maintenance_loop(
+                    snapshot_store,
+                    ws_hub,
+                    active_settings.auto_gc_interval_seconds,
+                ),
+                name="peerhost-storage-maintenance",
+            )
+        application.state.maintenance_task = maintenance_task
         await ws_hub.start()
 
         if active_settings.enable_tunnel:
@@ -700,6 +794,12 @@ def create_app(settings: ServerSettings | None = None) -> FastAPI:
                 monitor_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor_task
+            application.state.maintenance_task = None
+            if maintenance_task is not None:
+                if not maintenance_task.done():
+                    maintenance_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await maintenance_task
             await ws_hub.stop()
             event_bus.close_all()
             await proxy.close()

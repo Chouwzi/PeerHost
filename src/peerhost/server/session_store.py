@@ -266,13 +266,6 @@ class SessionStore:
             return None
         return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
 
-    def _update_cache_locked(self, record: dict[str, Any] | None) -> None:
-        sig = self._stat_session_file()
-        with self._cache_lock:
-            self._cached_stat_sig = sig
-            self._cached_record = copy.deepcopy(record) if record is not None else None
-            self._cache_valid = True
-
     def _read_cached_record_fast(self) -> dict[str, Any] | None:
         """Read ``session.json`` without ``_async_lock`` or ``flock``, detecting external edits."""
         with self._cache_lock:
@@ -291,6 +284,8 @@ class SessionStore:
                 self._cached_record = copy.deepcopy(rec) if rec is not None else None
                 self._cache_valid = True
             else:
+                self._cached_stat_sig = None
+                self._cached_record = None
                 self._cache_valid = False
             return rec
 
@@ -308,18 +303,30 @@ class SessionStore:
         return raw
 
     def _read_record_locked(self) -> dict[str, Any] | None:
+        sig_before = self._stat_session_file()
         rec = self._read_record_raw()
-        self._update_cache_locked(rec)
+        sig_after = self._stat_session_file()
+        with self._cache_lock:
+            if sig_before == sig_after:
+                self._cached_stat_sig = sig_after
+                self._cached_record = copy.deepcopy(rec) if rec is not None else None
+                self._cache_valid = True
+            else:
+                self._cached_stat_sig = None
+                self._cached_record = None
+                self._cache_valid = False
         return rec
 
     def _write_record_locked(self, record: dict[str, Any]) -> None:
         try:
             atomic_write_json(self._session_file, record, mode=_SESSION_FILE_MODE)
-        except BaseException:
+        finally:
+            # Always invalidate instead of post-statting so a concurrent external
+            # replace cannot pair the new file's stat signature with our stale record.
             with self._cache_lock:
+                self._cached_stat_sig = None
+                self._cached_record = None
                 self._cache_valid = False
-            raise
-        self._update_cache_locked(record)
 
     def _reset_if_expired_locked(
         self,

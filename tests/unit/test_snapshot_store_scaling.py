@@ -1475,3 +1475,521 @@ class TestSessionStoreTwoPhaseDecoupling:
             assert await snap_store.head_rev() == 1
         finally:
             await snap_store.close()
+
+
+# ---------------------------------------------------------------------------
+# (h) Review Round 1 Regression Tests (Findings 1-6)
+# ---------------------------------------------------------------------------
+
+
+class TestReviewRound1Regressions:
+    async def test_read_blob_retries_across_concurrent_pack_relocation(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 1: live-blob reads retry when LocalPackBackend compaction relocates a pack."""
+        import peerhost.server.snapshot_store as ss_mod
+        from peerhost.server.pack_store import build_pack_bytes
+
+        payload = b"live-blob-relocated-mid-read-" * 50
+        h_live = blake3_bytes(payload)
+
+        relocated: dict[str, Any] = {"done": False, "seq": 0}
+        store_holder: dict[str, SnapshotStore] = {}
+
+        class _RelocatingPackBackend(LocalPackBackend):
+            def read_range(self, pack_id: str, offset: int, length: int) -> bytes:
+                if not relocated["done"]:
+                    relocated["done"] = True
+                    relocated["seq"] += 1
+                    # Simulate concurrent LocalPackBackend compaction finishing between the
+                    # blobs lookup and read_range(): write pack2, update SQLite, unlink pack1.
+                    new_pid = f"{relocated['seq']:032x}"
+                    pack_bytes, entries = build_pack_bytes([(h_live, payload, True)])
+                    self.put_pack(new_pid, pack_bytes)
+                    entry = entries[0]
+                    st = store_holder["store"]
+                    with st._write_lock:
+                        conn = st._ensure_open_locked()
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute(
+                            "INSERT INTO packs (pack_id, total_bytes, live_bytes, blob_count, "
+                            "created_at, sealed, obsolete_at) VALUES (?, ?, ?, 1, ?, 1, NULL)",
+                            (new_pid, len(pack_bytes), len(pack_bytes), time.time()),
+                        )
+                        conn.execute(
+                            "UPDATE blobs SET pack_id = ?, pack_offset = ?, "
+                            "pack_wire_len = ?, pack_flags = ? WHERE hash = ?",
+                            (
+                                new_pid,
+                                entry.data_offset,
+                                entry.wire_len,
+                                entry.flags,
+                                h_live,
+                            ),
+                        )
+                        conn.execute("DELETE FROM packs WHERE pack_id = ?", (pack_id,))
+                        conn.execute("COMMIT")
+                    self.delete_pack(pack_id)
+                return super().read_range(pack_id, offset, length)
+
+        backend = _RelocatingPackBackend(tmp_path / "packs")
+        store = SnapshotStore(tmp_path / "snap.db", tmp_path / "blobs", pack_backend=backend)
+        store_holder["store"] = store
+        try:
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h_live, payload, True)])))
+            # read_blob_bytes MUST retry on PackNotFoundError and succeed from new pack!
+            assert await store.read_blob_bytes(h_live) == payload
+            assert relocated["done"] is True
+
+            # iter_blobs_batch shares _read_blob_bytes_sync and must also survive relocation.
+            relocated["done"] = False
+            fetched = b"".join([c async for c in store.iter_blobs_batch([h_live])])
+            assert payload in fetched
+
+            # Genuinely missing pack (SQLite still points at deleted pack) still raises 404.
+            for pid in backend.list_packs():
+                backend.delete_pack(pid)
+            with pytest.raises(ss_mod.BlobNotFoundError):
+                await store.read_blob_bytes(h_live)
+        finally:
+            await store.close()
+
+    async def test_session_store_no_stat_cache_poisoning_on_concurrent_external_edit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 2: _read_record_locked & _write_record_locked never poison stat cache."""
+        import peerhost.server.session_store as sess_mod
+
+        now = [datetime.now(UTC) - timedelta(seconds=60)]
+        svc = TokenService(_TEST_SECRET)
+        store = SessionStore(
+            tmp_path / "meta",
+            svc,
+            heartbeat_interval=5,
+            lock_timeout=15,
+            clock=lambda: now[0],
+        )
+
+        def _write_external_session(host_id: str, epoch: int) -> None:
+            tmp_ext = store.session_file.with_suffix(".ext.tmp")
+            ext_rec = {
+                "is_locked": True,
+                "host_epoch": epoch,
+                "host": {
+                    "host_id": host_id,
+                    "ip_address": "10.0.0.99",
+                    "token_hash": "0" * 64,
+                    "token_jti": f"ext-jti-{epoch}",
+                },
+                "timestamps": {
+                    "started_at": now[0].isoformat(),
+                    "last_heartbeat": now[0].isoformat(),
+                    "expires_at": (now[0] + timedelta(seconds=300)).isoformat(),
+                },
+            }
+            tmp_ext.write_text(json.dumps(ext_rec), encoding="utf-8")
+            os.replace(tmp_ext, store.session_file)
+
+        # Case A: external replacement happens right after _read_record_raw() inside
+        # _read_record_locked(), BEFORE the post-read stat executes.
+        c1 = await store.claim("host-a", "10.0.0.1")
+        orig_read_raw = store._read_record_raw
+        injected_read = {"done": False}
+
+        def _racy_read_raw() -> dict[str, Any] | None:
+            rec = orig_read_raw()
+            if not injected_read["done"]:
+                injected_read["done"] = True
+                _write_external_session("host-ext-read", 99)
+            return rec
+
+        monkeypatch.setattr(store, "_read_record_raw", _racy_read_raw)
+        store._read_record_locked()
+        monkeypatch.setattr(store, "_read_record_raw", orig_read_raw)
+
+        detail_after_read = await store.get_active_session_detail()
+        assert detail_after_read["host_id"] == "host-ext-read"
+        assert detail_after_read["host_epoch"] == 99
+        with pytest.raises(EpochStaleError) as exc_a:
+            await store.verify_active_host_epoch_fast(c1.token, expected_epoch=1)
+        assert exc_a.value.current_epoch == 99
+
+        # Case B: external replacement happens right after atomic_write_json() inside
+        # _write_record_locked(), BEFORE _write_record_locked returns.
+        store2 = SessionStore(
+            tmp_path / "meta2",
+            svc,
+            heartbeat_interval=5,
+            lock_timeout=15,
+            clock=lambda: now[0],
+        )
+        orig_atomic_write = sess_mod.atomic_write_json
+        injected_write = {"done": False}
+
+        def _racy_atomic_write(path: Path, payload: Any, **kwargs: Any) -> None:
+            orig_atomic_write(path, payload, **kwargs)
+            if path == store2.session_file and not injected_write["done"]:
+                injected_write["done"] = True
+                tmp_ext = path.with_suffix(".ext2.tmp")
+                ext_rec = {
+                    "is_locked": True,
+                    "host_epoch": 100,
+                    "host": {
+                        "host_id": "host-ext-write",
+                        "ip_address": "10.0.0.100",
+                        "token_hash": "1" * 64,
+                        "token_jti": "ext-jti-100",
+                    },
+                    "timestamps": {
+                        "started_at": now[0].isoformat(),
+                        "last_heartbeat": now[0].isoformat(),
+                        "expires_at": (now[0] + timedelta(seconds=300)).isoformat(),
+                    },
+                }
+                tmp_ext.write_text(json.dumps(ext_rec), encoding="utf-8")
+                os.replace(tmp_ext, path)
+
+        monkeypatch.setattr(sess_mod, "atomic_write_json", _racy_atomic_write)
+        c2 = await store2.claim("host-b", "10.0.0.2")
+        monkeypatch.setattr(sess_mod, "atomic_write_json", orig_atomic_write)
+
+        detail_after_write = await store2.get_active_session_detail()
+        assert detail_after_write["host_id"] == "host-ext-write"
+        assert detail_after_write["host_epoch"] == 100
+        with pytest.raises(EpochStaleError) as exc_b:
+            await store2.verify_active_host_epoch_fast(c2.token, expected_epoch=1)
+        assert exc_b.value.current_epoch == 100
+
+    async def test_delta_and_diff_do_not_load_or_decompress_unchanged_file_versions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 3: get_snapshot_delta & diff_snapshots never fetch unchanged chunks_zstd."""
+        import peerhost.server.snapshot_store as ss_mod
+
+        store = SnapshotStore(tmp_path / "snap.db", tmp_path / "blobs")
+        try:
+
+            def _to_mca_spec(
+                path: str, mca_raw: bytes
+            ) -> tuple[SnapshotFileSpec, dict[str, bytes]]:
+                sp = split_mca_chunks(mca_raw)
+                return (
+                    SnapshotFileSpec(
+                        path=path,
+                        mode="anvil_mca",
+                        size_bytes=len(mca_raw),
+                        blake3_hex=blake3_bytes(mca_raw),
+                        chunks=[
+                            SnapshotChunkSpec(
+                                slot_idx=s.slot_idx,
+                                compression_type=s.compression_type,
+                                timestamp_sec=s.timestamp,
+                                payload_size=s.payload_size,
+                                blob_hash=s.blob_hash,
+                            )
+                            for s in sp.occupied_slots
+                        ],
+                    ),
+                    sp.blobs,
+                )
+
+            mca_bytes = _make_mca(
+                {
+                    i: (COMPRESSION_ZLIB, zlib.compress(f"region-chunk-{i}".encode() * 15), 10 + i)
+                    for i in range(6)
+                }
+            )
+            mca_spec, mca_blobs = _to_mca_spec("world/region/r.0.0.mca", mca_bytes)
+            dirty_v1 = b"dirty-v1"
+            dirty_v2 = b"dirty-v2-updated"
+            items = [(h, b, False) for h, b in mca_blobs.items()]
+            items.extend([(blake3_bytes(dirty_v1), dirty_v1, False)])
+            items.extend([(blake3_bytes(dirty_v2), dirty_v2, False)])
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch(items)))
+
+            await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="h1",
+                files=[mca_spec, _whole_spec("world/dirty.dat", dirty_v1)],
+            )
+            await store.commit_snapshot(
+                base_rev=1,
+                host_epoch=1,
+                host_id="h1",
+                files=[_whole_spec("world/dirty.dat", dirty_v2)],
+            )
+
+            traced_sql: list[str] = []
+            decode_calls: list[int] = []
+            orig_decode = ss_mod._decode_file_version_chunks
+
+            def _counting_decode(chunks_zstd: bytes, chunk_count: int) -> list[SnapshotChunkSpec]:
+                decode_calls.append(chunk_count)
+                return orig_decode(chunks_zstd, chunk_count)
+
+            monkeypatch.setattr(ss_mod, "_decode_file_version_chunks", _counting_decode)
+            assert store._conn is not None
+            store._conn.set_trace_callback(traced_sql.append)
+            try:
+                delta = await store.get_snapshot_delta(1, 2)
+                assert [f.path for f in delta.files] == ["world/dirty.dat"]
+                assert delta.deleted == []
+
+                diff = await store.diff_snapshots(1, 2)
+                assert [e.path for e in diff.modified] == ["world/dirty.dat"]
+                assert diff.added == []
+                assert diff.deleted == []
+            finally:
+                store._conn.set_trace_callback(None)
+
+            # Neither get_snapshot_delta nor diff_snapshots may touch file_versions/chunks_zstd
+            # for the unchanged anvil_mca file!
+            assert decode_calls == []
+            fv_queries = [q for q in traced_sql if "file_versions" in q or "chunks_zstd" in q]
+            assert fv_queries == [], f"Unexpected eager file_versions SQL: {fv_queries}"
+
+            # Modifying r.0.0.mca in rev 3 MUST still load its file_version and compute exact diff.
+            mca_v3 = _make_mca(
+                {
+                    i: (
+                        COMPRESSION_ZLIB,
+                        zlib.compress(f"region-chunk-v3-{i}".encode() * 15),
+                        20 + i,
+                    )
+                    for i in range(6)
+                }
+            )
+            mca_spec_v3, blobs_v3 = _to_mca_spec("world/region/r.0.0.mca", mca_v3)
+            await store.put_blob_batch(
+                _iter_bytes(encode_blob_batch([(h, b, False) for h, b in blobs_v3.items()]))
+            )
+            await store.commit_snapshot(
+                base_rev=2,
+                host_epoch=1,
+                host_id="h1",
+                files=[mca_spec_v3],
+            )
+            delta23 = await store.get_snapshot_delta(2, 3)
+            assert [f.path for f in delta23.files] == ["world/region/r.0.0.mca"]
+            assert len(delta23.files[0].chunks) == 6
+            diff23 = await store.diff_snapshots(2, 3)
+            assert len(diff23.modified) == 1
+            assert diff23.modified[0].changed_chunks == 6
+        finally:
+            await store.close()
+
+    async def test_compact_packs_handles_concurrent_gc_and_releases_write_lock_on_rollback(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 4: concurrent GC does not abort compaction & rollback delete releases lock."""
+        keep = b"compact-keep-blob-" * 60
+        dead = b"compact-dead-blob-" * 180
+        orphan = b"compact-racy-orphan-" * 60
+        h_keep = blake3_bytes(keep)
+        h_dead = blake3_bytes(dead)
+        h_orphan = blake3_bytes(orphan)
+
+        race_state: dict[str, Any] = {"target_pid": None, "triggered": False}
+        delete_lock_held: list[bool] = []
+        store_holder: dict[str, SnapshotStore] = {}
+
+        class _InstrumentedPackBackend(LocalPackBackend):
+            def read_range(self, pack_id: str, offset: int, length: int) -> bytes:
+                if pack_id == race_state["target_pid"] and not race_state["triggered"]:
+                    race_state["triggered"] = True
+                    # Simulate concurrent GC deleting h_orphan and unlinking pack_id.
+                    st = store_holder["store"]
+                    with st._write_lock:
+                        conn = st._ensure_open_locked()
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute("DELETE FROM blobs WHERE hash = ?", (h_orphan,))
+                        conn.execute("DELETE FROM packs WHERE pack_id = ?", (pack_id,))
+                        conn.execute("COMMIT")
+                    super().delete_pack(pack_id)
+                return super().read_range(pack_id, offset, length)
+
+            def delete_pack(self, pack_id: str) -> None:
+                st = store_holder.get("store")
+                if st is not None:
+                    acquired = st._write_lock.acquire(blocking=False)
+                    if acquired:
+                        st._write_lock.release()
+                    delete_lock_held.append(not acquired)
+                super().delete_pack(pack_id)
+
+        backend = _InstrumentedPackBackend(tmp_path / "packs")
+        store = SnapshotStore(
+            tmp_path / "snap.db",
+            tmp_path / "blobs",
+            pack_backend=backend,
+            retain_snapshots=1,
+        )
+        store_holder["store"] = store
+        try:
+            # Pack 1: h_keep + h_dead (GC leaves pack1 > 40% dead).
+            await store.put_blob_batch(
+                _iter_bytes(encode_blob_batch([(h_keep, keep, True), (h_dead, dead, True)]))
+            )
+            pack1_id = backend.list_packs()[0]
+            await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="h1",
+                files=[_whole_spec("world/keep.dat", keep), _whole_spec("world/dead.dat", dead)],
+            )
+            await store.commit_snapshot(
+                base_rev=1,
+                host_epoch=1,
+                host_id="h1",
+                files=[],
+                deleted=["world/dead.dat"],
+            )
+            await store.gc_unreferenced_blobs(grace_seconds=0.0)
+
+            # Pack 2: unreferenced orphan marked > 40% dead so compact_packs selects it too.
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h_orphan, orphan, True)])))
+            pack2_id = [p for p in backend.list_packs() if p != pack1_id][0]
+            with store._write_lock:
+                conn = store._ensure_open_locked()
+                conn.execute(
+                    "UPDATE packs SET live_bytes = 1 WHERE pack_id = ?",
+                    (pack2_id,),
+                )
+                conn.commit()
+            race_state["target_pid"] = pack2_id
+
+            # Sub-case A: compact_packs MUST NOT abort when concurrent GC deletes pack2!
+            res = await store.compact_packs(dead_ratio_threshold=0.40)
+            assert race_state["triggered"] is True
+            assert res.compacted_packs == 1
+            assert res.moved_blobs == 1
+            assert await store.read_blob_bytes(h_keep) == keep
+
+            # Sub-case B: SQLite failure during _flush_compacted_pack rolls back and calls
+            # pack_backend.delete_pack(new_pack_id) WITHOUT holding store._write_lock!
+            surviving_pack = backend.list_packs()[0]
+            with store._write_lock:
+                conn = store._ensure_open_locked()
+                conn.execute(
+                    "UPDATE packs SET live_bytes = 1 WHERE pack_id = ?",
+                    (surviving_pack,),
+                )
+                conn.execute(
+                    "CREATE TRIGGER fail_compact_blob_update BEFORE UPDATE ON blobs "
+                    "BEGIN SELECT RAISE(ABORT, 'injected compact failure'); END"
+                )
+                conn.commit()
+
+            delete_lock_held.clear()
+            with pytest.raises(sqlite3.IntegrityError, match="injected compact failure"):
+                await store.compact_packs(dead_ratio_threshold=0.40)
+            # Newly written pack must be deleted, surviving pack preserved, lock NOT held!
+            assert backend.list_packs() == [surviving_pack]
+            assert delete_lock_held == [False]
+        finally:
+            await store.close()
+
+    async def test_codec_1_mca_stream_bounds_precomputed_zlib_cache_and_streams_valid_mca(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 5: codec=1 .mca streaming caps precomputed ZLIB buffers and streams valid mca."""
+        import peerhost.server.snapshot_store as ss_mod
+
+        store = SnapshotStore(tmp_path / "snap.db", tmp_path / "blobs")
+        try:
+            # Build 4 incompressible-ish raw NBT payloads (~500 bytes compressed each).
+            raw_slots: dict[int, bytes] = {}
+            batch_items: list[tuple[str, bytes, bool]] = []
+            chunks: list[SnapshotChunkSpec] = []
+            for idx in range(4):
+                # Deterministic high-entropy payload so zlib output is ~350-450 bytes each.
+                raw_nbt = (
+                    b"\x0a\x00\x00"
+                    + bytes(((idx * 73 + i * 37 + (i * i) % 251) & 0xFF) for i in range(360))
+                    + b"\x00"
+                )
+                raw_slots[idx] = raw_nbt
+                h = blake3_bytes(raw_nbt)
+                batch_items.append((h, raw_nbt, False))
+                chunks.append(
+                    SnapshotChunkSpec(
+                        slot_idx=idx,
+                        compression_type=COMPRESSION_ZLIB,
+                        timestamp_sec=100 + idx,
+                        payload_size=len(zlib.compress(raw_nbt, level=6)),
+                        blob_hash=h,
+                        codec=BLOB_CODEC_CANONICAL_NBT,
+                        raw_size=len(raw_nbt),
+                    )
+                )
+
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch(batch_items)))
+            spec = SnapshotFileSpec(
+                path="world/region/r.0.0.mca",
+                mode="anvil_mca",
+                size_bytes=HEADER_BYTES + 4 * SECTOR_BYTES,
+                blake3_hex=blake3_bytes(b"mca-codec1-bounded"),
+                chunks=chunks,
+            )
+            await store.commit_snapshot(base_rev=0, host_epoch=1, host_id="h1", files=[spec])
+
+            # Cap precomputed ZLIB cache to 400 bytes -> only 1 of 4 slots fits in cache;
+            # the other 3 MUST be dropped during planning and recomputed on demand in _mca_iter!
+            monkeypatch.setattr(ss_mod, "_MAX_PRECOMPUTED_MCA_ZLIB_BYTES", 400)
+            compress_calls = {"count": 0}
+            orig_compress = zlib.compress
+
+            def _counting_compress(data: bytes, /, level: int = -1) -> bytes:
+                compress_calls["count"] += 1
+                return orig_compress(data, level)
+
+            monkeypatch.setattr(ss_mod.zlib, "compress", _counting_compress)
+
+            archive = b"".join([c async for c in store.stream_cold_archive(1)])
+            # 4 header-planning compressions + 3 on-demand recomputations = 7 (NOT 4!).
+            assert compress_calls["count"] == 7
+
+            tar_raw = zstandard.ZstdDecompressor().stream_reader(io.BytesIO(archive)).read()
+            with tarfile.open(fileobj=io.BytesIO(tar_raw), mode="r:*") as tf:
+                f = tf.extractfile(tf.getmember("world/region/r.0.0.mca"))
+                assert f is not None
+                mca_bytes = f.read()
+
+            parsed = split_mca_chunks(mca_bytes)
+            assert len(parsed.occupied_slots) == 4
+            for slot in parsed.occupied_slots:
+                assert slot.compression_type == COMPRESSION_ZLIB
+                assert zlib.decompress(parsed.blobs[slot.blob_hash]) == raw_slots[slot.slot_idx]
+        finally:
+            await store.close()
+
+    async def test_orphan_staging_grace_zero_enforces_max_orphan_bytes_immediately(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 6: orphan_staging_grace_seconds=0.0 disables auto-scaling on empty store."""
+        cap = 16 * 1024 * 1024  # 16 MiB (at the >= 16 MiB auto-scale threshold!)
+        store = SnapshotStore(
+            tmp_path / "snap.db",
+            tmp_path / "blobs",
+            max_orphan_blob_bytes=cap,
+            orphan_staging_grace_seconds=0.0,
+        )
+        try:
+            assert store.max_staging_blob_bytes == cap
+            # Single 18 MiB batch (two 9 MiB blobs) on EMPTY store (stale_orphan == 0) MUST fail!
+            blob_a = b"a" * (9 * 1024 * 1024)
+            blob_b = b"b" * (9 * 1024 * 1024)
+            with pytest.raises(BlobQuotaExceededError):
+                await store.put_blob_batch(
+                    _iter_bytes(
+                        encode_blob_batch(
+                            [
+                                (blake3_bytes(blob_a), blob_a, False),
+                                (blake3_bytes(blob_b), blob_b, False),
+                            ]
+                        )
+                    )
+                )
+        finally:
+            await store.close()

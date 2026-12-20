@@ -29,7 +29,7 @@ import tempfile
 import threading
 import time
 import zlib
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -170,6 +170,7 @@ _MCA_HEADER_UINT32_STRUCT = struct.Struct("!1024I")
 _MCA_CHUNK_PREFIX_STRUCT = struct.Struct("!IB")
 _STAGING_AUTO_SCALE_THRESHOLD_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 _MAX_RAW_NBT_BYTES: int = 16 * 1024 * 1024  # 16 MiB (matches client nbt_codec cap)
+_MAX_PRECOMPUTED_MCA_ZLIB_BYTES: int = 4 * 1024 * 1024  # 4 MiB cache cap per codec=1 .mca stream
 _S3_OBSOLETE_PACK_EXTRA_GRACE_SECONDS: float = 60.0
 _PACK_ENTRY_OVERHEAD_BYTES: int = 41
 _MANIFEST_STREAM_FILE_BATCH: int = 256
@@ -1201,7 +1202,10 @@ class SnapshotStore:
     def _effective_staging_blob_limit(self) -> int:
         if self._max_staging_blob_bytes is not None:
             return self._max_staging_blob_bytes
-        if self._max_orphan_blob_bytes >= _STAGING_AUTO_SCALE_THRESHOLD_BYTES:
+        if (
+            self._orphan_staging_grace_seconds > 0.0
+            and self._max_orphan_blob_bytes >= _STAGING_AUTO_SCALE_THRESHOLD_BYTES
+        ):
             return max(self._max_orphan_blob_bytes, DEFAULT_MAX_STAGING_BLOB_BYTES)
         return self._max_orphan_blob_bytes
 
@@ -1687,18 +1691,19 @@ class SnapshotStore:
     ) -> None:
         if adding_bytes <= 0:
             return
+        if self._orphan_staging_grace_seconds == 0.0:
+            if total_orphan + adding_bytes > self._max_orphan_blob_bytes:
+                raise BlobQuotaExceededError(
+                    "Unreferenced orphan blob storage quota exceeded "
+                    f"({self._max_orphan_blob_bytes} bytes)."
+                )
+            return
         staging_limit = self._effective_staging_blob_limit()
         if total_orphan + adding_bytes > staging_limit:
             raise BlobQuotaExceededError(
                 f"Unreferenced orphan blob storage quota exceeded ({staging_limit} bytes)."
             )
-        if stale_orphan > 0 and (
-            stale_orphan >= self._max_orphan_blob_bytes
-            or (
-                self._orphan_staging_grace_seconds == 0.0
-                and stale_orphan + adding_bytes > self._max_orphan_blob_bytes
-            )
-        ):
+        if stale_orphan > 0 and stale_orphan >= self._max_orphan_blob_bytes:
             raise BlobQuotaExceededError(
                 "Expired unreferenced orphan blob storage quota exceeded "
                 f"({self._max_orphan_blob_bytes} bytes)."
@@ -2385,36 +2390,72 @@ class SnapshotStore:
             raise BlobFormatError(str(exc)) from exc
 
     def _read_blob_bytes_sync(self, blob_hash: str) -> bytes:
-        """Read and verify a loose or packed blob (called in worker thread)."""
+        """Read and verify a loose or packed blob (called in worker thread).
+
+        Retries up to 2 times when ``PackNotFoundError`` occurs because concurrent
+        ``LocalPackBackend`` compaction relocated the blob to a new pack and unlinked
+        the superseded pack between SQLite lookup and ``read_range()``.
+        """
         validated, target = self._resolve_blob_path(blob_hash)
         if validated == EMPTY_BLAKE3:
             return b""
 
-        packed_loc: BlobLocation | None = None
-        with self._write_lock:
-            conn = self._ensure_open_locked()
-            row = conn.execute(
-                "SELECT hash, size_bytes, codec, raw_size, "
-                "pack_id, pack_offset, pack_wire_len, pack_flags "
-                "FROM blobs WHERE hash = ?",
-                (validated,),
-            ).fetchone()
-            if row is not None and row["pack_id"] is not None:
-                packed_loc = BlobLocation(
-                    blob_hash=str(row["hash"]),
-                    size_bytes=int(row["size_bytes"]),
-                    codec=int(row["codec"]),
-                    raw_size=int(row["raw_size"]),
-                    pack_id=str(row["pack_id"]),
-                    pack_offset=int(row["pack_offset"]) if row["pack_offset"] is not None else None,
-                    pack_wire_len=(
-                        int(row["pack_wire_len"]) if row["pack_wire_len"] is not None else None
-                    ),
-                    pack_flags=int(row["pack_flags"]) if row["pack_flags"] is not None else None,
+        max_relocation_retries = 2
+        prev_failed_pack_id: str | None = None
+        for attempt in range(max_relocation_retries + 1):
+            packed_loc: BlobLocation | None = None
+            row_found = False
+            with self._write_lock:
+                conn = self._ensure_open_locked()
+                row = conn.execute(
+                    "SELECT hash, size_bytes, codec, raw_size, "
+                    "pack_id, pack_offset, pack_wire_len, pack_flags "
+                    "FROM blobs WHERE hash = ?",
+                    (validated,),
+                ).fetchone()
+                if row is not None:
+                    row_found = True
+                    if row["pack_id"] is not None:
+                        packed_loc = BlobLocation(
+                            blob_hash=str(row["hash"]),
+                            size_bytes=int(row["size_bytes"]),
+                            codec=int(row["codec"]),
+                            raw_size=int(row["raw_size"]),
+                            pack_id=str(row["pack_id"]),
+                            pack_offset=(
+                                int(row["pack_offset"]) if row["pack_offset"] is not None else None
+                            ),
+                            pack_wire_len=(
+                                int(row["pack_wire_len"])
+                                if row["pack_wire_len"] is not None
+                                else None
+                            ),
+                            pack_flags=(
+                                int(row["pack_flags"]) if row["pack_flags"] is not None else None
+                            ),
+                        )
+
+            if prev_failed_pack_id is not None and (
+                not row_found
+                or (packed_loc is not None and packed_loc.pack_id == prev_failed_pack_id)
+            ):
+                raise BlobNotFoundError(
+                    f"Pack '{prev_failed_pack_id}' missing for blob {validated}."
                 )
 
-        if packed_loc is not None:
-            return self._read_packed_blob_sync(packed_loc)
+            if packed_loc is not None:
+                try:
+                    return self._read_packed_blob_sync(packed_loc)
+                except BlobNotFoundError as exc:
+                    if (
+                        isinstance(exc.__cause__, PackNotFoundError)
+                        and attempt < max_relocation_retries
+                    ):
+                        prev_failed_pack_id = packed_loc.pack_id
+                        continue
+                    raise
+
+            break
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -3051,6 +3092,61 @@ class SnapshotStore:
             )
         elif legacy_chunk_map is not None:
             chunks = legacy_chunk_map.get(fpath, [])
+        else:
+            crows = conn.execute(
+                "SELECT slot_idx, compression_type, timestamp_sec, payload_size, blob_hash "
+                "FROM snapshot_chunks WHERE rev = ? AND path = ? ORDER BY slot_idx ASC",
+                (rev, fpath),
+            ).fetchall()
+            chunks = [
+                SnapshotChunkSpec(
+                    slot_idx=int(cr["slot_idx"]),
+                    compression_type=int(cr["compression_type"]),
+                    timestamp_sec=int(cr["timestamp_sec"]),
+                    payload_size=int(cr["payload_size"]),
+                    blob_hash=str(cr["blob_hash"]),
+                )
+                for cr in crows
+            ]
+        return SnapshotFileSpec(
+            path=fpath,
+            mode=mode_val,
+            size_bytes=int(frow["size_bytes"]),
+            sha256_hex=str(frow["sha256_hex"]),
+            blake3_hex=str(frow["blake3_hex"]),
+            blob_hash=str(raw_blob) if raw_blob is not None else None,
+            mtime_ns=int(frow["mtime_ns"]),
+            chunks=chunks,
+        )
+
+    def _load_file_spec_lazy_locked(
+        self,
+        conn: sqlite3.Connection,
+        rev: int,
+        frow: sqlite3.Row,
+    ) -> SnapshotFileSpec:
+        """Load a ``SnapshotFileSpec`` from lightweight ``snapshot_files`` columns.
+
+        Fetches ``file_versions.chunks_zstd`` lazily by primary key ONLY when the file
+        uses a chunked mode, keeping delta/diff queries strictly ``O(dirty_files)`` RAM.
+        """
+        fpath = str(frow["path"])
+        mode_val: SnapshotFileMode = str(frow["mode"])  # type: ignore[assignment]
+        raw_blob = frow["blob_hash"]
+        vid = frow["version_id"]
+        if mode_val in ("whole", "anvil_empty"):
+            chunks: list[SnapshotChunkSpec] = []
+        elif vid is not None:
+            fv = conn.execute(
+                "SELECT chunk_count, chunks_zstd FROM file_versions WHERE version_id = ?",
+                (str(vid),),
+            ).fetchone()
+            if fv is not None and int(fv["chunk_count"]) > 0:
+                chunks = _decode_file_version_chunks(
+                    bytes(fv["chunks_zstd"]), int(fv["chunk_count"])
+                )
+            else:
+                chunks = []
         else:
             crows = conn.execute(
                 "SELECT slot_idx, compression_type, timestamp_sec, payload_size, blob_hash "
@@ -3929,23 +4025,17 @@ class SnapshotStore:
                 base_rows: dict[str, sqlite3.Row] = {}
                 if base_rev > 0:
                     for brow in conn.execute(
-                        "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
-                        "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
-                        "       fv.chunk_count, fv.chunks_zstd "
-                        "FROM snapshot_files sf "
-                        "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
-                        "WHERE sf.rev = ?",
+                        "SELECT path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "       blob_hash, mtime_ns, version_id "
+                        "FROM snapshot_files WHERE rev = ?",
                         (base_rev,),
                     ).fetchall():
                         base_rows[str(brow["path"])] = brow
 
                 target_rows = conn.execute(
-                    "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
-                    "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
-                    "       fv.chunk_count, fv.chunks_zstd "
-                    "FROM snapshot_files sf "
-                    "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
-                    "WHERE sf.rev = ? ORDER BY sf.path ASC",
+                    "SELECT path, mode, size_bytes, sha256_hex, blake3_hex, "
+                    "       blob_hash, mtime_ns, version_id "
+                    "FROM snapshot_files WHERE rev = ? ORDER BY path ASC",
                     (eff_target,),
                 ).fetchall()
 
@@ -3957,7 +4047,7 @@ class SnapshotStore:
                     brow = base_rows.get(path)
                     if brow is None:
                         changed_specs.append(
-                            self._load_file_spec_from_row_locked(conn, eff_target, trow)
+                            self._load_file_spec_lazy_locked(conn, eff_target, trow)
                         )
                         continue
                     # Fast O(1) skip when both rows share the same deduplicated file_version!
@@ -3968,11 +4058,11 @@ class SnapshotStore:
                         and int(brow["mtime_ns"]) == int(trow["mtime_ns"])
                     ):
                         continue
-                    tspec = self._load_file_spec_from_row_locked(conn, eff_target, trow)
+                    tspec = self._load_file_spec_lazy_locked(conn, eff_target, trow)
                     if brow["version_id"] is not None and trow["version_id"] is not None:
                         changed_specs.append(tspec)
                     else:
-                        bspec = self._load_file_spec_from_row_locked(conn, base_rev, brow)
+                        bspec = self._load_file_spec_lazy_locked(conn, base_rev, brow)
                         if bspec != tspec:
                             changed_specs.append(tspec)
 
@@ -4138,25 +4228,23 @@ class SnapshotStore:
                 rows_a: dict[str, sqlite3.Row] = {}
                 if rev_a > 0:
                     for r in conn.execute(
-                        "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
-                        "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
-                        "       fv.chunk_count, fv.chunks_zstd "
-                        "FROM snapshot_files sf "
-                        "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
-                        "WHERE sf.rev = ?",
+                        "SELECT path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "       blob_hash, mtime_ns, version_id "
+                        "FROM snapshot_files WHERE rev = ?",
                         (rev_a,),
                     ).fetchall():
                         rows_a[str(r["path"])] = r
 
-                rows_b_list = conn.execute(
-                    "SELECT sf.path, sf.mode, sf.size_bytes, sf.sha256_hex, sf.blake3_hex, "
-                    "       sf.blob_hash, sf.mtime_ns, sf.version_id, "
-                    "       fv.chunk_count, fv.chunks_zstd "
-                    "FROM snapshot_files sf "
-                    "LEFT JOIN file_versions fv ON sf.version_id = fv.version_id "
-                    "WHERE sf.rev = ? ORDER BY sf.path ASC",
-                    (rev_b,),
-                ).fetchall() if rev_b > 0 else []
+                rows_b_list = (
+                    conn.execute(
+                        "SELECT path, mode, size_bytes, sha256_hex, blake3_hex, "
+                        "       blob_hash, mtime_ns, version_id "
+                        "FROM snapshot_files WHERE rev = ? ORDER BY path ASC",
+                        (rev_b,),
+                    ).fetchall()
+                    if rev_b > 0
+                    else []
+                )
 
                 rows_b_paths = {str(r["path"]) for r in rows_b_list}
                 deleted = sorted(path for path in rows_a if path not in rows_b_paths)
@@ -4174,7 +4262,7 @@ class SnapshotStore:
                     ):
                         continue
 
-                    fb = self._load_file_spec_from_row_locked(conn, rev_b, rb)
+                    fb = self._load_file_spec_lazy_locked(conn, rev_b, rb)
                     if ra is None:
                         if fb.mode in chunked_modes:
                             unique_bytes: dict[str, int] = {}
@@ -4198,7 +4286,7 @@ class SnapshotStore:
                         )
                         continue
 
-                    fa = self._load_file_spec_from_row_locked(conn, rev_a, ra)
+                    fa = self._load_file_spec_lazy_locked(conn, rev_a, ra)
                     if fa.mode == fb.mode and fb.mode in chunked_modes:
                         slots_a = {
                             c.slot_idx: (
@@ -4894,77 +4982,80 @@ class SnapshotStore:
                 touched_old_packs: set[str] = set()
                 unused_new_pack = False
 
-                with self._write_lock:
-                    conn = self._ensure_open_locked()
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        _, live_pinned_packs = self._collect_pinned_hashes_and_packs_locked(
-                            conn, self._pinned_rev_snapshot()
-                        )
-                        conn.execute(
-                            "INSERT INTO packs "
-                            "(pack_id, total_bytes, live_bytes, blob_count, "
-                            "created_at, sealed, obsolete_at) "
-                            "VALUES (?, ?, ?, ?, ?, 1, NULL)",
-                            (new_pack_id, pack_total, pack_total, len(entries), now_ts),
-                        )
-                        moved_hashes: set[str] = set()
-                        old_pack_deltas: dict[str, int] = {}
-                        for entry in entries:
-                            old_pid, old_wlen = batch_sources[entry.blob_hash]
-                            if old_pid in live_pinned_packs:
-                                continue
-                            cur = conn.execute(
-                                "UPDATE blobs "
-                                "SET pack_id = ?, pack_offset = ?, "
-                                "    pack_wire_len = ?, pack_flags = ? "
-                                "WHERE hash = ? AND pack_id = ?",
-                                (
-                                    new_pack_id,
-                                    entry.data_offset,
-                                    entry.wire_len,
-                                    entry.flags,
-                                    entry.blob_hash,
-                                    old_pid,
-                                ),
-                            )
-                            if cur.rowcount > 0:
-                                moved_this_pack += 1
-                                moved_hashes.add(entry.blob_hash)
-                                touched_old_packs.add(old_pid)
-                                old_pack_deltas[old_pid] = (
-                                    old_pack_deltas.get(old_pid, 0)
-                                    + old_wlen
-                                    + _PACK_ENTRY_OVERHEAD_BYTES
-                                )
-
-                        if moved_this_pack == 0:
-                            conn.execute("DELETE FROM packs WHERE pack_id = ?", (new_pack_id,))
-                            unused_new_pack = True
-                        elif moved_this_pack < len(entries):
-                            new_live = _compute_initial_pack_live_bytes(
-                                pack_total, entries, moved_hashes
+                try:
+                    with self._write_lock:
+                        conn = self._ensure_open_locked()
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            _, live_pinned_packs = self._collect_pinned_hashes_and_packs_locked(
+                                conn, self._pinned_rev_snapshot()
                             )
                             conn.execute(
-                                "UPDATE packs SET blob_count = ?, live_bytes = ? "
-                                "WHERE pack_id = ?",
-                                (moved_this_pack, new_live, new_pack_id),
+                                "INSERT INTO packs "
+                                "(pack_id, total_bytes, live_bytes, blob_count, "
+                                "created_at, sealed, obsolete_at) "
+                                "VALUES (?, ?, ?, ?, ?, 1, NULL)",
+                                (new_pack_id, pack_total, pack_total, len(entries), now_ts),
                             )
+                            moved_hashes: set[str] = set()
+                            old_pack_deltas: dict[str, int] = {}
+                            for entry in entries:
+                                old_pid, old_wlen = batch_sources[entry.blob_hash]
+                                if old_pid in live_pinned_packs:
+                                    continue
+                                cur = conn.execute(
+                                    "UPDATE blobs "
+                                    "SET pack_id = ?, pack_offset = ?, "
+                                    "    pack_wire_len = ?, pack_flags = ? "
+                                    "WHERE hash = ? AND pack_id = ?",
+                                    (
+                                        new_pack_id,
+                                        entry.data_offset,
+                                        entry.wire_len,
+                                        entry.flags,
+                                        entry.blob_hash,
+                                        old_pid,
+                                    ),
+                                )
+                                if cur.rowcount > 0:
+                                    moved_this_pack += 1
+                                    moved_hashes.add(entry.blob_hash)
+                                    touched_old_packs.add(old_pid)
+                                    old_pack_deltas[old_pid] = (
+                                        old_pack_deltas.get(old_pid, 0)
+                                        + old_wlen
+                                        + _PACK_ENTRY_OVERHEAD_BYTES
+                                    )
 
-                        for old_pid, m_bytes in old_pack_deltas.items():
-                            rem_cnt = _decrement_pack_live_bytes_locked(
-                                conn, old_pid, m_bytes, now_ts
-                            )
-                            if rem_cnt == 0:
-                                compacted_old_ids.add(old_pid)
+                            if moved_this_pack == 0:
+                                conn.execute("DELETE FROM packs WHERE pack_id = ?", (new_pack_id,))
+                                unused_new_pack = True
+                            elif moved_this_pack < len(entries):
+                                new_live = _compute_initial_pack_live_bytes(
+                                    pack_total, entries, moved_hashes
+                                )
+                                conn.execute(
+                                    "UPDATE packs SET blob_count = ?, live_bytes = ? "
+                                    "WHERE pack_id = ?",
+                                    (moved_this_pack, new_live, new_pack_id),
+                                )
 
-                        conn.execute("COMMIT")
-                    except BaseException:
-                        with contextlib.suppress(sqlite3.Error):
-                            conn.execute("ROLLBACK")
-                        with contextlib.suppress(Exception):
-                            pack_backend.delete_pack(new_pack_id)
-                        raise
+                            for old_pid, m_bytes in old_pack_deltas.items():
+                                rem_cnt = _decrement_pack_live_bytes_locked(
+                                    conn, old_pid, m_bytes, now_ts
+                                )
+                                if rem_cnt == 0:
+                                    compacted_old_ids.add(old_pid)
+
+                            conn.execute("COMMIT")
+                        except BaseException:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("ROLLBACK")
+                            raise
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        pack_backend.delete_pack(new_pack_id)
+                    raise
 
                 if unused_new_pack:
                     with contextlib.suppress(Exception):
@@ -5003,7 +5094,18 @@ class SnapshotStore:
                         pack_wire_len=bwlen,
                         pack_flags=bflags,
                     )
-                    raw_blob = self._read_packed_blob_sync(loc)
+                    try:
+                        raw_blob = self._read_packed_blob_sync(loc)
+                    except BlobNotFoundError:
+                        with self._write_lock:
+                            conn = self._ensure_open_locked()
+                            still_present = conn.execute(
+                                "SELECT 1 FROM blobs WHERE hash = ? AND pack_id = ?",
+                                (bhash, pid),
+                            ).fetchone()
+                        if still_present is None:
+                            continue
+                        raise
                     if pending_items and pending_raw_bytes + len(raw_blob) > eff_target:
                         _flush_compacted_pack()
                     pending_items.append((bhash, raw_blob, True))
@@ -5294,9 +5396,27 @@ class SnapshotStore:
             locations = [0] * SLOT_COUNT
             timestamps = [0] * SLOT_COUNT
             # (slot, eff_comp_type, eff_payload_size, precomputed_zlib_or_none, sector_count)
-            plan: list[tuple[SnapshotChunkSpec, int, int, bytes | None, int]] = []
+            plan: deque[tuple[SnapshotChunkSpec, int, int, bytes | None, int]] = deque()
+            precomputed_cache_bytes = 0
             next_sector = 2
             seen: set[int] = set()
+
+            def _compress_canonical_nbt_slot(target_slot: SnapshotChunkSpec) -> bytes:
+                raw_nbt = self._read_blob_bytes_sync(target_slot.blob_hash)
+                if len(raw_nbt) != target_slot.raw_size:
+                    raise BlobHashMismatchError(
+                        f"Canonical NBT blob size mismatch at slot {target_slot.slot_idx} "
+                        f"in {spec.path!r}: expected {target_slot.raw_size}, got {len(raw_nbt)}."
+                    )
+                actual_nbt_hash = blake3_bytes(raw_nbt)
+                if not verify_blake3(actual_nbt_hash, target_slot.blob_hash):
+                    raise BlobHashMismatchError(
+                        f"Canonical NBT BLAKE3 mismatch at slot {target_slot.slot_idx} "
+                        f"in {spec.path!r}."
+                    )
+                # Outbound ZLIB compression only (bounded, zero server decompression!).
+                return zlib.compress(raw_nbt, level=6)
+
             for slot in ordered_slots:
                 if not (0 <= slot.slot_idx < SLOT_COUNT) or slot.slot_idx in seen:
                     raise SnapshotValidationError(
@@ -5315,27 +5435,20 @@ class SnapshotStore:
                             f"External anvil_mca slot {slot.slot_idx} in {spec.path!r} "
                             "cannot use codec=1."
                         )
-                    raw_nbt = self._read_blob_bytes_sync(slot.blob_hash)
-                    if len(raw_nbt) != slot.raw_size:
-                        raise BlobHashMismatchError(
-                            f"Canonical NBT blob size mismatch at slot {slot.slot_idx} "
-                            f"in {spec.path!r}: expected {slot.raw_size}, got {len(raw_nbt)}."
-                        )
-                    actual_nbt_hash = blake3_bytes(raw_nbt)
-                    if not verify_blake3(actual_nbt_hash, slot.blob_hash):
-                        raise BlobHashMismatchError(
-                            f"Canonical NBT BLAKE3 mismatch at slot {slot.slot_idx} "
-                            f"in {spec.path!r}."
-                        )
-                    # Outbound ZLIB compression only (bounded, zero server decompression!).
-                    precomputed = zlib.compress(raw_nbt, level=6)
+                    compressed = _compress_canonical_nbt_slot(slot)
                     eff_comp_type = COMPRESSION_ZLIB
-                    eff_payload_size = len(precomputed)
+                    eff_payload_size = len(compressed)
                     if eff_payload_size > MAX_INLINE_PAYLOAD_BYTES:
                         raise SnapshotValidationError(
                             f"Compressed codec=1 slot {slot.slot_idx} ({eff_payload_size} B) "
                             f"exceeds MAX_INLINE_PAYLOAD_BYTES in {spec.path!r}."
                         )
+                    if (
+                        precomputed_cache_bytes + eff_payload_size
+                        <= _MAX_PRECOMPUTED_MCA_ZLIB_BYTES
+                    ):
+                        precomputed = compressed
+                        precomputed_cache_bytes += eff_payload_size
                 else:
                     if not (0 <= slot.payload_size <= MAX_INLINE_PAYLOAD_BYTES):
                         raise SnapshotValidationError(
@@ -5372,7 +5485,10 @@ class SnapshotStore:
 
             def _mca_iter() -> Iterator[bytes]:
                 yield header_bytes
-                for slot, eff_comp_type, eff_payload_size, precomputed, sector_count in plan:
+                while plan:
+                    slot, eff_comp_type, eff_payload_size, precomputed, sector_count = (
+                        plan.popleft()
+                    )
                     prefix = _MCA_CHUNK_PREFIX_STRUCT.pack(1 + eff_payload_size, eff_comp_type)
                     pad_len = (sector_count * SECTOR_BYTES) - (5 + eff_payload_size)
                     if eff_payload_size == 0:
@@ -5380,6 +5496,15 @@ class SnapshotStore:
                         continue
                     if precomputed is not None:
                         payload = precomputed
+                        precomputed = None
+                    elif slot.codec == BLOB_CODEC_CANONICAL_NBT:
+                        payload = _compress_canonical_nbt_slot(slot)
+                        if len(payload) != eff_payload_size:
+                            raise BlobHashMismatchError(
+                                f"Recomputed codec=1 size mismatch at slot {slot.slot_idx} "
+                                f"in {spec.path!r}: expected {eff_payload_size}, "
+                                f"got {len(payload)}."
+                            )
                     else:
                         payload = self._read_blob_bytes_sync(slot.blob_hash)
                         if len(payload) != eff_payload_size:

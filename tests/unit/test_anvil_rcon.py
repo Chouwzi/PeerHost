@@ -1087,6 +1087,86 @@ class TestAnvilChunker:
         with pytest.raises(AnvilFormatError, match="External"):
             split_mca_chunks(bad_ext)
 
+    @pytest.mark.parametrize("target_size", [17145, 25681, 1634711])
+    def test_accepts_unpadded_paper_mca_tail_and_roundtrips_lossless(
+        self, target_size: int
+    ) -> None:
+        """BUG-V3-15: Real Paper 1.21.4 .mca files omit trailing 4096-byte zero padding."""
+        assert target_size % SECTOR_BYTES != 0
+        # Pack preceding chunks in full sectors up to the last partial sector, then place a
+        # final chunk whose exact payload ends right at target_size (unpadded tail!).
+        last_sector_offset = target_size // SECTOR_BYTES
+        tail_bytes = target_size % SECTOR_BYTES
+        assert last_sector_offset >= 2
+        assert tail_bytes >= 6
+
+        entries: list[tuple[int, int, int, int, bytes, int | None]] = []
+        next_off = 2
+        slot_idx = 0
+        # Fill intermediate sectors with a few multi-sector / single-sector chunks.
+        while next_off < last_sector_offset:
+            remaining = last_sector_offset - next_off
+            sec_cnt = min(remaining, 250)
+            payload_len = sec_cnt * SECTOR_BYTES - 128
+            payload = bytes([slot_idx % 251]) * payload_len
+            entries.append(
+                (slot_idx, next_off, COMPRESSION_ZLIB, 1_700_000_000 + slot_idx, payload, None)
+            )
+            next_off += sec_cnt
+            slot_idx += 1
+
+        # Final chunk occupies the unpadded trailing sector and ends at exact target_size.
+        tail_payload = b"P" * (tail_bytes - 5)
+        entries.append(
+            (slot_idx, last_sector_offset, COMPRESSION_ZLIB, 1_700_001_000, tail_payload, 1)
+        )
+
+        padded_raw = _build_raw_mca(entries, total_sectors=last_sector_offset + 1, slack_byte=0)
+        unpadded_raw = padded_raw[:target_size]
+        assert len(unpadded_raw) == target_size
+
+        split = split_mca_chunks(unpadded_raw)
+        assert split.is_empty is False
+        assert split.raw_size == target_size
+        assert len(split.occupied_slots) == len(entries)
+        assert split.slots[slot_idx] is not None
+        assert split.slots[slot_idx].payload_size == len(tail_payload)
+        assert split.blobs[split.slots[slot_idx].blob_hash] == tail_payload
+
+        # Default canonical assembly produces 4096-aligned compacted .mca with identical chunks.
+        canonical = assemble_mca(split.slots, lambda h: split.blobs[h])
+        assert len(canonical) == split.compacted_size
+        assert len(canonical) % SECTOR_BYTES == 0
+        resplit = split_mca_chunks(canonical)
+        assert resplit.slots == split.slots
+        assert resplit.blobs == split.blobs
+
+        # Unpadded assembly preserves exact byte-for-byte unpadded tail length losslessly!
+        exact_unpadded = assemble_mca(
+            split.slots, lambda h: split.blobs[h], pad_final_sector=False
+        )
+        assert len(exact_unpadded) == target_size
+        assert exact_unpadded == unpadded_raw
+
+    def test_rejects_truncated_unpadded_mca_chunk_past_eof(self) -> None:
+        """Truncating even 1 byte inside an unpadded final chunk raises AnvilFormatError."""
+        payload = b"chunk-body-1234567890" * 20
+        padded = _build_raw_mca([(0, 2, COMPRESSION_ZLIB, 100, payload, 1)])
+        exact_end = 2 * SECTOR_BYTES + 5 + len(payload)
+
+        # Exact end accepted.
+        split = split_mca_chunks(padded[:exact_end])
+        assert split.slots[0] is not None
+        assert split.blobs[split.slots[0].blob_hash] == payload
+
+        # 1 byte short of declared chunk payload -> rejected!
+        with pytest.raises(AnvilFormatError, match="EOF"):
+            split_mca_chunks(padded[: exact_end - 1])
+
+        # Truncated mid-5-byte chunk prefix -> rejected!
+        with pytest.raises(AnvilFormatError, match="EOF"):
+            split_mca_chunks(padded[: 2 * SECTOR_BYTES + 3])
+
     def test_assemble_mca_validation_guards(self) -> None:
         base_slots: list[ChunkSlot | None] = [None] * SLOT_COUNT
         # Wrong slot list length

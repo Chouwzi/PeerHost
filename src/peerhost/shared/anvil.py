@@ -201,7 +201,9 @@ def split_mca_chunks(
 ) -> SplitMcaResult:
     """Split a raw Anvil ``.mca`` byte buffer into 1,024 slots and deduplicated BLAKE3 blobs.
 
-    Validates strict sector alignment, bounds, non-overlapping sector occupancy
+    Validates sector bounds (accepting real Minecraft/Paper unpadded trailing 4 KiB
+    sector tails whenever ``raw_size >= 8192`` and every occupied chunk satisfies
+    ``pos + 4 + declared_len <= raw_size``), non-overlapping sector occupancy
     (blocking aliasing amplification bombs), chunk length bounds, compression code
     allowlist, and external ``0x80`` chunk marker invariants without decompressing NBT.
     """
@@ -223,12 +225,8 @@ def split_mca_chunks(
         raise AnvilFormatError(
             f"Truncated .mca file: {raw_size} bytes (expected 0 or >= {HEADER_BYTES})."
         )
-    if raw_size % SECTOR_BYTES != 0:
-        raise AnvilFormatError(
-            f"Unaligned .mca size {raw_size}: must be an exact multiple of {SECTOR_BYTES} bytes."
-        )
 
-    total_sectors = raw_size // SECTOR_BYTES
+    total_sectors = (raw_size + SECTOR_BYTES - 1) // SECTOR_BYTES
     locations = _HEADER_UINT32_STRUCT.unpack_from(view, 0)
     timestamps = _HEADER_UINT32_STRUCT.unpack_from(view, SECTOR_BYTES)
 
@@ -269,6 +267,11 @@ def split_mca_chunks(
         occupied[offset:end_sector] = b"\x01" * sector_count
 
         pos = offset * SECTOR_BYTES
+        if pos + _CHUNK_PREFIX_STRUCT.size > raw_size:
+            raise AnvilFormatError(
+                f"Chunk header at slot {slot_idx} extends past EOF "
+                f"({pos + _CHUNK_PREFIX_STRUCT.size} > {raw_size})."
+            )
         declared_len, comp_type = _CHUNK_PREFIX_STRUCT.unpack_from(view, pos)
         if declared_len == 0:
             raise AnvilFormatError(f"Zero chunk byte length at slot {slot_idx}.")
@@ -276,6 +279,11 @@ def split_mca_chunks(
             raise AnvilFormatError(
                 f"Chunk declared length {declared_len} exceeds allocated "
                 f"{sector_count} sector(s) at slot {slot_idx}."
+            )
+        if pos + 4 + declared_len > raw_size:
+            raise AnvilFormatError(
+                f"Chunk payload at slot {slot_idx} extends past EOF "
+                f"({pos + 4 + declared_len} > {raw_size})."
             )
         if comp_type not in VALID_COMPRESSION_TYPES:
             raise AnvilFormatError(
@@ -309,6 +317,12 @@ def split_mca_chunks(
             payload_size=payload_size,
         )
 
+    if compacted_sectors == 0 and raw_size % SECTOR_BYTES != 0:
+        raise AnvilFormatError(
+            f"Unaligned .mca size {raw_size} with no occupied chunks: "
+            f"must be an exact multiple of {SECTOR_BYTES} bytes."
+        )
+
     compacted_size = (2 + compacted_sectors) * SECTOR_BYTES
     return SplitMcaResult(
         is_empty=False,
@@ -340,6 +354,7 @@ def assemble_mca(
     *,
     is_empty: bool = False,
     max_bytes: int = DEFAULT_MAX_MCA_BYTES,
+    pad_final_sector: bool = True,
 ) -> bytes:
     """Reassemble a compacted, zero-padded Anvil ``.mca`` region file from 1,024 slots.
 
@@ -426,7 +441,12 @@ def assemble_mca(
         plan.append((idx, slot, next_sector, sector_count))
         next_sector = end_sector
 
-    output = bytearray(next_sector * SECTOR_BYTES)
+    if not pad_final_sector and plan:
+        _, last_slot, last_offset, _ = plan[-1]
+        output_size = last_offset * SECTOR_BYTES + 5 + last_slot.payload_size
+    else:
+        output_size = next_sector * SECTOR_BYTES
+    output = bytearray(output_size)
     locations = [0] * SLOT_COUNT
     timestamps = [0] * SLOT_COUNT
 

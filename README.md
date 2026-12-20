@@ -413,7 +413,7 @@ PeerHost/
 ├── client_launcher/                  # Standalone bootstrapper, launcher.py & PyInstaller script
 ├── tests/                            # Unit & integration test suite (pytest + pytest-asyncio)
 ├── docs/adr/                         # Architecture Decision Records (0001, 0002)
-├── .agents/                          # Environment spec & 22 vendored agent skills + SOURCES.md
+├── .agents/                          # Environment spec & 23 vendored agent skills + SOURCES.md
 ├── .github/workflows/ci.yml          # CI: Python, Node 22 frontend, Java 21 standby self-test
 ├── pyproject.toml                    # PEP 621 metadata, extras, wheel artifacts & QA configs
 ├── .env.example                      # Complete environment variable template (blank secrets)
@@ -463,7 +463,7 @@ pytest -v
 
 ## Installed Agent Skills
 
-This repository vendors **22 AI agent skills** (20 MIT + 1 Apache-2.0 + 1 CC-BY-SA-4.0) as real copied files (zero symlinks) under [`.agents/skills/`](.agents/skills/), with pinned upstream commit SHAs and license texts tracked in [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
+This repository vendors **23 AI agent skills** (21 MIT + 1 Apache-2.0 + 1 CC-BY-SA-4.0) as real copied files (zero symlinks) under [`.agents/skills/`](.agents/skills/), with pinned upstream commit SHAs and license texts tracked in [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
 
 | Skill / Suite | Count | License | Upstream Source | Purpose |
 | :--- | :---: | :--- | :--- | :--- |
@@ -475,6 +475,7 @@ This repository vendors **22 AI agent skills** (20 MIT + 1 Apache-2.0 + 1 CC-BY-
 | **`security-audit`** | 1 | MIT | `cloudflare/security-audit-skill` | Source-first defensive security audit methodology with JSON schema validators |
 | **`frontend-design`** | 1 | Apache-2.0 | `anthropics/skills` | Intentional visual design, typography, layout, and anti-template guidance (`LICENSE.txt` preserved) |
 | **`differential-review`** | 1 | CC-BY-SA-4.0 | `trailofbits/skills` | Security-focused differential review with git-blame regression analysis, blast radius, and adversarial modeling (`LICENSE` preserved) |
+| **`apple-design`** | 1 | MIT* | `dickwu/apple-design-skill` | Apple HIG-grounded UI/UX design review, cross-platform translation, Liquid Glass, and web build track (`LICENSE` & `NOTICE.md` preserved; `*` Apple HIG text in `references/hig/` is outside MIT) |
 
 ---
 

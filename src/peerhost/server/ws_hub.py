@@ -68,6 +68,7 @@ from peerhost.server.session_store import (
 from peerhost.shared.paths import (
     sanitize_terminal_text,
     validate_console_command,
+    validate_loopback_address,
     validate_safe_identifier,
 )
 from peerhost.shared.protocol import (
@@ -838,6 +839,53 @@ class WsHub:
             for p in players
         )
 
+    async def _recover_active_host_slot(
+        self,
+        host_id: str,
+        epoch: int,
+    ) -> AllocatedSlot | None:
+        """Recover active Host slot after Coordinator restart from allocator or Gate ListServers."""
+        try:
+            expected_name = format_slot_name(host_id, epoch)
+        except ValueError:
+            return None
+
+        existing = self._slot_allocator.get(expected_name)
+        if existing is not None:
+            self._set_active_host_slot(existing)
+            return existing
+
+        list_servers_fn = getattr(self._proxy, "list_servers", None)
+        if not callable(list_servers_fn):
+            return None
+        try:
+            servers = await list_servers_fn()
+        except (ProxyError, TimeoutError):
+            return None
+        if not isinstance(servers, list):
+            return None
+        for srv in servers:
+            srv_name = getattr(srv, "name", "")
+            srv_addr = getattr(srv, "address", "")
+            if srv_name != expected_name or not isinstance(srv_addr, str):
+                continue
+            try:
+                host, port = validate_loopback_address(srv_addr)
+            except ValueError:
+                continue
+            canonical_addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            recovered = AllocatedSlot(
+                slot_name=expected_name,
+                host_id=host_id,
+                epoch=epoch,
+                port=port,
+                address=canonical_addr,
+            )
+            self._registered_slots[expected_name] = canonical_addr
+            self._set_active_host_slot(recovered)
+            return recovered
+        return None
+
     async def run_limbo_drain_tick(self) -> int:
         """Route players waiting in Limbo onto the active ready Host backend slot.
 
@@ -846,8 +894,7 @@ class WsHub:
         TCP readiness before transferring, and backs off smoothly if the backend
         is not yet listening or players bounce back to Limbo.
         """
-        slot = self._active_host_slot
-        if slot is None or isinstance(self._proxy, NullProxyAdapter):
+        if isinstance(self._proxy, NullProxyAdapter):
             return 0
         if self._limbo_drain_blocked_by_transition():
             return 0
@@ -857,13 +904,18 @@ class WsHub:
             return 0
 
         detail = await self._session_store.get_active_session_detail()
-        if (
-            not detail["is_locked"]
-            or detail["host_id"] != slot.host_id
-            or int(detail["host_epoch"]) != slot.epoch
-        ):
-            self._clear_active_host_slot_if_matches(slot_name=slot.slot_name)
+        if not detail["is_locked"] or not isinstance(detail["host_id"], str):
+            self._set_active_host_slot(None)
             return 0
+
+        active_host_id: str = detail["host_id"]
+        active_epoch = int(detail["host_epoch"])
+        slot = self._active_host_slot
+        if slot is None or slot.host_id != active_host_id or slot.epoch != active_epoch:
+            slot = await self._recover_active_host_slot(active_host_id, active_epoch)
+            if slot is None:
+                self._set_active_host_slot(None)
+                return 0
 
         conn = self._connections.get(slot.host_id)
         if conn is not None and conn.suspect:

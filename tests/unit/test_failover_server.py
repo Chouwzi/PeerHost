@@ -2850,3 +2850,54 @@ class TestDifferentialReviewFailoverRegressions:
             await hub.stop()
             srv.close()
             await srv.wait_closed()
+
+    async def test_bug_v3_01_limbo_drain_recovers_active_slot_after_coordinator_restart(
+        self, tmp_path: Path
+    ) -> None:
+        """BUG-V3-01 (#79): Coordinator restart restores active slot from Gate ListServers."""
+        from peerhost.server.event_bus import EventBus
+        from peerhost.server.proxy import ProxyServer
+
+        class _RestartedGateProxy(RecordingProxy):
+            async def list_servers(self) -> list[ProxyServer]:
+                self.calls.append(("list_servers", ()))
+                counts: dict[str, int] = {"limbo": 0}
+                for name in self.servers:
+                    counts[name] = 0
+                for p in self.players:
+                    counts[p.server] = counts.get(p.server, 0) + 1
+                out = [ProxyServer("limbo", "127.0.0.1:25566", counts["limbo"])]
+                for name, addr in self.servers.items():
+                    out.append(ProxyServer(name, addr, counts.get(name, 0)))
+                return out
+
+        store = SessionStore(tmp_path / "meta", TokenService(_TEST_SECRET))
+        claim = await store.claim("host-surviving", "127.0.0.1")
+        assert claim.host_epoch == 1
+        # Simulate Gate still having the slot registered from BEFORE Coordinator restarted!
+        proxy = _RestartedGateProxy(players=[ProxyPlayer("u-1", "Alex", "limbo", 12)])
+        proxy.servers["host-host-surviving-e1"] = "127.0.0.1:25607"
+
+        probed: list[str] = []
+
+        async def _probe_ok(addr: str) -> bool:
+            probed.append(addr)
+            return True
+
+        # Fresh WsHub after restart: _active_host_slot starts as None!
+        hub = WsHub(
+            store,
+            StandbyElection(),
+            proxy=proxy,
+            event_bus=EventBus(),
+            backend_probe=_probe_ok,
+        )
+        assert hub._active_host_slot is None
+
+        moved = await hub.run_limbo_drain_tick()
+        assert moved == 1
+        assert probed == ["127.0.0.1:25607"]
+        assert proxy.players[0].server == "host-host-surviving-e1"
+        assert hub._active_host_slot is not None
+        assert hub._active_host_slot.slot_name == "host-host-surviving-e1"
+        assert hub._active_host_slot.port == 25607

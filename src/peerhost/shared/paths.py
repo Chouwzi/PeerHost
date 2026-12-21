@@ -10,6 +10,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import stat
 import sys
 import urllib.parse
 from pathlib import Path
@@ -145,7 +146,16 @@ def _is_reparse_link(path: Path) -> bool:
     if path.is_symlink():
         return True
     is_junction = getattr(path, "is_junction", None)
-    return bool(is_junction()) if callable(is_junction) else False
+    if callable(is_junction):
+        return bool(is_junction())
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        return bool(getattr(st, "st_reparse_tag", 0) == mount_point_tag)
+    return False
 
 
 def has_symlink_component(resolved_base: Path, normalized_rel: str) -> bool:

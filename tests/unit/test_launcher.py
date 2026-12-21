@@ -4080,11 +4080,33 @@ class TestWaveBConfigAndParityFixes:
             standalone_launcher.resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
         monkeypatch.undo()
 
+        # Cross-platform Python 3.11 fallback check (SEC-R2-01).
+        real_lstat = os.lstat
+
+        resolved_fake_junc_str = os.fspath(resolved_fake_junc)
+
+        def _fake_py311_lstat(p: os.PathLike[str] | str) -> Any:
+            if os.fspath(p) == resolved_fake_junc_str:
+                return types.SimpleNamespace(st_reparse_tag=0xA0000003)
+            return real_lstat(p)
+
+        monkeypatch.setattr(Path, "is_junction", None, raising=False)
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(os, "lstat", _fake_py311_lstat)
+        assert standalone_launcher.has_symlink_component(base.resolve(), "fake_junc/file.txt")
+        with pytest.raises(standalone_launcher.PathTraversalError):
+            standalone_launcher.resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
+        assert not standalone_launcher.has_symlink_component(
+            base.resolve(), "sub/missing_file.txt"
+        )
+        monkeypatch.undo()
+
         if sys.platform == "win32":
             cmd_exe = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
             junc_in_tree = sub / "loop"
             created = subprocess.run(  # noqa: S603
                 [cmd_exe, "/c", "mklink", "/J", str(junc_in_tree), str(sub)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -4094,6 +4116,15 @@ class TestWaveBConfigAndParityFixes:
             assert junc_in_tree.is_junction() is True
             with pytest.raises(standalone_launcher.PathTraversalError):
                 standalone_launcher.resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+
+            monkeypatch.setattr(Path, "is_junction", None, raising=False)
+            with pytest.raises(standalone_launcher.PathTraversalError):
+                standalone_launcher.resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+            assert (
+                standalone_launcher.resolve_within(base, "sub/new_file.txt", reject_symlinks=True)
+                == base.resolve() / "sub" / "new_file.txt"
+            )
+            monkeypatch.undo()
 
             root_a = base / "root_a"
             root_b = base / "root_b"

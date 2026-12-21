@@ -240,12 +240,35 @@ class TestPaths:
             resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
         monkeypatch.undo()
 
+        # Cross-platform Python 3.11 fallback check (SEC-R2-01): when Path.is_junction is absent
+        # on os.name == "nt", os.lstat().st_reparse_tag == IO_REPARSE_TAG_MOUNT_POINT is detected.
+        from types import SimpleNamespace
+
+        real_lstat = os.lstat
+
+        resolved_fake_junc_str = os.fspath(resolved_fake_junc)
+
+        def _fake_py311_lstat(p: os.PathLike[str] | str) -> Any:
+            if os.fspath(p) == resolved_fake_junc_str:
+                return SimpleNamespace(st_reparse_tag=0xA0000003)
+            return real_lstat(p)
+
+        monkeypatch.setattr(Path, "is_junction", None, raising=False)
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(os, "lstat", _fake_py311_lstat)
+        assert paths_mod.has_symlink_component(base.resolve(), "fake_junc/file.txt") is True
+        with pytest.raises(PathTraversalError):
+            resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
+        assert paths_mod.has_symlink_component(base.resolve(), "sub/missing_file.txt") is False
+        monkeypatch.undo()
+
         if sys.platform == "win32":
             cmd_exe = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
             # 1. Real Windows NTFS directory junction pointing in-tree (mklink /J).
             junc_in_tree = sub / "loop"
             created = subprocess.run(  # noqa: S603
                 [cmd_exe, "/c", "mklink", "/J", str(junc_in_tree), str(sub)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -257,17 +280,32 @@ class TestPaths:
             with pytest.raises(PathTraversalError):
                 resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
 
+            # 1b. Python 3.11 fallback (no Path.is_junction) detects real NTFS junction via lstat.
+            monkeypatch.setattr(Path, "is_junction", None, raising=False)
+            assert paths_mod.has_symlink_component(base.resolve(), "sub/loop/file.txt") is True
+            with pytest.raises(PathTraversalError):
+                resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+            # Non-existent paths under Python 3.11 fallback must still resolve cleanly.
+            assert paths_mod.has_symlink_component(base.resolve(), "sub/new_file.txt") is False
+            assert (
+                resolve_within(base, "sub/new_file.txt", reject_symlinks=True)
+                == base.resolve() / "sub" / "new_file.txt"
+            )
+            monkeypatch.undo()
+
             # 2. Real Windows NTFS junction cycle (junc_a -> junc_b -> junc_a).
             junc_a = base / "junc_a"
             junc_b = base / "junc_b"
             c1 = subprocess.run(  # noqa: S603
                 [cmd_exe, "/c", "mklink", "/J", str(junc_a), str(junc_b)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
             )
             c2 = subprocess.run(  # noqa: S603
                 [cmd_exe, "/c", "mklink", "/J", str(junc_b), str(junc_a)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,

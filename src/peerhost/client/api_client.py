@@ -940,8 +940,9 @@ async def _iter_bounded_sse_lines(
     buf = bytearray()
     pending_cr = False
     first_line = True
-    chunk_size = min(HASH_CHUNK_SIZE, max(1, max_line_bytes))
-    async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+    # Pass chunk_size=None so httpx yields each live SSE network chunk immediately
+    # instead of buffering up to 64 KiB in ByteChunker before delivering events.
+    async for chunk in response.aiter_bytes():
         if not chunk:
             continue
         pos = 0

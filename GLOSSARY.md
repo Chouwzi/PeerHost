@@ -19,8 +19,12 @@ A connected peer running the client while another player is **Host**, keeping it
 _Avoid_: Follower, guest, passive client, viewer
 
 **Standby**:
-A **Participant** ranked by the **Coordinator Server**'s failover election (primary `#2` or fallback `#3`) that continuously pulls **Snapshot** deltas and optionally prewarms a local JVM (`warm` or `hot_paper` mode) for near-instant promotion.
+A **Participant** ranked by the **Coordinator Server**'s failover election (primary `#2`, fallback `#3`, or reserve `#4+`) where Top-K peers holding a **Sync Lease** continuously pull **Snapshot** deltas and optionally prewarm a local JVM (`warm` or `hot_paper` mode) for near-instant promotion.
 _Avoid_: Hot spare, replica, backup host, shadow node
+
+**Sync Lease**:
+A **Coordinator Server**-assigned permit (`sync_lease`) granted to the active **Host** and at most the Top-K eligible **Standby** peers (`PEERHOST_STANDBY_MAX_SYNC_PEERS`, default `2`), authorizing periodic background delta synchronization while capping disk multiplication across large player groups; reserve peers with `sync_lease=False` keep their existing local cache and perform zero background blob downloads.
+_Avoid_: Sync slot, replication quota, download lock, standby token
 
 **Tunnel**:
 A private outbound network conduit (`cloudflared`, `rathole`, or `frp`) that exposes either the **Coordinator Server** or the active **Host**'s game server at a stable address without opening inbound firewall ports.
@@ -65,15 +69,27 @@ An inventory of files in the **World** or in a **Client Distribution**, pairing 
 _Avoid_: File index, catalog, diff list
 
 **Snapshot**:
-An atomic, immutable, monotonically numbered **World** revision (`rev`) stored in SQLite WAL (`snapshots.db`), mapping every managed path to its content-addressed **Blob** references (whole file, fixed 4 KiB blocks, or Anvil `.mca` 1,024-slot chunk table) so peers always synchronize a crash-consistent state.
+An atomic, immutable, monotonically numbered **World** revision (`rev`) stored in SQLite WAL (`snapshots.db`, Schema v2 with deduplicated `file_versions`), mapping every managed path to its content-addressed **Blob** references (whole file, fixed 4 KiB or 64 KiB blocks, or Anvil `.mca` 1,024-slot chunk table) so peers always synchronize a crash-consistent state via delta or `manifest.zst` streams.
 _Avoid_: Backup, checkpoint, commit, tar dump
 
 **Blob**:
-An immutable content-addressed byte chunk stored under `blobs/<hex[:2]>/<hex>` and keyed by its lowercase 64-character BLAKE3 digest, representing an Anvil `.mca` chunk slot, a fixed 4 KiB block, or a whole managed file (transmitted in `PHB1` batches with selective `zstd` compression).
+An immutable content-addressed byte chunk keyed by its lowercase 64-character BLAKE3 digest and stored either inside an immutable **Packfile** (`.phpack`, default) or as a legacy loose shard under `blobs/<hex[:2]>/<hex>`, representing an Anvil `.mca` chunk slot, a fixed 4 KiB / 64 KiB block, or a whole managed file (transmitted in `PHB1` batches or presigned HTTP `Range` downloads with selective `zstd` compression).
 _Avoid_: Object, slice, fragment, packet
 
+**Packfile**:
+An immutable binary container (`{pack_id}.phpack`, `PHPK` v1 format, default target `16 MiB`) bundling multiple content-addressed **Blob** entries with a `zstd`-compressed JSON index footer (`PKFT`), stored locally under `blobs/packs/` (`PEERHOST_PACK_BACKEND=local`, zero external accounts) or offloaded to S3-compatible object storage (`PEERHOST_PACK_BACKEND=s3`) for presigned HTTP `Range` reads, automatic garbage collection, and background compaction.
+_Avoid_: Archive, bundle, tarball, bucket chunk
+
+**Canonical NBT Codec**:
+An opt-in client-side chunk representation (`codec=1`, `PEERHOST_CANONICAL_NBT_COMPRESSION=true`) where the **Host** decodes Anvil chunk payloads locally, keys each chunk **Blob** by `BLAKE3(raw_nbt)`, and uploads/packs it with `zstd` while **Standby** peers restore standard Anvil ZLIB type `2` on disk — cutting storage by ~40–52% and achieving zero chunk re-uploads across different ZLIB encoders on failover without any server-side decompression.
+_Avoid_: Re-compression, Linear format, Slime chunk, server transcoding
+
+**World Pruner**:
+The strictly offline, safety-guarded Anvil chunk pruner and `.mca` compactor (`peerhost-client prune-world`, read-only `--dry-run` by default) that removes uninhabited or low-activity exploration chunks across Vanilla, Paper, modded, and MC 26.1+ dimension layouts while protecting spawn radius, `/forceload` tickets, neighbor buffers, external `.mcc` chunks, negative `InhabitedTime` chunks, and player structures.
+_Avoid_: Map trimmer, chunk wiper, world cleaner, live GC
+
 **Sync Policy**:
-The server-defined classification rules dividing **World** paths into mutable, read-only, restricted, and ignored sets, along with synchronization mode and runtime launch parameters.
+The server-defined classification rules dividing **World** paths into mutable, read-only, restricted, and ignored sets (including mod/plugin bloat exclusions such as `DistantHorizons.sqlite*` and web map tiles), along with synchronization mode and runtime launch parameters.
 _Avoid_: Filter list, ignore rules, upload config
 
 ### Client Delivery

@@ -25,14 +25,14 @@
 
 **PeerHost** giúp một nhóm bạn thay phiên nhau làm **Host** cho cùng một thế giới Minecraft (**World**) mà không cần thuê VPS mạnh chạy 24/7. Một **Coordinator Server** viết bằng FastAPI (chỉ cần VPS 512 MB – 1 GB RAM) sẽ lo việc cấp khóa Host, lưu bản sao **World** theo từng **Snapshot**, xếp hạng máy dự phòng (**Standby**), và cung cấp trang quản trị web tùy chọn tại `/admin`. Khi có người chơi làm Host, máy tính của họ sẽ chạy server Minecraft tại chỗ và mở đường kết nối ra ngoài qua **Tunnel** mà không cần mở port modem hay lộ IP cá nhân.
 
-Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép quyết định kỹ thuật tại [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md)) và lịch sử thay đổi tại [CHANGELOG.md](CHANGELOG.md).
+Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép quyết định kỹ thuật tại [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md), [ADR 0003](docs/adr/0003-world-scaling-packfile-pruner.md)) và lịch sử thay đổi tại [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
 ## Điểm mới ở v3
 
 1. **Đồng bộ theo chunk Anvil &amp; Snapshot nguyên vẹn (Giai đoạn 1)**
-   - Chỉ tải lên/tải về các chunk thực sự thay đổi trong file vùng `.mca` (dùng mã băm `BLAKE3`, tách đúng mốc 4 KiB, không cần giải nén NBT). Các file lớn khác được chia theo khối 4 KiB cố định.
+   - Chỉ tải lên/tải về các chunk thực sự thay đổi trong file vùng `.mca` (dùng mã băm `BLAKE3`, tách đúng mốc 4 KiB, không cần giải nén NBT). Các file lớn khác được chia theo khối 4 KiB / 64 KiB cố định (`fixed_64k`).
    - Gom nhiều **Blob** vào gói `PHB1` và chỉ nén `zstd` cho dữ liệu chưa nén (chunk type `3`, LZ4 type `4`, file JSON/text) — không nén lặp lại chunk GZIP/ZLIB hay file `.dat`.
    - Lưu từng mốc **Snapshot** (`rev`) tăng dần trong SQLite WAL (`snapshots.db`), dữ liệu **Blob** tách riêng tại `app/storage/blobs/`. Hỗ trợ tạm dừng ghi disk an toàn qua RCON cục bộ (`save-off` / `save-all flush` / `save-on`).
    - Đẩy thông báo thay đổi ngay lập tức qua SSE (`GET /world/events`, hỗ trợ nối tiếp bằng `Last-Event-ID`) thay vì hỏi lặp liên tục, kết hợp HTTP/2 (`h2`) trên client.
@@ -51,6 +51,12 @@ Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép
    - Giao diện web gọn nhẹ (Preact 10 + TypeScript + Vite, ~52.4 KiB gzipped JS+CSS), đã build sẵn trong `src/peerhost/server/static/` nên **không cần cài Node.js trên VPS**.
    - Gồm 8 màn hình song ngữ **Anh / Việt** (`Overview`, `Failover`, `Snapshots`, `Files`, `Addons`, `Players`, `Console`, `Settings`), phím tắt `Ctrl/Cmd+K`, chế độ Sáng/Tối/Theo hệ thống đạt chuẩn tương phản WCAG 2.1 AA/AAA, CSP chặt (không có inline `style=` hay `<script>`) và không dùng emoji.
    - Mặc định **tắt hoàn toàn (trả HTTP `404`)** cho mọi đường dẫn `/admin` và `/admin/api/*` nếu chưa đặt `PEERHOST_ADMIN_KEY`.
+5. **Mở rộng World đa GB, gói `.phpack` bất biến &amp; Công cụ dọn chunk Offline (v3.1)**
+   - **Gói `.phpack` bất biến &amp; Auto-GC định kỳ:** Đóng gói **Blob** vào các file `.phpack` (`PHPK` v1, mục tiêu `16 MiB`) tại `app/storage/blobs/packs/` (`PEERHOST_PACK_BACKEND=local`, mặc định của `./setup.sh` không cần tài khoản ngoài), kết hợp tiến trình nền tự động dọn blob mồ côi và nén gọn pack phân mảnh (`PEERHOST_AUTO_GC_INTERVAL_SECONDS=300`) giúp loại bỏ lỗi cạn inode ext4 trên VPS nhỏ.
+   - **Tùy chọn đẩy lưu trữ sang S3 / R2 / B2 / Garage (`PEERHOST_PACK_BACKEND=s3`):** Tích hợp ký AWS SigV4 thuần `httpx` (không cần `boto3`) và cấp link tải `Range` HTTP `206` có chữ ký (`POST /world/blobs/presign`) để máy **Standby** tải thẳng từ kho đối tượng qua client tách biệt không mang khóa PeerHost, có chống SSRF và kiểm tra mã băm `BLAKE3`.
+   - **Gỡ mọi nút thắt cho World đa GB &amp; nhiều người chơi:** Nâng cấp SQLite Schema v2 (`file_versions` chống trùng lặp), tách khóa 2 pha (không giữ lock phiên khi ghi pack/nén), API manifest delta &amp; `manifest.zst` dạng stream, nén `zstd` khi gửi Snapshot (tới `64 MiB`), bỏ qua file không đổi trong `O(1)` &amp; đồng bộ theo đợt giới hạn RAM `64 MiB`, nâng trần cold-clone lên `64 GiB`, đồng bộ file tĩnh (`server.jar`, `ops.json`), cơ chế **Sync Lease** Top-K **Standby** (`PEERHOST_STANDBY_MAX_SYNC_PEERS=2`, máy dự bị `#4+` không tải blob nền), và chuyển người chơi song song trên Minekube Gate.
+   - **Tùy chọn nén Canonical NBT (`codec=1`):** Bật `PEERHOST_CANONICAL_NBT_COMPRESSION=true` để client giải mã chunk cục bộ, lưu NBT gốc nén Zstd (giảm ~40–52% dung lượng gói, VPS không bao giờ giải nén NBT), khôi phục về ZLIB chuẩn type `2` trên đĩa và đạt **0 blob chunk phải tải lại** khi đổi Host dù khác mức nén ZLIB.
+   - **Loại trừ rác mod/plugin &amp; Công cụ tỉa chunk an toàn Offline:** Tự động bỏ qua `DistantHorizons.sqlite*`, bản đồ web BlueMap/Dynmap/Squaremap/Pl3xMap, database CoreProtect, `.hprof`, file WAL/SHM và plugin backup trong `SyncPolicy`; kèm lệnh `peerhost-client prune-world` (mặc định `--dry-run` chỉ đọc) giúp tỉa chunk chưa có người ở và nén gọn `.mca` an toàn khi tắt server.
 
 ---
 
@@ -276,6 +282,24 @@ npm ci
 npm run check  # tsc --noEmit && vite build && node scripts/verify-design.mjs
 ```
 
+### 6. Mở rộng World đa GB, đẩy gói sang S3/R2 &amp; Tỉa chunk Offline
+
+Mặc định, `./setup.sh` đặt `PEERHOST_PACK_BACKEND=local` và `PEERHOST_AUTO_GC_INTERVAL_SECONDS=300` — không cần tạo tài khoản cloud bên ngoài, vẫn tự đóng gói blob vào file `.phpack` (`16 MiB`) và tự động dọn rác / nén gọn pack phân mảnh.
+
+- **Tùy chọn đẩy lưu trữ sang S3 / Cloudflare R2 / Backblaze B2 / Garage:** Để giảm tải ổ cứng VPS nhỏ, đặt `PEERHOST_PACK_BACKEND=s3` và điền `PEERHOST_PACK_S3_ENDPOINT`, `PEERHOST_PACK_S3_BUCKET`, `PEERHOST_PACK_S3_REGION`, `PEERHOST_PACK_S3_ACCESS_KEY_ID`, `PEERHOST_PACK_S3_SECRET_ACCESS_KEY` trong `.env` (giữ `PEERHOST_PACK_S3_ALLOW_INSECURE_HTTP=false`). Máy Standby sẽ tải trực tiếp từng đoạn byte bằng HTTPS `Range` GET đã ký mà không bao giờ gửi khóa PeerHost sang S3.
+- **Công cụ tỉa chunk an toàn Offline (`peerhost-client prune-world`):** Tắt server Minecraft trước khi chạy. Lệnh mặc định chạy thử chỉ đọc (`--dry-run`), tự chặn nếu còn `session.lock` hoặc tiến trình Java đang mở map, bảo vệ vùng spawn, `/forceload`, vành đệm 1 chunk xuyên vùng, chunk `InhabitedTime < 0` (`MC-304719`), chunk ngoài `.mcc`, và tự dừng trước khi sửa đĩa nếu tỷ lệ xóa vượt `90%` (`--max-delete-ratio`):
+
+```bash
+# 1. Xem trước số chunk sẽ xóa và dung lượng tiết kiệm (mặc định dry-run, không sửa file)
+peerhost-client prune-world --world-dir ./client/world --mode safe
+
+# 2. Áp dụng chế độ an toàn (chỉ xóa InhabitedTime == 0) và nén gọn .mca nguyên tử
+peerhost-client prune-world --world-dir ./client/world --mode safe --apply
+
+# 3. Tùy chọn chế độ mạnh (<= 60 giây, vẫn bảo vệ TileEntities / block mod / thực thể đặt tên)
+peerhost-client prune-world --world-dir ./client/world --mode aggressive --max-inhabited-seconds 60 --dry-run
+```
+
 ---
 
 ## Tổng quan API &amp; Giao thức
@@ -299,11 +323,14 @@ npm run check  # tsc --noEmit && vite build && node scripts/verify-design.mjs
 | `POST /world/blobs/missing` | `Bearer <jwt>` | Hỏi server còn thiếu những mã `BLAKE3` nào |
 | `POST /world/blobs/batch` | `Bearer <jwt>` | Gửi gói **Blob** `PHB1` (nén `zstd` chọn lọc) |
 | `POST /world/blobs/fetch` | `X-API-Key` / `Bearer` | Tải gói **Blob** `PHB1` cho các chunk thay đổi |
+| `POST /world/blobs/presign` | `X-API-Key` / `Bearer` | Cấp URL S3/R2 có chữ ký tải `Range` cho **Blob** trong pack (`no-store`) |
 | `GET /world/blobs/{hash}` | `X-API-Key` / `Bearer` | Tải lẻ 1 **Blob** (`Cache-Control: immutable`, `304`) |
 | `GET /world/snapshots` | `X-API-Key` / `Bearer` | Liệt kê các mốc **Snapshot** |
-| `POST /world/snapshots` | `Bearer <jwt>` | Chốt **Snapshot** mới (kiểm tra `expected_epoch`, trả `201`) |
+| `POST /world/snapshots` | `Bearer <jwt>` | Chốt **Snapshot** mới (hỗ trợ `Content-Encoding: zstd`, kiểm tra `expected_epoch`, trả `201`) |
 | `GET /world/snapshots/latest` | `X-API-Key` / `Bearer` | Xem **Snapshot** mới nhất (`ETag` / `304`) |
 | `GET /world/snapshots/{rev}` | `X-API-Key` / `Bearer` | Xem chi tiết 1 **Snapshot** |
+| `GET /world/snapshots/{rev\|latest}/manifest.zst` | `X-API-Key` / `Bearer` | Tải stream manifest **Snapshot** nén `zstd` cho world lớn |
+| `GET /world/snapshots/{base}/delta/{target\|latest}` | `X-API-Key` / `Bearer` | Tải manifest chênh lệch (delta) giữa hai mốc **Snapshot** |
 | `GET /world/snapshots/{a}/diff/{b}` | `X-API-Key` / `Bearer` | So sánh thay đổi giữa 2 mốc **Snapshot** |
 | `GET /world/snapshots/{rev\|latest}/archive` | `X-API-Key` / `Bearer` | Tải bản nén `application/zstd` tar cho máy tải mới |
 | `GET /world/events` | `X-API-Key` / `Bearer` | Luồng sự kiện SSE (`Last-Event-ID`) |
@@ -332,7 +359,13 @@ Mọi biến môi trường đều bắt đầu bằng `PEERHOST_` và ưu tiên
 | `PEERHOST_SECRET_KEY` | Server | **Bắt buộc.** Khóa ký JWT HS256 (tối thiểu 32 ký tự). | *(để trống)* |
 | `PEERHOST_API_KEY` | Server / Client / Launcher | Khóa dùng chung gửi qua `X-API-Key` (tối thiểu 24 ký tự khi bật). | *(để trống)* |
 | `PEERHOST_ADMIN_KEY` | Server | Khóa bật trang `/admin` (tối thiểu 24 ký tự, khác 2 khóa trên). Để trống = trả `404`. | *(để trống)* |
-| `PEERHOST_BLOBS_DIR` | Server | Thư mục chứa các **Blob** `BLAKE3` (tách riêng khỏi `world_data`). | `app/storage/blobs` |
+| `PEERHOST_BLOBS_DIR` | Server | Thư mục chứa **Blob** `BLAKE3` &amp; gói `.phpack` (tách riêng khỏi `world_data`). | `app/storage/blobs` |
+| `PEERHOST_PACK_BACKEND` | Server | Kiểu lưu gói `.phpack` (`local` \| `s3` \| `loose`). | `local` |
+| `PEERHOST_PACK_TARGET_BYTES` | Server | Kích thước mục tiêu mỗi file gói `.phpack` (byte). | `16777216` (16 MiB) |
+| `PEERHOST_AUTO_GC_INTERVAL_SECONDS` | Server | Chu kỳ tự dọn rác &amp; nén gọn pack chạy nền (giây; `0` = tắt). | `300` |
+| `PEERHOST_MAX_SNAPSHOT_COMMIT_RAW_BYTES` | Server | Dung lượng JSON tối đa sau giải nén khi chốt Snapshot (byte). | `67108864` (64 MiB) |
+| `PEERHOST_STANDBY_MAX_SYNC_PEERS` | Server | Số máy Standby Top-K được cấp `sync_lease` (1..16). | `2` |
+| `PEERHOST_PACK_S3_ENDPOINT` / `_BUCKET` / `_REGION` | Server | Địa chỉ, bucket &amp; region cho S3/R2/B2/Garage (`pack_backend=s3`). | *(để trống)* / `auto` |
 | `PEERHOST_RETAIN_SNAPSHOTS` | Server | Số mốc **Snapshot** gần nhất được giữ khi dọn rác (GC). | `5` |
 | `PEERHOST_SNAPSHOT_INTERVAL_SECONDS` | Server / Client | Chu kỳ tạo **Snapshot** định kỳ trên máy Host (giây). | `60` |
 | `PEERHOST_WS_HEARTBEAT_INTERVAL` | Server / Client | Chu kỳ gửi tín hiệu sống qua WebSocket (giây). | `1.0` |
@@ -343,6 +376,9 @@ Mọi biến môi trường đều bắt đầu bằng `PEERHOST_` và ưu tiên
 | `PEERHOST_TUNNEL_PROVIDER` | Server / Client | Loại tunnel (`frp` \| `rathole` \| `none` \| `cloudflared`). | `frp` |
 | `PEERHOST_SLOT_PORT_START` / `_COUNT` | Server | Dải cổng loopback đăng ký backend với Gate. | `25600` / `32` |
 | `PEERHOST_DELTA_SYNC_ENABLED` | Client | Bật đồng bộ chunk Anvil v3. | `true` |
+| `PEERHOST_CANONICAL_NBT_COMPRESSION` | Client | Tùy chọn nén Canonical NBT (`codec=1`) bằng Zstd phía client. | `false` |
+| `PEERHOST_MAX_COLD_ARCHIVE_BYTES` | Client | Trần dung lượng bản nén cold-clone trước khi lùi về đồng bộ blob. | `68719476736` (64 GiB) |
+| `PEERHOST_SYNC_RAM_BUDGET_BYTES` | Client | Ngân sách RAM mỗi đợt tải stream Snapshot phía client (byte). | `67108864` (64 MiB) |
 | `PEERHOST_USE_HTTP2` | Client | Bật HTTP/2 khi đã cài gói `h2`. | `true` |
 | `PEERHOST_RCON_ENABLED` / `_PORT` / `_PASSWORD` | Client | Bật RCON cục bộ để flush save sạch trước khi chụp Snapshot. | `false` / `25575` / *(để trống)* |
 | `PEERHOST_OPT_IN_HOST` / `PEERHOST_REPORTED_UPLOAD_MBPS` | Client | Cho phép máy tham gia làm Host/Standby và khai tốc độ upload (trần 100 Mbps). | `true` / `20.0` |
@@ -362,28 +398,30 @@ PeerHost/
 ├── src/peerhost/
 │   ├── __init__.py                   # Thông tin package (__version__ = "3.0.0")
 │   ├── shared/                       # Các module dùng chung
-│   │   ├── anvil.py                  # Tách & ghép chunk file .mca và khối 4 KiB
+│   │   ├── anvil.py                  # Tách & ghép chunk file .mca và khối 4 KiB / 64 KiB
 │   │   ├── files.py                  # Băm SHA-256 / BLAKE3, StatCache, ghi file nguyên tử
+│   │   ├── nbt_codec.py              # Giải/nén NBT có giới hạn phía client & đọc metadata tỉa chunk
 │   │   ├── paths.py                  # Kiểm tra đường dẫn, loopback, hostname, lệnh console
 │   │   ├── phb1.py                   # Đóng gói hàng loạt PHB1 & nén zstd có chọn lọc
-│   │   ├── policy.py                 # SyncPolicy & DistributionPolicy (chặn lộ khóa)
+│   │   ├── policy.py                 # SyncPolicy & DistributionPolicy (chặn lộ khóa & rác mod)
 │   │   ├── process.py                # Dừng cây tiến trình, đọc stream, ProcessTracker
 │   │   ├── protocol.py               # Đường dẫn API & schema Pydantic v2
 │   │   └── rcon.py                   # Client Source RCON cục bộ gọn nhẹ
 │   ├── server/                       # Coordinator Server
 │   │   ├── admin_auth.py             # Xác thực Admin key, cookie & CSRF
 │   │   ├── admin_files.py            # Quản lý file an toàn, upload mảnh & đọc YAML plugin
-│   │   ├── app.py                    # create_app(), vòng đời dịch vụ, CSP & peerhost-server CLI
+│   │   ├── app.py                    # create_app(), vòng đời dịch vụ, Auto-GC, CSP & CLI server
 │   │   ├── audit_log.py              # Nhật ký quản trị SQLite WAL (chỉ thêm)
 │   │   ├── auth.py                   # TokenService dùng PyJWT (HS256, exp/iat/jti)
 │   │   ├── config.py                 # ServerSettings & nạp admin_settings.json
 │   │   ├── distribution.py           # Phân phối mã client cho Launcher
-│   │   ├── election.py               # Chấm điểm & xếp hạng máy Standby
+│   │   ├── election.py               # Chấm điểm Standby & cấp phép Top-K sync_lease
 │   │   ├── event_bus.py              # Phát sự kiện SSE (world & admin)
-│   │   ├── proxy.py                  # ProxyPort & kết nối Minekube Gate ConnectRPC
+│   │   ├── pack_store.py             # Đóng gói .phpack bất biến, LocalPackBackend & S3PackBackend SigV4
+│   │   ├── proxy.py                  # ProxyPort & chuyển người chơi song song trên Minekube Gate
 │   │   ├── rate_limit.py             # Giới hạn tần suất request
-│   │   ├── session_store.py          # Khóa Lease Lock & bộ đếm host_epoch
-│   │   ├── snapshot_store.py         # Kho Blob BLAKE3, Snapshot SQLite WAL & dọn rác GC
+│   │   ├── session_store.py          # Khóa Lease Lock, cache stat nhanh & bộ đếm host_epoch
+│   │   ├── snapshot_store.py         # Schema v2 file_versions, tích hợp packfile, nén gọn & GC
 │   │   ├── telemetry.py              # Thu thập CPU/RAM/ổ đĩa (tùy chọn psutil)
 │   │   ├── tunnel.py                 # Quản lý API tunnel phía server
 │   │   ├── world_store.py            # Upload/download stream & cache manifest v2
@@ -391,14 +429,15 @@ PeerHost/
 │   │   ├── api/                      # Các router FastAPI (admin, deps, distribution, session, world)
 │   │   └── static/                   # Trang Admin Preact đã build sẵn (đóng gói kèm wheel)
 │   ├── client/                       # Ứng dụng Client
-│   │   ├── api_client.py             # Giao tiếp HTTP/HTTP2 với Coordinator (httpx)
-│   │   ├── app.py                    # Vòng đời ClientApp, SSE/WS/Standby & lệnh CLI
-│   │   ├── config.py                 # ClientSettings (bắt buộc HTTPS, tùy chọn v3)
+│   │   ├── api_client.py             # CoordinatorPort / ScalingCoordinatorPort & adapter httpx
+│   │   ├── app.py                    # Vòng đời ClientApp, SSE/WS/Standby & lệnh CLI prune-world
+│   │   ├── config.py                 # ClientSettings (bắt buộc HTTPS, tùy chọn v3/v3.1)
 │   │   ├── game_server.py            # Chạy Java server có kiểm soát & flush save
-│   │   ├── snapshot.py               # Chụp Snapshot định kỳ trên máy Host
+│   │   ├── pruner.py                 # Công cụ tỉa chunk Anvil an toàn Offline & nén gọn .mca
+│   │   ├── snapshot.py               # Chụp Snapshot định kỳ trên Host (fixed_64k, codec=1)
 │   │   ├── standby.py                # Quản lý máy dự phòng warm / hot_paper
-│   │   ├── state_machine.py          # Máy trạng thái client & độ trễ nhận quyền
-│   │   ├── sync.py                   # Đồng bộ chunk Anvil, gói PHB1, tar zstd & lùi về v2
+│   │   ├── state_machine.py          # Máy trạng thái client, độ trễ nhận quyền & sync_lease
+│   │   ├── sync.py                   # Đồng bộ O(1), giới hạn RAM, presigned Range & file tĩnh
 │   │   ├── tunnel.py                 # Quản lý tunnel đa nhà cung cấp (cloudflared/rathole/frp)
 │   │   ├── ui.py                     # Hiển thị log & thanh tiến trình Rich
 │   │   └── ws_control.py             # Kết nối WebSocket & bộ đếm tự hạ quyền T_local
@@ -412,7 +451,7 @@ PeerHost/
 ├── client/                           # Shim client cũ, requirements.txt & file mẫu
 ├── client_launcher/                  # Bootstrapper, launcher.py độc lập & script build Windows
 ├── tests/                            # Bộ test unit & integration (pytest)
-├── docs/adr/                         # Ghi chép quyết định kiến trúc (0001, 0002)
+├── docs/adr/                         # Ghi chép quyết định kiến trúc (0001, 0002, 0003)
 ├── .agents/                          # Cấu hình môi trường & 22 agent skills + SOURCES.md
 ├── .github/workflows/ci.yml          # CI: Python, frontend Node 22, plugin Java 21
 ├── pyproject.toml                    # Cấu hình package, extras, wheel & công cụ QA

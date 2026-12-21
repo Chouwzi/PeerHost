@@ -71,6 +71,7 @@ from peerhost.server.telemetry import TelemetryCollector
 from peerhost.server.tunnel import ApiTunnelManager
 from peerhost.server.world_store import WorldStore
 from peerhost.server.ws_hub import WS_MAX_FRAME_BYTES, WsHub
+from peerhost.shared.anvil import DEFAULT_MAX_MCA_BYTES
 from peerhost.shared.files import StatCache, read_json
 from peerhost.shared.logging_utils import NonBlockingJsonlLogWriter, request_id_var
 from peerhost.shared.policy import DEFAULT_DISTRIBUTION_POLICY, SyncPolicy
@@ -629,6 +630,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         retain_snapshots=settings.retain_snapshots,
         max_world_bytes=settings.max_world_bytes,
         max_world_files=settings.max_world_files,
+        max_file_assembly_bytes=max(DEFAULT_MAX_MCA_BYTES, settings.max_upload_bytes),
         pack_backend=pack_backend,
         pack_target_bytes=settings.pack_target_bytes,
     )

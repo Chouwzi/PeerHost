@@ -320,6 +320,58 @@ class SlotAllocator:
         self._name_to_slot[slot_name] = slot
         return slot
 
+    def restore(
+        self,
+        host_id: str,
+        epoch: int,
+        port: int,
+        *,
+        address: str | None = None,
+    ) -> AllocatedSlot:
+        """Restore an existing slot into the allocator after Coordinator restart (SEC-R1-03).
+
+        Enforces strict slot-pool bounds (``base_port <= port < base_port + pool_size``)
+        and rejects collisions with another slot already occupying ``port``.
+        """
+        slot_name = format_slot_name(host_id, epoch)
+        if isinstance(port, bool) or not isinstance(port, int):
+            raise ValueError("port must be an integer.")
+        end_port = self._base_port + self._pool_size - 1
+        if port < self._base_port or port > end_port:
+            raise ValueError(
+                f"Slot port {port} is outside configured pool {self._base_port}..{end_port}."
+            )
+        canonical_addr = address if address is not None else f"{self._bind_host}:{port}"
+        host, parsed_port = validate_loopback_address(canonical_addr)
+        if parsed_port != port:
+            raise ValueError(f"Address port {parsed_port} does not match slot port {port}.")
+        canonical_addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+        existing_name = self._name_to_slot.get(slot_name)
+        if existing_name is not None:
+            if existing_name.port == port:
+                return existing_name
+            raise SlotExhaustedError(
+                f"Slot {slot_name!r} is already allocated on port {existing_name.port}."
+            )
+
+        occupant = self._port_to_slot.get(port)
+        if occupant is not None:
+            raise SlotExhaustedError(
+                f"Slot port {port} is already occupied by {occupant.slot_name!r}."
+            )
+
+        slot = AllocatedSlot(
+            slot_name=slot_name,
+            host_id=host_id,
+            epoch=epoch,
+            port=port,
+            address=canonical_addr,
+        )
+        self._port_to_slot[port] = slot
+        self._name_to_slot[slot_name] = slot
+        return slot
+
     def release(self, slot_name: str) -> AllocatedSlot | None:
         """Release an allocated slot by name and return it, or ``None`` if absent."""
         slot = self._name_to_slot.pop(slot_name, None)

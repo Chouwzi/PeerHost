@@ -873,15 +873,35 @@ class WsHub:
                 host, port = validate_loopback_address(srv_addr)
             except ValueError:
                 continue
+            base_port = self._slot_allocator.base_port
+            pool_end = base_port + self._slot_allocator.pool_size
+            if port < base_port or port >= pool_end:
+                logger.warning(
+                    "Ignoring recovered Gate slot %r on out-of-pool loopback port %d "
+                    "(allowed %d..%d).",
+                    expected_name,
+                    port,
+                    base_port,
+                    pool_end - 1,
+                )
+                continue
             canonical_addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-            recovered = AllocatedSlot(
-                slot_name=expected_name,
-                host_id=host_id,
-                epoch=epoch,
-                port=port,
-                address=canonical_addr,
-            )
-            self._registered_slots[expected_name] = canonical_addr
+            try:
+                recovered = self._slot_allocator.restore(
+                    host_id,
+                    epoch,
+                    port,
+                    address=canonical_addr,
+                )
+            except (ProxyError, ValueError) as exc:
+                logger.warning(
+                    "Unable to restore recovered Gate slot %r (%r) into SlotAllocator: %r",
+                    expected_name,
+                    canonical_addr,
+                    exc,
+                )
+                continue
+            self._registered_slots[expected_name] = recovered.address
             self._set_active_host_slot(recovered)
             return recovered
         return None

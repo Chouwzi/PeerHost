@@ -2901,3 +2901,44 @@ class TestDifferentialReviewFailoverRegressions:
         assert hub._active_host_slot is not None
         assert hub._active_host_slot.slot_name == "host-host-surviving-e1"
         assert hub._active_host_slot.port == 25607
+        # SEC-R1-03: SlotAllocator is also synchronized for /internal/frps/hook lookups!
+        assert hub.slot_allocator.get("host-host-surviving-e1") == hub._active_host_slot
+        assert hub.slot_allocator.get_by_port(25607) == hub._active_host_slot
+
+    async def test_sec_r1_03_recover_active_host_slot_rejects_port_outside_slot_pool(
+        self, tmp_path: Path
+    ) -> None:
+        """FIX-R1-05 (SEC-R1-03): Reject out-of-pool loopback ports during restart recovery."""
+        from peerhost.server.event_bus import EventBus
+        from peerhost.server.proxy import ProxyServer
+
+        class _MaliciousGateProxy(RecordingProxy):
+            async def list_servers(self) -> list[ProxyServer]:
+                return [
+                    ProxyServer("limbo", "127.0.0.1:25566", 1),
+                    # Out-of-pool local service port (8080 outside 25600..25631)!
+                    ProxyServer("host-host-a-e1", "127.0.0.1:8080", 0),
+                ]
+
+        store = SessionStore(tmp_path / "meta", TokenService(_TEST_SECRET))
+        await store.claim("host-a", "127.0.0.1")
+        proxy = _MaliciousGateProxy(players=[ProxyPlayer("u-1", "Alice", "limbo", 10)])
+        probed: list[str] = []
+
+        async def _probe_trap(addr: str) -> bool:
+            probed.append(addr)
+            return True
+
+        hub = WsHub(
+            store,
+            StandbyElection(),
+            proxy=proxy,
+            event_bus=EventBus(),
+            backend_probe=_probe_trap,
+        )
+        moved = await hub.run_limbo_drain_tick()
+        assert moved == 0
+        assert probed == []
+        assert hub._active_host_slot is None
+        assert hub.slot_allocator.get("host-host-a-e1") is None
+        assert hub.slot_allocator.get_by_port(8080) is None

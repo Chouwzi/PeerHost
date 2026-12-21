@@ -159,6 +159,7 @@ from peerhost.server.snapshot_store import (
     BlobTooLargeError,
     InvalidBlobHashError,
     SnapshotNotFoundError,
+    SnapshotPolicyError,
     SnapshotStore,
     SnapshotValidationError,
     encode_blob_batch,
@@ -174,7 +175,7 @@ from peerhost.server.ws_hub import (
     WsHub,
 )
 from peerhost.shared.anvil import (
-    FIXED_BLOCK_BYTES,
+    FIXED_64K_BLOCK_BYTES,
     FIXED_CHUNK_THRESHOLD_BYTES,
     AnvilFormatError,
     assemble_fixed_blocks,
@@ -1216,8 +1217,8 @@ def _build_single_file_snapshot_spec(
             f"({max_upload_bytes} bytes)."
         )
 
-    # CR-S-03: Stream-read large non-.mca files in 4 KiB blocks directly into file_blobs
-    # without holding both the full raw file buffer and duplicated slices in RAM.
+    # CR-S-03 / FIX-R1-01: Stream-read large non-.mca files in 64 KiB blocks (fixed_64k)
+    # directly into file_blobs without holding duplicated raw slices in RAM (16x fewer chunks).
     if not is_mca_path(rel_path) and st.st_size >= FIXED_CHUNK_THRESHOLD_BYTES:
         import blake3 as _blake3
 
@@ -1229,7 +1230,7 @@ def _build_single_file_snapshot_spec(
         block_idx = 0
         with candidate.open("rb") as handle:
             while True:
-                block = handle.read(FIXED_BLOCK_BYTES)
+                block = handle.read(FIXED_64K_BLOCK_BYTES)
                 if not block:
                     break
                 streamed_len += len(block)
@@ -1276,7 +1277,7 @@ def _build_single_file_snapshot_spec(
         return (
             SnapshotFileSpec(
                 path=rel_path,
-                mode="fixed_4k",
+                mode="fixed_64k",
                 size_bytes=streamed_len,
                 blake3_hex=streamed_b3,
                 sha256_hex=streamed_sha,
@@ -1346,7 +1347,7 @@ def _build_single_file_snapshot_spec(
             )
 
     if file_len >= FIXED_CHUNK_THRESHOLD_BYTES:
-        fixed = split_fixed_blocks(raw)
+        fixed = split_fixed_blocks(raw, block_size=FIXED_64K_BLOCK_BYTES)
         file_blobs.update(fixed.blobs)
         chunk_specs = [
             SnapshotChunkSpec(
@@ -1361,7 +1362,7 @@ def _build_single_file_snapshot_spec(
         return (
             SnapshotFileSpec(
                 path=rel_path,
-                mode="fixed_4k",
+                mode="fixed_64k",
                 size_bytes=file_len,
                 blake3_hex=file_b3,
                 sha256_hex=file_sha,
@@ -1714,6 +1715,7 @@ async def _commit_admin_world_snapshot(
     ws_hub: WsHub,
     note: str,
     explicit_deleted: Sequence[str] = (),
+    explicit_deleted_prefixes: Sequence[str] = (),
 ) -> SnapshotSummary:
     """Stream files from ``world_dir`` into CAS blobs and commit an atomic admin snapshot.
 
@@ -1778,7 +1780,7 @@ async def _commit_admin_world_snapshot(
                             or batch_bytes + len(raw) > _ADMIN_SNAPSHOT_BATCH_MAX_BYTES
                         ):
                             await _flush_batch()
-                        batch_items.append((digest, raw, len(raw) >= 512))
+                        batch_items.append((digest, raw, False))
                         batch_bytes += len(raw)
                         seen_uploaded.add(digest)
         await _flush_batch()
@@ -1811,14 +1813,23 @@ async def _commit_admin_world_snapshot(
                 ]
                 deleted_paths = sorted(set(missing_admin) | set(missing_uploadable))
 
-        if explicit_deleted:
+        if explicit_deleted or explicit_deleted_prefixes:
             prev_paths = {f.path for f in prev_detail.files} if head > 0 else set()
-            valid_explicit = [
-                p
-                for p in explicit_deleted
-                if p in prev_paths and world_store.policy.can_admin_access(p)[0]
-            ]
-            deleted_paths = sorted(set(deleted_paths) | set(valid_explicit))
+            matched_explicit: set[str] = set()
+            for p in explicit_deleted:
+                if p in prev_paths and world_store.policy.can_admin_access(p)[0]:
+                    matched_explicit.add(p)
+            for raw_prefix in explicit_deleted_prefixes:
+                prefix = raw_prefix.rstrip("/")
+                if not prefix:
+                    continue
+                prefix_slash = f"{prefix}/"
+                for p in prev_paths:
+                    if (p == prefix or p.startswith(prefix_slash)) and (
+                        world_store.policy.can_admin_access(p)[0]
+                    ):
+                        matched_explicit.add(p)
+            deleted_paths = sorted(set(deleted_paths) | matched_explicit)
         has_admin_managed_spec = any(
             not world_store.policy.can_upload(spec.path)[0] for spec in specs
         )
@@ -1849,6 +1860,18 @@ async def _commit_admin_world_snapshot(
             status.HTTP_507_INSUFFICIENT_STORAGE,
             str(exc),
             code="STORAGE_QUOTA_EXCEEDED",
+        ) from exc
+    except SnapshotPolicyError as exc:
+        raise AdminApiError(
+            status.HTTP_403_FORBIDDEN,
+            str(exc),
+            code="POLICY_DENIED",
+        ) from exc
+    except SnapshotValidationError as exc:
+        raise AdminApiError(
+            status.HTTP_400_BAD_REQUEST,
+            str(exc),
+            code="VALIDATION_ERROR",
         ) from exc
     summary = detail.summary
     request.app.state.head_rev = summary.rev
@@ -1923,6 +1946,7 @@ async def _commit_admin_mutation_if_enabled(
     note: str,
     session_locked: bool,
     explicit_deleted: Sequence[str] = (),
+    explicit_deleted_prefixes: Sequence[str] = (),
 ) -> int | None:
     """Auto-commit a V3 admin snapshot after unlocked disk mutations (BUG-V3-04)."""
     if session_locked:
@@ -1937,6 +1961,7 @@ async def _commit_admin_mutation_if_enabled(
         ws_hub=ws_hub,
         note=note,
         explicit_deleted=explicit_deleted,
+        explicit_deleted_prefixes=explicit_deleted_prefixes,
     )
     return summary.rev
 
@@ -3128,6 +3153,7 @@ async def admin_mkdir(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3135,20 +3161,29 @@ async def admin_mkdir(
 ) -> dict[str, str]:
     """Create a directory inside ``world_dir`` after containment and symlink checks."""
     payload = await parse_json_model(request, AdminMkdirRequest)
-    try:
-        created = await anyio.to_thread.run_sync(admin_files.mkdir, payload.path)
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
+    async with session_store.maintenance_lock("admin_file_mkdir"):
+        await _ensure_admin_mutation_session_unlocked(
+            session_store=session_store,
+            audit_log=audit_log,
             action="file.mkdir",
             target=payload.path,
             client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
+            force=False,
         )
-        _raise_from_admin_file_error(exc)
+        try:
+            created = await anyio.to_thread.run_sync(admin_files.mkdir, payload.path)
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="file.mkdir",
+                target=payload.path,
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
     _publish_resync_required(request, event_bus, reason="admin_file_mkdir", target=created)
     await _audit(
         audit_log,
@@ -3216,7 +3251,7 @@ async def admin_rename_file(
             event_bus=event_bus,
             note=f"Admin file rename: {src} -> {dst}",
             session_locked=bool(session_detail["is_locked"]),
-            explicit_deleted=(src,),
+            explicit_deleted_prefixes=(src,),
         )
     _publish_resync_required(request, event_bus, reason="admin_file_rename", target=dst)
     await _audit(
@@ -3286,7 +3321,7 @@ async def admin_move_file(
             event_bus=event_bus,
             note=f"Admin file move: {src} -> {dst}",
             session_locked=bool(session_detail["is_locked"]),
-            explicit_deleted=(src,),
+            explicit_deleted_prefixes=(src,),
         )
     _publish_resync_required(request, event_bus, reason="admin_file_move", target=dst)
     await _audit(
@@ -3355,7 +3390,8 @@ async def admin_delete_file(
             event_bus=event_bus,
             note=f"Admin file delete: {res.deleted}",
             session_locked=bool(session_detail["is_locked"]),
-            explicit_deleted=(res.deleted,) if not recursive else (),
+            explicit_deleted=() if recursive else (res.deleted,),
+            explicit_deleted_prefixes=(res.deleted,) if recursive else (),
         )
     _publish_resync_required(request, event_bus, reason="admin_file_delete", target=res.deleted)
     await _audit(
@@ -3663,6 +3699,35 @@ async def admin_upload_complete(
     payload = await parse_json_model(request, AdminUploadCompleteRequest)
     async with session_store.maintenance_lock("admin_file_upload"):
         session_detail = await session_store.get_active_session_detail()
+        try:
+            staged_target, staged_force = await anyio.to_thread.run_sync(
+                admin_files.peek_upload_session,
+                payload.upload_id,
+            )
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="file.upload_complete",
+                target=payload.upload_id,
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
+
+        if (
+            session_detail["is_locked"]
+            and not staged_force
+            and not _is_live_region_target(staged_target)
+        ):
+            await _ensure_admin_mutation_session_unlocked(
+                session_store=session_store,
+                audit_log=audit_log,
+                action="file.upload_complete",
+                target=staged_target,
+                client_ip=client_ip,
+                force=False,
+            )
         try:
             res = await anyio.to_thread.run_sync(
                 lambda: admin_files.complete_upload(

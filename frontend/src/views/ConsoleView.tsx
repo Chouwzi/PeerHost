@@ -249,7 +249,7 @@ export function ConsoleView({
   const pageEnd = Math.min(totalAudit, auditOffset + (audit?.items.length ?? 0));
 
   return (
-    <div class="view-stage">
+    <div class="view-stage view-stage-fill">
       <header class="page-header">
         <div class="page-header-copy">
           <h1 class="page-title">{t("consoleTitle")}</h1>
@@ -278,7 +278,7 @@ export function ConsoleView({
         </div>
       </header>
 
-      <section class="panel">
+      <section class="panel console-panel">
         <div class="tab-strip" role="tablist">
           <button
             type="button"

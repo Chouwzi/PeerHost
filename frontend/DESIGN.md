@@ -144,17 +144,20 @@ Audited against `.agents/skills/apple-design/` (`design-principles.md`, `accessi
 
 ## Pass 4 — Full-Spectrum Multi-Device Responsive Adaptation (`layout.md`)
 
-Eliminated the fixed `1280px` left-aligned canvas cap and hardcoded `460px` console box height that left empty canvas on QHD/4K monitors while refining compact phone and tablet ergonomics:
+Eliminated the fixed `1280px` left-aligned canvas cap and hardcoded `460px` console box height that left empty canvas on QHD/4K monitors while composing large screens purposefully instead of blindly stretching single-column rows:
 
-1. **Fluid full-viewport stage (`375px` to `2560px+`):**
-   - Removed `--content-max: 1280px` on `.main-inner` so tables, charts, grids, and split panes expand edge-to-edge across `1440p`/`2160p` displays while prose copy (`.page-subtitle`, `.addon-desc`, `.empty-desc`) retains `max-width: 72ch` for comfortable reading.
+1. **Balanced centered workspace guide (`--content-max: 1640px`, `margin-inline: auto`):**
+   - Full-width fluid from `375px` mobile through `1920px` Full HD (`98%` fill), and symmetrically centered at `1640px` on `2560×1440` QHD and `3840×2160` 4K so tables, charts, and labels preserve comfortable scanning proximity instead of stretching across `2250px+`.
    - Made `.main-area`, `.view-stage-fill`, `.console-panel`, and `.console-box` flex-fill `100dvh` (`max-height: calc(100dvh - 230px)` desktop, `calc(100dvh - 285px)` compact) so live console logs adapt proportionally from iPhone SE (`375×667`) to QHD (`2560×1440`).
-2. **Adaptive Apple HIG size-class breakpoints:**
-   - **Wide / 2K / 4K (`>= 1680px`):** `244px` sidebar, `28px 32px` stage padding, `3`-column `.form-grid`, wider split-pane gaps (`20px`).
-   - **Narrow desktop / iPad Landscape (`<= 1240px` / `<= 1080px`):** Symmetrical `3×2` `.lease-strip` (5 metrics + CTA in slot 6), `2×2` `.kpi-ledger`, `3×2` `.fsm-rail`, and stacked split panels so 7–11 column tables never crush.
+2. **Purpose-built large-screen composition (Apple HIG size classes):**
+   - **Wide / Full HD / 2K / 4K (`>= 1720px` Overview bento, `>= 1440px` Settings):**
+     - `Overview` composes a 3-column pro cockpit (`"trend trend storage"` over `"standby access events"`), pairing `ResourceTrendChart` (`~1102×212px`) beside `StorageBreakdownBar` (`~438px`) and placing `Standby` (`~738px`), `Connection` (`~364px`, `2×2` KV), and `Recent events` (`~438px`) in one balanced row — fitting the entire Overview above the fold with zero stretched ribbons.
+     - `Settings` places `World & JVM` + `Tunnel & Proxy` alongside `Sync & Quotas` in a symmetrical 2-column `.settings-grid` with 2-column `.form-grid` inside each card (ergonomic `~350px` fields, zero orphan cells).
+     - `Failover` Active Lease Lock renders a symmetrical `4×2` `.kv-grid-4` metadata grid (`2×4` on tablet/phone).
+   - **Narrow desktop / iPad Landscape (`<= 1240px` / `<= 1080px`):** Symmetrical `3×2` `.lease-strip` (5 metrics + CTA in slot 6), `2×2` `.kpi-ledger`, `3×2` `.fsm-rail`, and stacked `.overview-bento` / `.split-even` panels so 7–11 column tables never crush.
    - **Tablet Portrait (`<= 959px`):** `52px` safe-area-aware topbar (`env(safe-area-inset-*)`) with `44×44px` hit targets, `min(280px, 84vw)` slide-over drawer, touch-momentum scroll on tables/charts/tabs.
    - **Compact phone (`<= 640px` / `<= 540px` / `<= 480px`):** Smart 2-column `.lease-strip` (full-width Host row + `2×2` metrics + full-width CTA), `1`-column `.kpi-ledger`, `2×3` `.fsm-rail`, scrollbar-free `.tab-strip` fitting all 3 Console tabs cleanly, and 2-row full-width `.console-line` layout.
 3. **1:1 `ResizeObserver` SVG chart scaling (strict CSP):**
-   - `ResourceTrendChart` and `SnapshotTransferChart` observe container pixel width via a state callback ref so SVG `viewBox` width always renders 1:1 with zero text distortion, zero letterboxing on `2560×1440`, and smooth horizontal scrolling below `520px`.
+   - `ResourceTrendChart` (`212px` height) and `SnapshotTransferChart` (`168px` height) observe container pixel width via a state callback ref so SVG `viewBox` width always renders 1:1 with zero text distortion, zero letterboxing, and smooth horizontal scrolling below `520px`.
 
 

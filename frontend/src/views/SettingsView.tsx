@@ -196,73 +196,140 @@ export function SettingsView({ refreshTick }: { refreshTick: number }) {
       ) : null}
 
       {draft ? (
-        <>
-          {/* World & JVM (4 fields) */}
-          <section class="panel">
-            <div class="panel-head">
-              <h2 class="panel-title">{t("secWorldJvm")}</h2>
-            </div>
-            <div class="panel-body form-grid">
-              <div class="field">
-                <label class="field-label" for="set-server-jar">
-                  {t("fieldServerJar")}
-                </label>
-                <input
-                  id="set-server-jar"
-                  type="text"
-                  class="input mono"
-                  value={draft.server_jar}
-                  onInput={(e) =>
-                    setField("server_jar", (e.target as HTMLInputElement).value)
-                  }
-                />
+        <div class="settings-grid">
+          <div class="settings-col">
+            {/* World & JVM (4 fields) */}
+            <section class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">{t("secWorldJvm")}</h2>
               </div>
-              <div class="field">
-                <label class="field-label" for="set-java-ver">
-                  {t("fieldJavaVersion")}
-                </label>
-                <input
-                  id="set-java-ver"
-                  type="text"
-                  class="input mono"
-                  value={draft.java_version}
-                  onInput={(e) =>
-                    setField("java_version", (e.target as HTMLInputElement).value)
-                  }
-                />
+              <div class="panel-body form-grid">
+                <div class="field">
+                  <label class="field-label" for="set-server-jar">
+                    {t("fieldServerJar")}
+                  </label>
+                  <input
+                    id="set-server-jar"
+                    type="text"
+                    class="input mono"
+                    value={draft.server_jar}
+                    onInput={(e) =>
+                      setField("server_jar", (e.target as HTMLInputElement).value)
+                    }
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="set-java-ver">
+                    {t("fieldJavaVersion")}
+                  </label>
+                  <input
+                    id="set-java-ver"
+                    type="text"
+                    class="input mono"
+                    value={draft.java_version}
+                    onInput={(e) =>
+                      setField("java_version", (e.target as HTMLInputElement).value)
+                    }
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="set-jvm-min">
+                    {t("fieldJvmMin")}
+                  </label>
+                  <input
+                    id="set-jvm-min"
+                    type="text"
+                    class="input mono"
+                    placeholder="4G"
+                    value={draft.jvm_min_memory}
+                    onInput={(e) =>
+                      setField("jvm_min_memory", (e.target as HTMLInputElement).value)
+                    }
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="set-jvm-max">
+                    {t("fieldJvmMax")}
+                  </label>
+                  <input
+                    id="set-jvm-max"
+                    type="text"
+                    class="input mono"
+                    placeholder="4G"
+                    value={draft.jvm_max_memory}
+                    onInput={(e) =>
+                      setField("jvm_max_memory", (e.target as HTMLInputElement).value)
+                    }
+                  />
+                </div>
               </div>
-              <div class="field">
-                <label class="field-label" for="set-jvm-min">
-                  {t("fieldJvmMin")}
-                </label>
-                <input
-                  id="set-jvm-min"
-                  type="text"
-                  class="input mono"
-                  placeholder="4G"
-                  value={draft.jvm_min_memory}
-                  onInput={(e) =>
-                    setField("jvm_min_memory", (e.target as HTMLInputElement).value)
-                  }
-                />
+            </section>
+
+            {/* Tunnel & proxy (3 fields) */}
+            <section class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">{t("secTunnelProxy")}</h2>
               </div>
-              <div class="field">
-                <label class="field-label" for="set-jvm-max">
-                  {t("fieldJvmMax")}
-                </label>
-                <input
-                  id="set-jvm-max"
-                  type="text"
-                  class="input mono"
-                  placeholder="4G"
-                  value={draft.jvm_max_memory}
-                  onInput={(e) =>
-                    setField("jvm_max_memory", (e.target as HTMLInputElement).value)
-                  }
-                />
+              <div class="panel-body form-grid">
+                <div class="field">
+                  <label class="field-label" for="set-tunnel-provider">
+                    {t("fieldTunnelProvider")}
+                  </label>
+                  <select
+                    id="set-tunnel-provider"
+                    class="select mono"
+                    value={draft.tunnel_provider}
+                    onChange={(e) =>
+                      setField(
+                        "tunnel_provider",
+                        (e.target as HTMLSelectElement).value as TunnelProvider,
+                      )
+                    }
+                  >
+                    {TUNNEL_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {opt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="set-game-host">
+                    {t("fieldGameHostname")}
+                  </label>
+                  <input
+                    id="set-game-host"
+                    type="text"
+                    class="input mono"
+                    placeholder="mc.example.com"
+                    value={draft.game_hostname}
+                    onInput={(e) =>
+                      setField("game_hostname", (e.target as HTMLInputElement).value)
+                    }
+                  />
+                </div>
+                <div class="field">
+                  <label class="field-label" for="set-game-port">
+                    {t("fieldGamePort")}
+                  </label>
+                  <input
+                    id="set-game-port"
+                    type="number"
+                    min={1}
+                    max={65535}
+                    class="input tnum"
+                    value={draft.game_local_port}
+                    onInput={(e) =>
+                      setField(
+                        "game_local_port",
+                        Number.parseInt((e.target as HTMLInputElement).value || "0", 10),
+                      )
+                    }
+                  />
+                </div>
               </div>
-            </div>
-          </section>
+            </section>
+          </div>
 
           {/* Sync & quotas (7 fields) */}
           <section class="panel">
@@ -403,72 +470,7 @@ export function SettingsView({ refreshTick }: { refreshTick: number }) {
               </div>
             </div>
           </section>
-
-          {/* Tunnel & proxy (3 fields) */}
-          <section class="panel">
-            <div class="panel-head">
-              <h2 class="panel-title">{t("secTunnelProxy")}</h2>
-            </div>
-            <div class="panel-body form-grid">
-              <div class="field">
-                <label class="field-label" for="set-tunnel-provider">
-                  {t("fieldTunnelProvider")}
-                </label>
-                <select
-                  id="set-tunnel-provider"
-                  class="select mono"
-                  value={draft.tunnel_provider}
-                  onChange={(e) =>
-                    setField(
-                      "tunnel_provider",
-                      (e.target as HTMLSelectElement).value as TunnelProvider,
-                    )
-                  }
-                >
-                  {TUNNEL_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div class="field">
-                <label class="field-label" for="set-game-host">
-                  {t("fieldGameHostname")}
-                </label>
-                <input
-                  id="set-game-host"
-                  type="text"
-                  class="input mono"
-                  placeholder="mc.example.com"
-                  value={draft.game_hostname}
-                  onInput={(e) =>
-                    setField("game_hostname", (e.target as HTMLInputElement).value)
-                  }
-                />
-              </div>
-              <div class="field">
-                <label class="field-label" for="set-game-port">
-                  {t("fieldGamePort")}
-                </label>
-                <input
-                  id="set-game-port"
-                  type="number"
-                  min={1}
-                  max={65535}
-                  class="input tnum"
-                  value={draft.game_local_port}
-                  onInput={(e) =>
-                    setField(
-                      "game_local_port",
-                      Number.parseInt((e.target as HTMLInputElement).value || "0", 10),
-                    )
-                  }
-                />
-              </div>
-            </div>
-          </section>
-        </>
+        </div>
       ) : null}
 
       {/* Read-only env key status matrix (NEVER secret values!) */}

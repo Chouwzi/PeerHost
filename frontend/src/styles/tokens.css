@@ -90,6 +90,7 @@
 
   /* Layout geometry */
   --sidebar-w: 224px;
+  --content-max: 1640px;
   --topbar-h: 52px;
   --space-page: 24px;
 

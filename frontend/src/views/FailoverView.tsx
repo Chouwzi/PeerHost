@@ -252,7 +252,7 @@ export function FailoverView({ refreshTick }: { refreshTick: number }) {
         </div>
 
         <div class="panel-body">
-          <dl class="kv-grid">
+          <dl class="kv-grid kv-grid-4">
             <div class="kv-item">
               <dt class="kv-label">{t("activeHost")}</dt>
               <dd class="kv-value mono">

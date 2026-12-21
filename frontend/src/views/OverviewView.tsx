@@ -358,12 +358,13 @@ export function OverviewView({
         </div>
       </section>
 
-      {/* Interactive multi-series VPS resource chart */}
-      <ResourceTrendChart history={history} />
+      {/* Adaptive bento workspace: 1-col mobile/tablet, 2-col laptop, 3-col wide cockpit */}
+      <div class="overview-bento">
+        <div class="bento-trend">
+          <ResourceTrendChart history={history} />
+        </div>
 
-      {/* Storage composition & Access/Proxy operational health */}
-      <div class="split-infra">
-        <section class="panel">
+        <section class="panel bento-storage">
           <div class="panel-head">
             <div>
               <h2 class="panel-title">{t("storagePanelTitle")}</h2>
@@ -467,7 +468,7 @@ export function OverviewView({
           </div>
         </section>
 
-        <section class="panel">
+        <section class="panel bento-access">
           <div class="panel-head">
             <h2 class="panel-title">{t("networkPanelTitle")}</h2>
             <StatusBadge
@@ -533,11 +534,8 @@ export function OverviewView({
             </dl>
           </div>
         </section>
-      </div>
 
-      {/* Asymmetric split: Standby election leaderboard + Recent events */}
-      <div class="split-overview">
-        <section class="panel">
+        <section class="panel bento-standby">
           <div class="panel-head">
             <div>
               <h2 class="panel-title">{t("standbyTitle")}</h2>
@@ -639,7 +637,7 @@ export function OverviewView({
           )}
         </section>
 
-        <section class="panel">
+        <section class="panel bento-events">
           <div class="panel-head">
             <h2 class="panel-title">{t("recentEventsTitle")}</h2>
             <button

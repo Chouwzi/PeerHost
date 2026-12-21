@@ -99,7 +99,7 @@ export function ResourceTrendChart({ history }: { history: TelemetryPoint[] }) {
     [history],
   );
 
-  const vbH = 196;
+  const vbH = 212;
   const padL = 40;
   const padR = 14;
   const padT = 12;

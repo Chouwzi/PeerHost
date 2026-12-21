@@ -931,6 +931,10 @@
   gap: 12px 16px;
 }
 
+.kv-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
 .kv-item {
   display: flex;
   flex-direction: column;
@@ -1854,7 +1858,7 @@
 .chart-svg {
   width: 100%;
   min-width: 520px;
-  height: 196px;
+  height: 212px;
   display: block;
 }
 
@@ -2182,17 +2186,6 @@
   color: var(--fg-muted);
 }
 
-/* Wide desktop & 2K/4K monitors */
-@media (min-width: 1680px) {
-  .form-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .kv-grid {
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  }
-}
-
 /* Narrow desktop / iPad Landscape: lease strip clean 3x2 grid (5 metrics + 1 action cell) */
 @media (max-width: 1240px) {
   .lease-strip {
@@ -2246,8 +2239,12 @@
   }
 }
 
-/* Tablet Portrait & Mobile: dynamic console height & smooth touch scroll */
+/* Tablet Portrait & Mobile: dynamic console height, 2-col lock metadata & smooth touch scroll */
 @media (max-width: 959px) {
+  .kv-grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .table-wrap {
     -webkit-overflow-scrolling: touch;
   }

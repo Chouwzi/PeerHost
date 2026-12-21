@@ -342,6 +342,8 @@
 
 .main-inner {
   width: 100%;
+  max-width: var(--content-max);
+  margin-inline: auto;
   flex: 1;
   min-width: 0;
   padding: var(--space-page);
@@ -400,28 +402,89 @@
   flex-wrap: wrap;
 }
 
-/* Overview asymmetric layout */
-.split-overview {
+/* Overview adaptive bento grid: 1-col mobile/tablet, 2-col laptop, 3-col wide cockpit */
+.overview-bento {
   display: grid;
   grid-template-columns: minmax(0, 1.85fr) minmax(320px, 1fr);
+  grid-template-areas:
+    "trend trend"
+    "storage access"
+    "standby events";
   gap: 16px;
   align-items: stretch;
 }
 
-.split-overview > .panel {
+.bento-trend {
+  grid-area: trend;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.bento-trend > .panel {
+  flex: 1;
   display: flex;
   flex-direction: column;
 }
 
-.split-overview .legend-row {
+.bento-trend .chart-body {
+  flex: 1;
+  justify-content: space-between;
+}
+
+.bento-storage {
+  grid-area: storage;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.bento-storage > .panel-body {
+  flex: 1;
+  justify-content: space-between;
+}
+
+.bento-access {
+  grid-area: access;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.bento-access .kv-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.bento-standby {
+  grid-area: standby;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.bento-standby .legend-row {
   margin-top: auto;
 }
 
-.split-infra {
-  display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr);
-  gap: 16px;
-  align-items: stretch;
+.bento-events {
+  grid-area: events;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* Settings 2-column composition on large displays (balanced pairs, no stretched inputs) */
+.settings-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.settings-col {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
 }
 
 .split-even {
@@ -466,21 +529,26 @@
   gap: 8px;
 }
 
-/* Wide desktop & 2K/4K displays */
+/* Large desktop (>= 1440px): side-by-side Settings panels with ergonomic field widths */
+@media (min-width: 1440px) {
+  .settings-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px;
+    align-items: stretch;
+  }
+
+  .settings-grid > .panel,
+  .settings-col > .panel:last-child {
+    flex: 1;
+  }
+}
+
+/* Wide desktop & 2K/4K displays (>= 1680px): roomier chrome & 3-col Overview cockpit (>= 1720px) */
 @media (min-width: 1680px) {
   :root {
     --sidebar-w: 244px;
     --space-page: 28px 32px;
-  }
-
-  .split-overview {
-    grid-template-columns: minmax(0, 1.95fr) minmax(380px, 1fr);
-    gap: 20px;
-  }
-
-  .split-infra {
-    grid-template-columns: minmax(0, 1.45fr) minmax(380px, 1fr);
-    gap: 20px;
   }
 
   .split-even {
@@ -488,16 +556,31 @@
   }
 }
 
-/* Narrow desktop / iPad Landscape: stack Standby + Events so 7-col table breathes */
+@media (min-width: 1720px) {
+  .overview-bento {
+    grid-template-columns: minmax(720px, 1.58fr) minmax(300px, 0.78fr) minmax(360px, 0.94fr);
+    grid-template-areas:
+      "trend trend storage"
+      "standby access events";
+    gap: 18px;
+  }
+}
+
+/* Narrow desktop / iPad Landscape: stack Overview bento so 7-col table breathes */
 @media (max-width: 1240px) {
-  .split-overview {
+  .overview-bento {
     grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      "trend"
+      "storage"
+      "access"
+      "standby"
+      "events";
   }
 }
 
 /* Small laptop / Tablet Landscape: stack split pairs cleanly */
 @media (max-width: 1080px) {
-  .split-infra,
   .split-even {
     grid-template-columns: minmax(0, 1fr);
   }

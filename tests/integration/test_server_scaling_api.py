@@ -1720,3 +1720,179 @@ class TestReviewFixRound1Hardening:
         assert by_id["peer-1"].sync_lease is False
         assert by_id["peer-2"].sync_lease is True
         assert by_id["peer-3"].sync_lease is True
+
+
+class TestFinalAuditFixWaveServerApi:
+    async def test_manifest_zstd_concurrency_cap_returns_503_and_caps_duration_120s(
+        self, tmp_path: Path
+    ) -> None:
+        from fastapi import HTTPException
+
+        from peerhost.server.api.world import BoundedStreamingResponse, _serve_manifest_zstd
+
+        settings = _make_settings(tmp_path)
+        app = create_app(settings)
+        async with _open_client(app) as client:
+            _, epoch, bearer = await _claim_host(client)
+            raw = b"manifest-concurrency-" * 40
+            digest = blake3_bytes(raw)
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch([(digest, raw, False)]),
+                    headers={**bearer, "Content-Type": BLOB_BATCH_CONTENT_TYPE},
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": epoch,
+                        "base_rev": 0,
+                        "files": [
+                            {
+                                "path": "world/level.dat",
+                                "mode": "whole",
+                                "size_bytes": len(raw),
+                                "blake3_hex": digest,
+                                "sha256_hex": sha256_bytes(raw),
+                                "blob_hash": digest,
+                            }
+                        ],
+                    },
+                    headers=bearer,
+                )
+            ).status_code == 201
+
+            store = app.state.snapshot_store
+            responses: list[BoundedStreamingResponse] = []
+            try:
+                for _ in range(4):
+                    resp = await _serve_manifest_zstd(
+                        rev=1,
+                        settings=settings,
+                        session_store=app.state.session_store,
+                        snapshot_store=store,
+                        ws_hub=app.state.ws_hub,
+                        if_none_match=None,
+                        node_id=None,
+                        x_api_key=TEST_API_KEY,
+                        authorization=None,
+                    )
+                    assert isinstance(resp, BoundedStreamingResponse)
+                    # Capped at <= 120s instead of 600s!
+                    assert resp._max_duration_seconds is not None
+                    assert resp._max_duration_seconds <= 120.0
+                    responses.append(resp)
+
+                # 5th concurrent manifest.zst MUST immediately reject with HTTP 503 + Retry-After: 5
+                with pytest.raises(HTTPException) as exc_info:
+                    await _serve_manifest_zstd(
+                        rev=1,
+                        settings=settings,
+                        session_store=app.state.session_store,
+                        snapshot_store=store,
+                        ws_hub=app.state.ws_hub,
+                        if_none_match=None,
+                        node_id=None,
+                        x_api_key=TEST_API_KEY,
+                        authorization=None,
+                    )
+                assert exc_info.value.status_code == 503
+                assert (exc_info.value.headers or {}).get("Retry-After") == "5"
+            finally:
+                for r in responses:
+                    aclose = getattr(r.body_iterator, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
+
+            # Permits & pins cleanly released -> subsequent request succeeds!
+            assert 1 not in (await store.get_stats()).pinned_revs
+            ok_resp = await _serve_manifest_zstd(
+                rev=1,
+                settings=settings,
+                session_store=app.state.session_store,
+                snapshot_store=store,
+                ws_hub=app.state.ws_hub,
+                if_none_match=None,
+                node_id=None,
+                x_api_key=TEST_API_KEY,
+                authorization=None,
+            )
+            aclose = getattr(ok_resp.body_iterator, "aclose", None)
+            if callable(aclose):
+                await aclose()
+            assert 1 not in (await store.get_stats()).pinned_revs
+
+    async def test_snapshot_commit_415_static_detail_and_handoff_syncs_head_world_bytes(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _make_settings(tmp_path)
+        app = create_app(settings)
+        async with _open_client(app) as client:
+            _, epoch, bearer = await _claim_host(client)
+            # 1. Unsupported Content-Encoding must return static 415 detail without echoing header.
+            bad_enc = "evil-reflected-token-xyz"
+            res = await client.post(
+                ROUTE_WORLD_SNAPSHOTS,
+                content=b"{}",
+                headers={
+                    **bearer,
+                    "Content-Type": "application/json",
+                    "Content-Encoding": bad_enc,
+                },
+            )
+            assert res.status_code == 415
+            detail = res.json()["detail"]
+            assert bad_enc not in detail
+            assert detail == "Unsupported Content-Encoding; expected 'identity' or 'zstd'."
+
+            # 2. WsHub.initiate_handoff calls sync_head_world_bytes() before election.rank().
+            ws_hub = app.state.ws_hub
+            call_order: list[str] = []
+            orig_sync = ws_hub.sync_head_world_bytes
+            orig_rank = ws_hub._election.rank
+
+            def _tracked_sync(*args: Any, **kwargs: Any) -> int:
+                call_order.append("sync_head_world_bytes")
+                return orig_sync(*args, **kwargs)
+
+            def _tracked_rank(*args: Any, **kwargs: Any) -> Any:
+                call_order.append("election.rank")
+                return orig_rank(*args, **kwargs)
+
+            from peerhost.server.ws_hub import HandoffConflictError, _PeerConnection
+
+            ws_hub._connections["host-alpha"] = _PeerConnection(
+                host_id="host-alpha",
+                client_ip="127.0.0.1",
+                websocket=None,  # type: ignore[arg-type]
+                is_host=True,
+                host_epoch=epoch,
+                session_jti="jti-a",
+                last_pong_at=time.monotonic(),
+                queue=asyncio.Queue(),
+            )
+            ws_hub._connections["peer-b"] = _PeerConnection(
+                host_id="peer-b",
+                client_ip="127.0.0.2",
+                websocket=None,  # type: ignore[arg-type]
+                is_host=False,
+                host_epoch=0,
+                session_jti=None,
+                last_pong_at=time.monotonic(),
+                queue=asyncio.Queue(),
+            )
+            ws_hub._election.register_peer("peer-b", opt_in_host=False, java_ready=True)
+            with (
+                patch.object(ws_hub, "sync_head_world_bytes", side_effect=_tracked_sync),
+                patch.object(ws_hub._election, "rank", side_effect=_tracked_rank),
+                pytest.raises(HandoffConflictError, match="opted out"),
+            ):
+                await ws_hub.initiate_handoff(
+                    target_host_id="peer-b",
+                    expected_epoch=epoch,
+                    caller_is_admin=True,
+                )
+            assert call_order[:2] == ["sync_head_world_bytes", "election.rank"]
+

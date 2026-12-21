@@ -2120,3 +2120,71 @@ class TestReviewHardeningRegressions:
             "world_nether/DIM-1",
             "world_the_end/DIM1",
         }
+
+
+class TestFinalAuditFixWavePruner:
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo unavailable")
+    def test_posix_fifo_at_level_dat_and_session_lock_fail_closed_without_hanging(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. POSIX FIFO at level.dat -> fails closed immediately with PrunerSafetyError!
+        w_lvl = tmp_path / "world_fifo_level"
+        _write_region_mca(
+            w_lvl / "region",
+            0,
+            0,
+            {(0, 0): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 1)},
+        )
+        os.mkfifo(w_lvl / "level.dat")
+        with pytest.raises(PrunerSafetyError, match="level.dat"):
+            prune_world_offline(w_lvl, PruneOptions(dry_run=True))
+
+        # 2. POSIX FIFO at session.lock (ignore_stale=True & read-only) -> fails closed!
+        w_lock = tmp_path / "world_fifo_lock"
+        _write_region_mca(
+            w_lock / "region",
+            0,
+            0,
+            {(0, 0): (_encode_chunk_payload(_chunk_nbt(inhabited_time=0)), COMPRESSION_ZLIB, 1)},
+        )
+        fifo_lock = w_lock / "session.lock"
+        os.mkfifo(fifo_lock)
+        os.chmod(fifo_lock, 0o444)
+        try:
+            with pytest.raises(PrunerSafetyError, match="session.lock"):
+                prune_world_offline(
+                    w_lock, PruneOptions(dry_run=True, ignore_stale_session_lock=True)
+                )
+        finally:
+            os.chmod(fifo_lock, 0o644)
+
+        # 3. Direct _read_file_nofollow_with_stat on a POSIX FIFO fails without hanging!
+        import peerhost.client.pruner as pruner_mod
+
+        fifo_direct = tmp_path / "direct.fifo"
+        os.mkfifo(fifo_direct)
+        with pytest.raises(PrunerSafetyError, match="non-regular"):
+            pruner_mod._read_file_nofollow_with_stat(
+                fifo_direct, max_bytes=1024, label="test fifo"
+            )
+
+    def test_concurrent_removal_before_compact_raises_pruner_safety_error(
+        self, tmp_path: Path
+    ) -> None:
+        import peerhost.client.pruner as pruner_mod
+
+        missing_mca = tmp_path / "region" / "r.0.0.mca"
+        mutation = pruner_mod._PlannedMcaMutation(
+            path=missing_mca,
+            action="compact",
+            deleted_slot_indices=frozenset({0}),
+            expected_stat=None,
+        )
+        with pytest.raises(PrunerSafetyError, match="removed concurrently"):
+            pruner_mod._apply_mca_mutation(mutation)
+
+    def test_dead_plan_aux_mca_removed(self) -> None:
+        import peerhost.client.pruner as pruner_mod
+
+        assert not hasattr(pruner_mod, "_plan_aux_mca")
+

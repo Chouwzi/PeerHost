@@ -634,22 +634,60 @@ def stream_fd_response(
     )
 
 
-async def prepend_first_chunk(
+class _PrependedAsyncIterator:
+    """Async iterator yielding a pre-fetched first chunk then draining ``iterator``.
+
+    Unlike an ``async def`` generator, :meth:`aclose` always closes the wrapped
+    ``iterator`` under ``anyio.CancelScope(shield=True)`` even if called before
+    ``__anext__`` is ever awaited (for example, on early client disconnect).
+    """
+
+    def __init__(
+        self,
+        first_chunk: bytes | None,
+        iterator: AsyncIterator[bytes],
+    ) -> None:
+        self._first_chunk: bytes | None = first_chunk
+        self._iterator: AsyncIterator[bytes] = iterator
+        self._closed: bool = False
+
+    def __aiter__(self) -> _PrependedAsyncIterator:
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._closed:
+            raise StopAsyncIteration
+        if self._first_chunk:
+            chunk = self._first_chunk
+            self._first_chunk = None
+            return chunk
+        self._first_chunk = None
+        try:
+            while True:
+                chunk = await self._iterator.__anext__()
+                if chunk:
+                    return chunk
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._first_chunk = None
+        aclose = getattr(self._iterator, "aclose", None)
+        if callable(aclose):
+            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                await aclose()
+
+
+def prepend_first_chunk(
     first_chunk: bytes | None,
     iterator: AsyncIterator[bytes],
 ) -> AsyncIterator[bytes]:
     """Yield a pre-fetched first chunk followed by ``iterator``, closing ``iterator`` on exit."""
-    try:
-        if first_chunk:
-            yield first_chunk
-        async for chunk in iterator:
-            if chunk:
-                yield chunk
-    finally:
-        aclose = getattr(iterator, "aclose", None)
-        if callable(aclose):
-            with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
-                await aclose()
+    return _PrependedAsyncIterator(first_chunk, iterator)
 
 
 def summarize_event_for_admin(event: str, data: Mapping[str, Any]) -> str:

@@ -1422,3 +1422,218 @@ class TestS3PackBackend:
             pytest.raises(PackBackendError, match="IsTruncated"),
         ):
             backend.list_packs()
+
+
+class TestFinalAuditFixWavePackStore:
+    def test_s3_rejects_non_identity_content_encoding_before_reading_or_decompressing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import gzip
+
+        class _CountingStream(httpx.SyncByteStream):
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = chunks
+                self.chunks_yielded = 0
+                self.closed = False
+
+            def __iter__(self) -> Iterator[bytes]:
+                for chunk in self._chunks:
+                    self.chunks_yielded += 1
+                    yield chunk
+
+            def close(self) -> None:
+                self.closed = True
+
+        iter_bytes_called = {"count": 0}
+
+        def _forbid_iter_bytes(self: httpx.Response, *args: object, **kwargs: object) -> object:
+            iter_bytes_called["count"] += 1
+            raise AssertionError("httpx.Response.iter_bytes() must never be called on S3 streams")
+
+        monkeypatch.setattr(httpx.Response, "iter_bytes", _forbid_iter_bytes)
+
+        gz_bomb = gzip.compress(b"\x00" * (2 * 1024 * 1024), compresslevel=1)
+
+        # 1. 206 range response with Content-Encoding: gzip -> rejected BEFORE reading stream!
+        s_206 = _CountingStream([gz_bomb])
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        206,
+                        headers={"Content-Encoding": "gzip"},
+                        stream=s_206,
+                    )
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="Content-Encoding"),
+        ):
+            backend.read_range(VALID_PACK_ID, 0, 16)
+        assert s_206.chunks_yielded == 0
+        assert s_206.closed is True
+
+        # 2. 200 ListObjectsV2 response with Content-Encoding: deflate -> rejected!
+        s_list = _CountingStream([gz_bomb])
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        headers={"Content-Encoding": "identity, deflate"},
+                        stream=s_list,
+                    )
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="Content-Encoding"),
+        ):
+            backend.list_packs()
+        assert s_list.chunks_yielded == 0
+        assert s_list.closed is True
+
+        # 3. 500 error response with Content-Encoding: gzip -> rejected BEFORE error sample read!
+        s_err = _CountingStream([gz_bomb])
+        with (
+            S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        500,
+                        headers={"Content-Encoding": "gzip"},
+                        stream=s_err,
+                    )
+                ),
+            ) as backend,
+            pytest.raises(PackBackendError, match="Content-Encoding"),
+        ):
+            backend.put_pack(VALID_PACK_ID, b"abc")
+        assert s_err.chunks_yielded == 0
+        assert s_err.closed is True
+
+        # 4. Identity 206 works via iter_raw without ever calling iter_bytes.
+        s_ok = _CountingStream([b"hello123"])
+        with S3PackBackend(
+            "https://r2.example.com",
+            "packs",
+            "ak",
+            "sk",
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    206,
+                    headers={"Content-Encoding": "identity", "Content-Range": "bytes 0-7/100"},
+                    stream=s_ok,
+                )
+            ),
+        ) as backend:
+            assert backend.read_range(VALID_PACK_ID, 0, 8) == b"hello123"
+        assert iter_bytes_called["count"] == 0
+
+    def test_s3_read_range_validates_content_range_header(self) -> None:
+        # Valid Content-Range headers (exact total & wildcard total) pass.
+        for valid_cr in ("bytes 8-15/100", "bytes 8-15/*"):
+            with S3PackBackend(
+                "https://r2.example.com",
+                "packs",
+                "ak",
+                "sk",
+                transport=httpx.MockTransport(
+                    lambda req, cr=valid_cr: httpx.Response(
+                        206,
+                        headers={"Content-Range": cr},
+                        content=b"12345678",
+                    )
+                ),
+            ) as backend:
+                assert backend.read_range(VALID_PACK_ID, 8, 8) == b"12345678"
+
+        # Mismatched start/end, end >= total, or malformed header MUST raise PackBackendError.
+        for bad_cr in (
+            "bytes 0-7/100",
+            "bytes 8-16/100",
+            "bytes 8-15/15",
+            "items 8-15/100",
+            "bytes */100",
+        ):
+            with (
+                S3PackBackend(
+                    "https://r2.example.com",
+                    "packs",
+                    "ak",
+                    "sk",
+                    transport=httpx.MockTransport(
+                        lambda req, cr=bad_cr: httpx.Response(
+                            206,
+                            headers={"Content-Range": cr},
+                            content=b"12345678",
+                        )
+                    ),
+                ) as backend,
+                pytest.raises(PackBackendError, match="Content-Range"),
+            ):
+                backend.read_range(VALID_PACK_ID, 8, 8)
+
+    def test_s3_put_and_delete_drain_small_success_body_for_keepalive(self) -> None:
+        class _DrainTrackStream(httpx.SyncByteStream):
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+                self.drained = False
+                self.closed = False
+
+            def __iter__(self) -> Iterator[bytes]:
+                if self._body:
+                    yield self._body
+                self.drained = True
+
+            def close(self) -> None:
+                self.closed = True
+
+        put_stream = _DrainTrackStream(b"<PutResult/>")
+        del_stream = _DrainTrackStream(b"<DeleteResult/>")
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            if req.method == "PUT":
+                return httpx.Response(200, stream=put_stream)
+            return httpx.Response(200, stream=del_stream)
+
+        with S3PackBackend(
+            "https://r2.example.com",
+            "packs",
+            "ak",
+            "sk",
+            transport=httpx.MockTransport(_handler),
+        ) as backend:
+            backend.put_pack(VALID_PACK_ID, b"hello")
+            backend.delete_pack(VALID_PACK_ID)
+
+        assert put_stream.drained is True
+        assert del_stream.drained is True
+
+    def test_parse_pack_footer_rejects_int_max_str_digits_as_pack_format_error(self) -> None:
+        huge_int_json = ("[" + ("9" * 5000) + "]").encode("ascii")
+        footer_wire = zstandard.ZstdCompressor(level=3).compress(huge_int_json)
+        pack = _make_synthetic_pack([], raw_footer_wire=footer_wire)
+        with pytest.raises(PackFormatError, match="footer JSON"):
+            parse_pack_footer(pack)
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX mkfifo unavailable")
+    def test_local_pack_backend_read_range_rejects_posix_fifo_without_blocking(
+        self, tmp_path: Path
+    ) -> None:
+        packs_dir = tmp_path / "packs"
+        packs_dir.mkdir()
+        fifo_path = packs_dir / f"{VALID_PACK_ID}.phpack"
+        os.mkfifo(fifo_path)
+        backend = LocalPackBackend(packs_dir)
+        with pytest.raises(PackBackendError, match="regular file"):
+            backend.read_range(VALID_PACK_ID, 0, 8)
+

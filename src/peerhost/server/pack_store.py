@@ -80,6 +80,8 @@ _MAX_LIST_PAGE_BYTES: int = 16 * 1024 * 1024
 _MAX_LIST_PAGES: int = 10_000
 _MAX_ERROR_BODY_SCAN_CHARS: int = 4096
 _MAX_ERROR_BODY_BYTES: int = _MAX_ERROR_BODY_SCAN_CHARS * 4
+_MAX_SUCCESS_DRAIN_BYTES: int = 4096
+_CONTENT_RANGE_RE: re.Pattern[str] = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$")
 
 _CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_OR_SPACE_RE: re.Pattern[str] = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
@@ -343,7 +345,7 @@ def parse_pack_footer(pack_bytes: bytes | bytearray | memoryview) -> tuple[PackE
         decoded_json = json.loads(footer_text, parse_constant=_reject_json_constant)
     except RecursionError as exc:
         raise PackFormatError("Invalid .phpack footer JSON: excessive nesting depth.") from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise PackFormatError(f"Invalid .phpack footer JSON: {exc}") from exc
 
     if not isinstance(decoded_json, list):
@@ -613,7 +615,12 @@ class LocalPackBackend:
         start = _validate_non_negative_int(offset, name="offset")
         size = _validate_non_negative_int(length, name="length")
 
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         try:
             fd = os.open(target, open_flags)
         except FileNotFoundError as exc:
@@ -871,13 +878,66 @@ def _derive_sigv4_signing_key(
     return _hmac_sha256(k_service, "aws4_request")
 
 
+def _require_identity_content_encoding(response: httpx.Response, *, context: str) -> None:
+    """Fail closed if an S3 response declares a non-identity ``Content-Encoding`` header."""
+    for raw_enc in response.headers.get_list("content-encoding"):
+        for token in raw_enc.split(","):
+            cleaned = token.strip().lower()
+            if cleaned not in ("", "identity"):
+                raise PackBackendError(
+                    f"S3 {context} returned disallowed Content-Encoding {raw_enc!r} "
+                    "(expected 'identity')."
+                )
+
+
+def _iter_raw_response_chunks(
+    response: httpx.Response,
+    *,
+    chunk_size: int | None = None,
+) -> Iterator[bytes]:
+    """Yield raw wire chunks without invoking ``httpx`` content decoders.
+
+    Live streaming responses iterate ``response.iter_raw(chunk_size=chunk_size)``
+    (defaulting to ``chunk_size=None`` so ``ByteChunker`` never buffers past small
+    byte caps). Pre-buffered in-memory responses (such as ``httpx.MockTransport``
+    returning ``Response(content=...)``, where ``is_stream_consumed=True``) yield
+    slices of ``response.content`` after callers enforce
+    :func:`_require_identity_content_encoding`.
+    """
+    if not response.is_stream_consumed:
+        yield from response.iter_raw(chunk_size=chunk_size)
+        return
+    try:
+        raw = response.content
+    except httpx.ResponseNotRead:
+        return
+    step = max(1, chunk_size if chunk_size is not None else 65_536)
+    for offset in range(0, len(raw), step):
+        yield raw[offset : offset + step]
+
+
+def _drain_small_response_body(
+    response: httpx.Response,
+    *,
+    max_bytes: int = _MAX_SUCCESS_DRAIN_BYTES,
+) -> None:
+    """Drain tiny success bodies so HTTP/1.1 keep-alive sockets can be cleanly reused."""
+    drained = 0
+    for chunk in _iter_raw_response_chunks(response):
+        if not chunk:
+            continue
+        drained += len(chunk)
+        if drained > max_bytes:
+            break
+
+
 def _read_bounded_bytes(
     response: httpx.Response,
     *,
     max_bytes: int,
     error_context: str,
 ) -> bytes:
-    """Stream response bytes with a hard memory cap before buffering past ``max_bytes``."""
+    """Stream raw response bytes with a hard memory cap before buffering past ``max_bytes``."""
     content_length = response.headers.get("content-length")
     if content_length is not None:
         try:
@@ -890,7 +950,7 @@ def _read_bounded_bytes(
             )
 
     buf = bytearray()
-    for chunk in response.iter_bytes():
+    for chunk in _iter_raw_response_chunks(response):
         if not chunk:
             continue
         if len(buf) + len(chunk) > max_bytes:
@@ -902,15 +962,15 @@ def _read_bounded_bytes(
 
 
 def _read_error_body_sample(response: httpx.Response) -> str:
-    """Read at most ``_MAX_ERROR_BODY_BYTES`` from an S3 error stream for diagnostics."""
+    """Read at most ``_MAX_ERROR_BODY_BYTES`` raw wire bytes from an S3 error stream."""
     buf = bytearray()
-    for chunk in response.iter_bytes():
+    for chunk in _iter_raw_response_chunks(response):
         if not chunk:
             continue
         remaining = _MAX_ERROR_BODY_BYTES - len(buf)
         if remaining <= 0:
             break
-        if len(chunk) > remaining:
+        if len(chunk) >= remaining:
             buf.extend(chunk[:remaining])
             break
         buf.extend(chunk)
@@ -1098,6 +1158,7 @@ class S3PackBackend:
                         f"S3 endpoint returned disallowed redirect HTTP {response.status_code} "
                         f"for {method}."
                     )
+                _require_identity_content_encoding(response, context=method)
                 yield response
         except httpx.HTTPError as exc:
             raise PackBackendError(
@@ -1139,6 +1200,7 @@ class S3PackBackend:
         ) as response:
             if response.status_code not in (200, 201, 204):
                 self._raise_http_error("PUT", response, context=f"pack '{validated}'")
+            _drain_small_response_body(response)
 
     def read_range(self, pack_id: str, offset: int, length: int) -> bytes:
         """Download ``length`` bytes at ``offset`` via signed ``GET`` with ``Range``."""
@@ -1169,6 +1231,27 @@ class S3PackBackend:
             if response.status_code != 206:
                 self._raise_http_error("GET", response, context=f"pack '{validated}'")
 
+            raw_cr = response.headers.get("content-range")
+            if raw_cr is not None:
+                cr_match = _CONTENT_RANGE_RE.fullmatch(raw_cr.strip())
+                if cr_match is None:
+                    raise PackBackendError(
+                        f"S3 range response for pack '{validated}' returned malformed "
+                        "Content-Range header."
+                    )
+                cr_start = int(cr_match.group(1))
+                cr_end = int(cr_match.group(2))
+                cr_total = cr_match.group(3)
+                if (
+                    cr_start != start
+                    or cr_end != end
+                    or (cr_total != "*" and cr_end >= int(cr_total))
+                ):
+                    raise PackBackendError(
+                        f"S3 range response for pack '{validated}' returned mismatched "
+                        f"Content-Range header (expected bytes {start}-{end})."
+                    )
+
             content = _read_bounded_bytes(
                 response,
                 max_bytes=size,
@@ -1190,6 +1273,7 @@ class S3PackBackend:
         ) as response:
             if response.status_code not in (200, 204, 404):
                 self._raise_http_error("DELETE", response, context=f"pack '{validated}'")
+            _drain_small_response_body(response)
 
     def list_packs(self) -> list[str]:
         """List all 32-hex pack IDs via paginated ``ListObjectsV2`` without an XML parser."""

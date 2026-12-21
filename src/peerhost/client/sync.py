@@ -34,6 +34,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1594,6 +1595,7 @@ class SyncEngine:
         """Clear cached snapshot & static manifest ETags so next sync fetches fresh state."""
         self._last_snapshot_etag = None
         self._last_static_manifest_etag = None
+        self._snapshot_meta_cache.clear()
 
     def _current_expected_epoch(self, explicit: int | None = None) -> int | None:
         if explicit is not None:
@@ -2414,9 +2416,13 @@ class SyncEngine:
                         )
                     expected_specs[norm] = spec
 
-                estimated_total = max(
-                    snapshot_detail.summary.total_raw_bytes,
-                    sum(s.size_bytes for s in expected_specs.values()),
+                tar_overhead = len(expected_specs) * 1024 + 1024
+                estimated_total = (
+                    max(
+                        snapshot_detail.summary.total_raw_bytes,
+                        sum(s.size_bytes for s in expected_specs.values()),
+                    )
+                    + tar_overhead
                 )
                 if estimated_total > max_archive_bytes:
                     self._log.info(
@@ -2974,9 +2980,11 @@ class SyncEngine:
             final_tmp = tmp_path
 
             def _commit_large() -> os.stat_result:
-                final_out.flush()
-                os.fsync(final_out.fileno())
-                final_out.close()
+                try:
+                    final_out.flush()
+                    os.fsync(final_out.fileno())
+                finally:
+                    final_out.close()
                 safe_after = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
                 if safe_after != target or has_symlink_component(self._watch_dir, normalized_rel):
                     raise PathTraversalError(
@@ -3332,6 +3340,8 @@ class SyncEngine:
                                 )
                             try:
                                 payload_bytes = encode_anvil_chunk_zlib(raw_nbt)
+                                if len(payload_bytes) > MAX_INLINE_PAYLOAD_BYTES:
+                                    payload_bytes = zlib.compress(raw_nbt, level=9)
                             except (NbtCodecError, ValueError) as exc:
                                 raise IntegrityError(
                                     f"Failed re-encoding codec=1 chunk slot {c.slot_idx} in "
@@ -3407,27 +3417,29 @@ class SyncEngine:
             final_tmp = tmp_path
 
             def _commit_large_mca() -> tuple[os.stat_result, str, str, str]:
-                header_bytes = struct.pack("!1024I", *locations) + struct.pack(
-                    "!1024I", *timestamps
-                )
-                header_b3 = blake3_bytes(header_bytes)
-                final_out.seek(0)
-                final_out.write(header_bytes)
-                final_out.flush()
-                os.fsync(final_out.fileno())
+                try:
+                    header_bytes = struct.pack("!1024I", *locations) + struct.pack(
+                        "!1024I", *timestamps
+                    )
+                    header_b3 = blake3_bytes(header_bytes)
+                    final_out.seek(0)
+                    final_out.write(header_bytes)
+                    final_out.flush()
+                    os.fsync(final_out.fileno())
 
-                sha256_h = hashlib.sha256()
-                b3_h = blake3_mod.blake3()
-                final_out.seek(0)
-                total_len = 0
-                while True:
-                    buf = final_out.read(HASH_CHUNK_SIZE)
-                    if not buf:
-                        break
-                    total_len += len(buf)
-                    sha256_h.update(buf)
-                    b3_h.update(buf)
-                final_out.close()
+                    sha256_h = hashlib.sha256()
+                    b3_h = blake3_mod.blake3()
+                    final_out.seek(0)
+                    total_len = 0
+                    while True:
+                        buf = final_out.read(HASH_CHUNK_SIZE)
+                        if not buf:
+                            break
+                        total_len += len(buf)
+                        sha256_h.update(buf)
+                        b3_h.update(buf)
+                finally:
+                    final_out.close()
 
                 safe_after = resolve_within(self._watch_dir, normalized_rel, reject_symlinks=True)
                 if safe_after != target or has_symlink_component(self._watch_dir, normalized_rel):
@@ -4152,6 +4164,8 @@ class SyncEngine:
                             )
                         try:
                             zlib_payload = encode_anvil_chunk_zlib(raw_nbt)
+                            if len(zlib_payload) > MAX_INLINE_PAYLOAD_BYTES:
+                                zlib_payload = zlib.compress(raw_nbt, level=9)
                         except (NbtCodecError, ValueError) as exc:
                             raise IntegrityError(
                                 f"Failed re-encoding codec=1 chunk slot {c.slot_idx} in "

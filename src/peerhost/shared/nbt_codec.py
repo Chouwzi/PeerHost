@@ -406,7 +406,7 @@ def decode_anvil_chunk_nbt(
         raise NbtFormatError(
             f"compression_type must be an integer, got {type(compression_type).__name__}."
         )
-    if compression_type & EXTERNAL_CHUNK_FLAG:
+    if compression_type >= 0 and (compression_type & EXTERNAL_CHUNK_FLAG):
         raise NbtFormatError("External chunk (.mcc) marker cannot be decoded inline.")
 
     view = _as_byte_view(payload)

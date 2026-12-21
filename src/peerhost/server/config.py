@@ -48,6 +48,7 @@ DEFAULT_BIND_HOST: str = "0.0.0.0"  # noqa: S104  # nosec B104
 
 DEFAULT_RETAIN_SNAPSHOTS: int = 5
 DEFAULT_MAX_ORPHAN_BLOB_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_ORPHAN_STAGING_GRACE_SECONDS: float = 600.0
 DEFAULT_MAX_BATCH_WIRE_BYTES: int = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MAX_BATCH_RAW_BYTES: int = 128 * 1024 * 1024  # 128 MiB
 DEFAULT_SNAPSHOT_INTERVAL_SECONDS: int = 60
@@ -211,6 +212,12 @@ class ServerSettings(BaseSettings):
     # --- v3 Delta Sync, Snapshots, WS Failover & Game Proxy ---
     retain_snapshots: int = Field(default=DEFAULT_RETAIN_SNAPSHOTS, ge=1)
     max_orphan_blob_bytes: int = Field(default=DEFAULT_MAX_ORPHAN_BLOB_BYTES, ge=0)
+    max_staging_blob_bytes: int | None = Field(default=None, ge=1)
+    orphan_staging_grace_seconds: float = Field(
+        default=DEFAULT_ORPHAN_STAGING_GRACE_SECONDS,
+        ge=0.0,
+        allow_inf_nan=False,
+    )
     max_batch_wire_bytes: int = Field(default=DEFAULT_MAX_BATCH_WIRE_BYTES, ge=8)
     max_batch_raw_bytes: int = Field(default=DEFAULT_MAX_BATCH_RAW_BYTES, ge=1)
     snapshot_interval_seconds: int = Field(default=DEFAULT_SNAPSHOT_INTERVAL_SECONDS, ge=1)
@@ -752,6 +759,7 @@ __all__ = [
     "DEFAULT_MAX_ORPHAN_BLOB_BYTES",
     "DEFAULT_MAX_SNAPSHOT_COMMIT_RAW_BYTES",
     "DEFAULT_MAX_UPLOAD_BYTES",
+    "DEFAULT_ORPHAN_STAGING_GRACE_SECONDS",
     "DEFAULT_PACK_S3_PREFIX",
     "DEFAULT_PACK_S3_REGION",
     "DEFAULT_PACK_TARGET_BYTES",

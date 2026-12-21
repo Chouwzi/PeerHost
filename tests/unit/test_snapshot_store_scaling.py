@@ -462,11 +462,20 @@ class TestOrphanStagingQuota:
         finally:
             await low_store.close()
 
-        # 2. Auto-scaling when max_orphan_blob_bytes >= 16 MiB gives >= 4 GiB staging allowance.
+        # 2. Explicit lower cap (32 MiB < 512 MiB default) stays strictly enforced;
+        #    default 512 MiB auto-scales to >= 4 GiB staging allowance.
+        cap_32m = 32 * 1024 * 1024
+        low_32m_store = SnapshotStore(
+            tmp_path / "low32m.db",
+            tmp_path / "low32m_blobs",
+            max_orphan_blob_bytes=cap_32m,
+        )
+        assert low_32m_store.max_staging_blob_bytes == cap_32m
+
         auto_store = SnapshotStore(
             tmp_path / "auto.db",
             tmp_path / "auto_blobs",
-            max_orphan_blob_bytes=16 * 1024 * 1024,
+            max_orphan_blob_bytes=512 * 1024 * 1024,
         )
         assert auto_store.max_staging_blob_bytes >= 4 * 1024 * 1024 * 1024
 
@@ -1993,3 +2002,407 @@ class TestReviewRound1Regressions:
                 )
         finally:
             await store.close()
+
+
+class TestFinalAuditFixWaveSnapshotStore:
+    async def test_codec1_rejects_zero_payload_size_and_aggregate_raw_size_cap(
+        self, tmp_path: Path
+    ) -> None:
+        store = SnapshotStore(
+            tmp_path / "snap.db",
+            tmp_path / "blobs",
+            max_file_assembly_bytes=65_536,
+        )
+        try:
+            raw_nbt = b"\x0a\x00\x00" + (b"nbt-payload-" * 3000)  # 36,003 bytes
+            h = blake3_bytes(raw_nbt)
+            z = zlib.compress(raw_nbt, level=6)
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h, raw_nbt, True)])))
+
+            # 1. codec=1 with payload_size == 0 MUST be rejected.
+            with pytest.raises(SnapshotValidationError, match="payload_size"):
+                await store.commit_snapshot(
+                    base_rev=0,
+                    host_epoch=1,
+                    host_id="h1",
+                    files=[
+                        SnapshotFileSpec(
+                            path="world/region/r.0.0.mca",
+                            mode="anvil_mca",
+                            size_bytes=16_384,
+                            blake3_hex=h,
+                            chunks=[
+                                SnapshotChunkSpec(
+                                    slot_idx=0,
+                                    compression_type=COMPRESSION_ZLIB,
+                                    timestamp_sec=10,
+                                    payload_size=0,
+                                    blob_hash=h,
+                                    codec=BLOB_CODEC_CANONICAL_NBT,
+                                    raw_size=len(raw_nbt),
+                                )
+                            ],
+                        )
+                    ],
+                )
+
+            # 2. Aggregate sum(raw_size) > max_mca_bytes (2 * 36,003 = 72,006 > 65,536) MUST reject!
+            with pytest.raises(SnapshotValidationError, match="raw_size"):
+                await store.commit_snapshot(
+                    base_rev=0,
+                    host_epoch=1,
+                    host_id="h1",
+                    files=[
+                        SnapshotFileSpec(
+                            path="world/region/r.0.0.mca",
+                            mode="anvil_mca",
+                            size_bytes=16_384,
+                            blake3_hex=h,
+                            chunks=[
+                                SnapshotChunkSpec(
+                                    slot_idx=0,
+                                    compression_type=COMPRESSION_ZLIB,
+                                    timestamp_sec=10,
+                                    payload_size=len(z),
+                                    blob_hash=h,
+                                    codec=BLOB_CODEC_CANONICAL_NBT,
+                                    raw_size=len(raw_nbt),
+                                ),
+                                SnapshotChunkSpec(
+                                    slot_idx=1,
+                                    compression_type=COMPRESSION_ZLIB,
+                                    timestamp_sec=11,
+                                    payload_size=len(z),
+                                    blob_hash=h,
+                                    codec=BLOB_CODEC_CANONICAL_NBT,
+                                    raw_size=len(raw_nbt),
+                                ),
+                            ],
+                        )
+                    ],
+                )
+        finally:
+            await store.close()
+
+    async def test_codec1_duplicate_blob_hash_memoized_once_deadline_and_level9_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import peerhost.server.snapshot_store as ss_mod
+        from peerhost.shared.anvil import MAX_INLINE_PAYLOAD_BYTES
+
+        store = SnapshotStore(tmp_path / "snap.db", tmp_path / "blobs")
+        try:
+            raw_nbt = b"\x0a\x00\x00" + (b"duplicate-slot-canonical-" * 40) + b"\x00"
+            h = blake3_bytes(raw_nbt)
+            z_len = len(zlib.compress(raw_nbt, level=6))
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h, raw_nbt, True)])))
+
+            chunks = [
+                SnapshotChunkSpec(
+                    slot_idx=idx,
+                    compression_type=COMPRESSION_ZLIB,
+                    timestamp_sec=100 + idx,
+                    payload_size=z_len,
+                    blob_hash=h,
+                    codec=BLOB_CODEC_CANONICAL_NBT,
+                    raw_size=len(raw_nbt),
+                )
+                for idx in range(64)
+            ]
+            spec = SnapshotFileSpec(
+                path="world/region/r.0.0.mca",
+                mode="anvil_mca",
+                size_bytes=HEADER_BYTES + 64 * SECTOR_BYTES,
+                blake3_hex=blake3_bytes(b"dup64"),
+                chunks=chunks,
+            )
+            await store.commit_snapshot(base_rev=0, host_epoch=1, host_id="h1", files=[spec])
+
+            compress_calls = {"count": 0}
+            orig_compress = zlib.compress
+
+            def _counting_compress(data: bytes, /, level: int = -1) -> bytes:
+                compress_calls["count"] += 1
+                return orig_compress(data, level)
+
+            monkeypatch.setattr(ss_mod.zlib, "compress", _counting_compress)
+            archive = b"".join([c async for c in store.stream_cold_archive(1)])
+            # Shared blob across 64 slots MUST be compressed only ONCE!
+            assert compress_calls["count"] == 1
+            assert len(archive) > 0
+
+            # Expired monotonic deadline MUST abort _prepare_spec_chunk_stream_sync cleanly!
+            with pytest.raises(TimeoutError):
+                store._prepare_spec_chunk_stream_sync(spec, deadline=time.monotonic() - 1.0)
+
+            # Level-6 > MAX_INLINE_PAYLOAD_BYTES falls back deterministically to level-9!
+            level9_calls: list[int] = []
+
+            def _oversized_lvl6(data: bytes, /, level: int = -1) -> bytes:
+                level9_calls.append(level)
+                if level == 6:
+                    return b"x" * (MAX_INLINE_PAYLOAD_BYTES + 1)
+                return orig_compress(data, level)
+
+            monkeypatch.setattr(ss_mod.zlib, "compress", _oversized_lvl6)
+            expected_size, chunk_iter = store._prepare_spec_chunk_stream_sync(spec)
+            assert expected_size == HEADER_BYTES + 64 * SECTOR_BYTES
+            assert b"".join(chunk_iter)
+            assert level9_calls == [6, 9]
+        finally:
+            await store.close()
+
+    async def test_orphan_staging_autoscale_cap_config_wiring_and_no_infinite_refresh(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.app import create_app
+        from peerhost.server.config import DEFAULT_MAX_ORPHAN_BLOB_BYTES, ServerSettings
+
+        # 1. Explicit lower max_orphan_blob_bytes (32 MiB) MUST NOT expand to 4 GiB!
+        low_32m = 32 * 1024 * 1024
+        s_32m = SnapshotStore(
+            tmp_path / "s32m.db",
+            tmp_path / "s32m_blobs",
+            max_orphan_blob_bytes=low_32m,
+        )
+        assert s_32m.max_staging_blob_bytes == low_32m
+
+        # 2. Default 512 MiB auto-scales to 4 GiB, capped by max_world_bytes when configured!
+        s_default = SnapshotStore(
+            tmp_path / "sdef.db",
+            tmp_path / "sdef_blobs",
+            max_orphan_blob_bytes=DEFAULT_MAX_ORPHAN_BLOB_BYTES,
+        )
+        assert s_default.max_staging_blob_bytes == 4 * 1024 * 1024 * 1024
+
+        s_capped = SnapshotStore(
+            tmp_path / "scap.db",
+            tmp_path / "scap_blobs",
+            max_orphan_blob_bytes=DEFAULT_MAX_ORPHAN_BLOB_BYTES,
+            max_world_bytes=1024 * 1024 * 1024,
+        )
+        assert s_capped.max_staging_blob_bytes == 1024 * 1024 * 1024
+
+        # 3. ServerSettings exposes max_staging_blob_bytes & orphan_staging_grace_seconds -> app!
+        cfg = ServerSettings(
+            repo_root=tmp_path,
+            storage_dir=tmp_path / "storage",
+            secret_key="s" * 40,
+            api_key="a" * 32,
+            max_staging_blob_bytes=123_456_789,
+            orphan_staging_grace_seconds=45.0,
+        )
+        app = create_app(cfg)
+        try:
+            assert app.state.snapshot_store.max_staging_blob_bytes == 123_456_789
+            assert app.state.snapshot_store.orphan_staging_grace_seconds == pytest.approx(45.0)
+        finally:
+            app.state.snapshot_store.close_sync()
+
+        # 4. Repeated re-uploads CANNOT keep orphan blobs alive past orphan_staging_grace_seconds!
+        for use_pack in (False, True):
+            sub = tmp_path / ("packed" if use_pack else "loose")
+            backend = LocalPackBackend(sub / "packs") if use_pack else None
+            store = SnapshotStore(
+                sub / "snap.db",
+                sub / "blobs",
+                pack_backend=backend,
+                max_orphan_blob_bytes=1000,
+                max_staging_blob_bytes=3000,
+                orphan_staging_grace_seconds=60.0,
+            )
+            try:
+                # Staging overflow (> max_orphan_blob_bytes): ZERO refreshes allowed!
+                b1 = b"A" * 800
+                b2 = b"B" * 800
+                h1, h2 = blake3_bytes(b1), blake3_bytes(b2)
+                await store.put_blob_batch(
+                    _iter_bytes(encode_blob_batch([(h1, b1, False), (h2, b2, False)]))
+                )
+                old_ts = time.time() - 120.0
+                conn = sqlite3.connect(store.db_path)
+                conn.execute(
+                    "UPDATE blobs SET created_at = ? WHERE hash IN (?, ?)",
+                    (old_ts, h1, h2),
+                )
+                conn.commit()
+                conn.close()
+
+                # Re-uploading existing staging-overflow blobs MUST NOT bump created_at!
+                await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h1, b1, False)])))
+                conn = sqlite3.connect(store.db_path)
+                ts_after = float(
+                    conn.execute("SELECT created_at FROM blobs WHERE hash = ?", (h1,)).fetchone()[0]
+                )
+                conn.close()
+                assert ts_after == pytest.approx(old_ts)
+
+                gc_res = await store.gc_unreferenced_blobs(grace_seconds=60.0)
+                assert gc_res.deleted_blobs == 2
+
+                # Even below max_orphan_blob_bytes, repeated re-uploads CANNOT keep alive forever!
+                b3 = b"C" * 400
+                h3 = blake3_bytes(b3)
+                await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h3, b3, False)])))
+                conn = sqlite3.connect(store.db_path)
+                conn.execute("UPDATE blobs SET created_at = ? WHERE hash = ?", (old_ts, h3))
+                conn.commit()
+                conn.close()
+                # Re-upload #1 (allowed at most once under v3 compat)
+                await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h3, b3, False)])))
+                # Age past grace again and re-upload #2 -> MUST NOT refresh!
+                conn = sqlite3.connect(store.db_path)
+                conn.execute("UPDATE blobs SET created_at = ? WHERE hash = ?", (old_ts, h3))
+                conn.commit()
+                conn.close()
+                await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h3, b3, False)])))
+                conn = sqlite3.connect(store.db_path)
+                ts_after_2 = float(
+                    conn.execute("SELECT created_at FROM blobs WHERE hash = ?", (h3,)).fetchone()[0]
+                )
+                conn.close()
+                assert ts_after_2 == pytest.approx(old_ts)
+                gc_res2 = await store.gc_unreferenced_blobs(grace_seconds=60.0)
+                assert gc_res2.deleted_blobs == 1
+            finally:
+                await store.close()
+
+    async def test_prepend_first_chunk_aclose_without_anext_closes_inner_and_unpins(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.api.deps import prepend_first_chunk
+
+        store = SnapshotStore(tmp_path / "snap.db", tmp_path / "blobs")
+        try:
+            raw = b"pin-test-content"
+            h = blake3_bytes(raw)
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h, raw, False)])))
+            await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="h1",
+                files=[
+                    SnapshotFileSpec(
+                        path="world/level.dat",
+                        mode="whole",
+                        size_bytes=len(raw),
+                        blake3_hex=h,
+                        blob_hash=h,
+                    )
+                ],
+            )
+            inner = store.iter_snapshot_manifest_zstd(1).__aiter__()
+            first = await inner.__anext__()
+            assert 1 in (await store.get_stats()).pinned_revs
+
+            wrapped = prepend_first_chunk(first, inner)
+            # Close WITHOUT ever awaiting wrapped.__anext__()!
+            aclose = getattr(wrapped, "aclose", None)
+            assert callable(aclose)
+            await aclose()
+            assert 1 not in (await store.get_stats()).pinned_revs
+        finally:
+            await store.close()
+
+    async def test_cancellation_mid_pin_never_leaks_pinned_revs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import anyio
+
+        store = SnapshotStore(tmp_path / "snap.db", tmp_path / "blobs")
+        try:
+            raw = b"cancel-pin-test"
+            h = blake3_bytes(raw)
+            await store.put_blob_batch(_iter_bytes(encode_blob_batch([(h, raw, False)])))
+            await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="h1",
+                files=[
+                    SnapshotFileSpec(
+                        path="world/level.dat",
+                        mode="whole",
+                        size_bytes=len(raw),
+                        blake3_hex=h,
+                        blob_hash=h,
+                    )
+                ],
+            )
+            orig_run_sync = anyio.to_thread.run_sync
+
+            async def _cancel_after_pin(func: Any, *args: Any, **kwargs: Any) -> Any:
+                await orig_run_sync(func, *args, **kwargs)
+                raise asyncio.CancelledError
+
+            # 1. materialize_to_world_dir unpins even when cancelled right after worker returns.
+            ws = WorldStore(tmp_path / "world")
+            with monkeypatch.context() as mp:
+                mp.setattr(anyio.to_thread, "run_sync", _cancel_after_pin)
+                with pytest.raises(asyncio.CancelledError):
+                    await store.materialize_to_world_dir(1, ws)
+            assert (await store.get_stats()).pinned_revs == ()
+
+            # 2. stream_cold_archive unpins and releases semaphore on cancellation right after pin.
+            with monkeypatch.context() as mp:
+                mp.setattr(anyio.to_thread, "run_sync", _cancel_after_pin)
+                with pytest.raises(asyncio.CancelledError):
+                    async for _ in store.stream_cold_archive(1):
+                        pass
+            assert (await store.get_stats()).pinned_revs == ()
+
+            # 3. iter_snapshot_manifest_zstd unpins and releases semaphore on cancellation too!
+            with monkeypatch.context() as mp:
+                mp.setattr(anyio.to_thread, "run_sync", _cancel_after_pin)
+                with pytest.raises(asyncio.CancelledError):
+                    async for _ in store.iter_snapshot_manifest_zstd(1):
+                        pass
+            assert (await store.get_stats()).pinned_revs == ()
+        finally:
+            await store.close()
+
+    def test_corrupt_empty_chunks_zstd_raises_and_presign_probe_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        import peerhost.server.snapshot_store as ss_mod
+
+        assert ss_mod._MANIFEST_STREAM_FILE_BATCH == 32
+
+        with pytest.raises(ss_mod.SnapshotStoreError, match="Corrupted"):
+            list(ss_mod._iter_file_version_chunk_tuples(b"", 3))
+        with pytest.raises(ss_mod.SnapshotStoreError, match="Corrupted"):
+            list(ss_mod._iter_file_version_chunk_hashes(b"", 3))
+
+        class _FlakyPresignBackend:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def put_pack(self, pack_id: str, data: bytes) -> None:
+                pass
+
+            def read_range(self, pack_id: str, offset: int, length: int) -> bytes:
+                return b""
+
+            def delete_pack(self, pack_id: str) -> None:
+                pass
+
+            def list_packs(self) -> list[str]:
+                return []
+
+            def presign_get_url(self, pack_id: str, expires_seconds: int = 300) -> str | None:
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("transient probe error")
+                return "https://s3.example.com/presigned"
+
+            def close(self) -> None:
+                pass
+
+        flaky = _FlakyPresignBackend()
+        store = SnapshotStore(tmp_path / "snap.db", tmp_path / "blobs", pack_backend=flaky)
+        # First probe raises -> fails closed (True) and does NOT permanently cache False!
+        assert store._backend_requires_presign_grace() is True
+        assert store._backend_supports_presign_cache is None
+        # Second probe succeeds -> caches True!
+        assert store._backend_requires_presign_grace() is True
+        assert store._backend_supports_presign_cache is True
+

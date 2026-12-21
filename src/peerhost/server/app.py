@@ -461,6 +461,8 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_batch_wire_bytes=settings.max_batch_wire_bytes,
         max_batch_raw_bytes=settings.max_batch_raw_bytes,
         max_orphan_blob_bytes=settings.max_orphan_blob_bytes,
+        max_staging_blob_bytes=settings.max_staging_blob_bytes,
+        orphan_staging_grace_seconds=settings.orphan_staging_grace_seconds,
         retain_snapshots=settings.retain_snapshots,
         max_world_bytes=settings.max_world_bytes,
         max_world_files=settings.max_world_files,

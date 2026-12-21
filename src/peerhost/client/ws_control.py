@@ -39,6 +39,7 @@ from peerhost.shared.paths import (
     validate_server_url,
 )
 from peerhost.shared.protocol import (
+    MAX_PEER_DISK_MB,
     MAX_SQLITE_INT64,
     ROUTE_WORLD_WS_CONTROL,
     HandoffPhase,
@@ -59,6 +60,13 @@ except ImportError:  # pragma: no cover - optional fallback
     _psutil = None
 
 _default_logger = logging.getLogger(__name__)
+
+
+class _UnsetType:
+    """Sentinel type distinguishing omitted keyword arguments from explicit ``None``."""
+
+
+_UNSET = _UnsetType()
 
 MAX_WS_FRAME_BYTES: int = 65_536  # 64 KiB
 MAX_CONSOLE_OUTPUT_CHARS: int = 65_536
@@ -153,9 +161,9 @@ def _cached_local_world_mb(
     safe_ttl = max(0.0, float(ttl_seconds))
     with _WORLD_SIZE_CACHE_LOCK:
         cached = _WORLD_SIZE_CACHE.get(resolved)
-        if cached is not None and safe_ttl > 0.0 and (now - cached[0]) < safe_ttl:
+        if cached is not None and safe_ttl > 0.0 and 0.0 <= (now - cached[0]) < safe_ttl:
             return cached[1]
-    size_mb = max(0, int(_measure_dir_bytes(resolved) // (1024 * 1024)))
+    size_mb = min(MAX_PEER_DISK_MB, max(0, int(_measure_dir_bytes(resolved) // (1024 * 1024))))
     with _WORLD_SIZE_CACHE_LOCK:
         _WORLD_SIZE_CACHE[resolved] = (now, size_mb)
     return size_mb
@@ -189,7 +197,7 @@ def _disk_free_mb(path: Path | None) -> int:
         usage = shutil.disk_usage(probe)
     except OSError:
         return 0
-    return max(0, int(usage.free // (1024 * 1024)))
+    return min(MAX_PEER_DISK_MB, max(0, int(usage.free // (1024 * 1024))))
 
 
 def collect_local_metrics(
@@ -223,7 +231,7 @@ def collect_local_metrics(
         float(uptime_seconds) if math.isfinite(uptime_seconds) and uptime_seconds >= 0 else 0.0
     )
     resolved_world_mb = (
-        max(0, int(local_world_mb))
+        min(MAX_PEER_DISK_MB, max(0, int(local_world_mb)))
         if local_world_mb is not None and not isinstance(local_world_mb, bool)
         else _cached_local_world_mb(
             watch_dir,
@@ -521,7 +529,7 @@ class WsControlClient:
         java_ready: bool | None = None,
         standby_mode: StandbyMode | None = None,
         crash_count_recent: int | None = None,
-        local_world_mb: int | None = None,
+        local_world_mb: int | None | _UnsetType = _UNSET,
     ) -> None:
         """Update live peer state; resets the local lease timer when entering Host/new epoch."""
         became_host = role == "host" and self._role != "host"
@@ -554,14 +562,17 @@ class WsControlClient:
             self._standby_mode = standby_mode
         if crash_count_recent is not None:
             self._crash_count_recent = max(0, int(crash_count_recent))
-        if local_world_mb is not None:
-            if (
-                isinstance(local_world_mb, bool)
-                or not isinstance(local_world_mb, int)
-                or local_world_mb < 0
-            ):
-                raise ValueError("local_world_mb must be a non-negative integer.")
-            self._local_world_mb = local_world_mb
+        if not isinstance(local_world_mb, _UnsetType):
+            if local_world_mb is None:
+                self._local_world_mb = None
+            else:
+                if (
+                    isinstance(local_world_mb, bool)
+                    or not isinstance(local_world_mb, int)
+                    or local_world_mb < 0
+                ):
+                    raise ValueError("local_world_mb must be a non-negative integer.")
+                self._local_world_mb = min(MAX_PEER_DISK_MB, local_world_mb)
 
         if became_host or (self._role == "host" and epoch_changed):
             self._last_server_activity_mono = self._clock()

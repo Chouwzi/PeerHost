@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import email.utils
+import http.cookiejar
 import importlib.util
 import inspect
 import ipaddress
@@ -1004,6 +1005,27 @@ async def _iter_bounded_sse_lines(
         yield text
 
 
+class _RejectAllCookiesPolicy(http.cookiejar.DefaultCookiePolicy):
+    """Cookie policy refusing to store or send cookies across presigned storage origins."""
+
+    def set_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+    def return_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+
+def _is_link_local_or_imds_ip(ip_str: str) -> bool:
+    """Return ``True`` if ``ip_str`` is link-local / cloud IMDS (169.254.0.0/16, fe80::/10)."""
+    try:
+        ip: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_link_local
+
+
 def _is_blocked_ssrf_ip(ip_str: str) -> bool:
     """Return ``True`` if ``ip_str`` is non-public (loopback/private/link-local/CGNAT/etc.)."""
     try:
@@ -1024,14 +1046,84 @@ def _is_blocked_ssrf_ip(ip_str: str) -> bool:
     return isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK
 
 
+@dataclass(frozen=True, slots=True)
+class _ValidatedPresignedTarget:
+    """Validated presigned URL plus first-lookup pinned IP metadata to prevent DNS rebinding."""
+
+    url: str
+    connect_url: str
+    host_header: str
+    sni_hostname: str | None
+    pinned_ip: str | None
+
+
+def _build_presigned_request_params(
+    target: _ValidatedPresignedTarget,
+    *,
+    start: int,
+    end: int,
+    pin_ip: bool,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Build ``(request_url, headers, extensions)`` for one presigned ``Range`` GET."""
+    headers: dict[str, str] = {
+        "Range": f"bytes={start}-{end}",
+        "Accept-Encoding": "identity",
+    }
+    extensions: dict[str, Any] = {}
+    if pin_ip and target.pinned_ip is not None:
+        headers["Host"] = target.host_header
+        if target.sni_hostname is not None:
+            extensions["sni_hostname"] = target.sni_hostname
+        return target.connect_url, headers, extensions
+    return target.url, headers, extensions
+
+
+def _make_validated_presigned_target(
+    cleaned_url: str,
+    parsed: urllib.parse.SplitResult,
+    *,
+    scheme: str,
+    hostname: str,
+    ascii_host: str,
+    port: int,
+    is_ip_literal: bool,
+    pinned_ip: str | None,
+) -> _ValidatedPresignedTarget:
+    host_part = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
+    is_default_port = (
+        parsed.port is None
+        or (scheme == "https" and port == 443)
+        or (scheme == "http" and port == 80)
+    )
+    host_header = host_part if is_default_port else f"{host_part}:{port}"
+    sni_hostname = ascii_host if (scheme == "https" and not is_ip_literal) else None
+
+    if pinned_ip is not None:
+        ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        connect_netloc = ip_host if is_default_port else f"{ip_host}:{port}"
+        connect_url = urllib.parse.urlunsplit(
+            (scheme, connect_netloc, parsed.path, parsed.query, "")
+        )
+    else:
+        connect_url = cleaned_url
+
+    return _ValidatedPresignedTarget(
+        url=cleaned_url,
+        connect_url=connect_url,
+        host_header=host_header,
+        sni_hostname=sni_hostname,
+        pinned_ip=pinned_ip,
+    )
+
+
 def _validate_presigned_url_sync(
     url: str,
     *,
     allow_insecure_http: bool,
     dns_resolver: Callable[[str, int], Sequence[str]] | None,
     has_custom_transport: bool,
-) -> str:
-    """Validate an external presigned URL and enforce SSRF IP/DNS restrictions."""
+) -> _ValidatedPresignedTarget:
+    """Validate an external presigned URL, enforce SSRF/IMDS guards, and pin resolved IP."""
     if not isinstance(url, str):
         raise ValueError("Presigned URL must be a string.")
     if _CONTROL_CHAR_RE.search(url):
@@ -1067,43 +1159,83 @@ def _validate_presigned_url_sync(
     except ValueError as exc:
         raise ValueError("Presigned URL contains an invalid port.") from exc
 
-    if allow_insecure_http:
-        return cleaned
-
-    host_norm = hostname.rstrip(".").lower()
-    if host_norm == "localhost" or host_norm.endswith(".localhost"):
-        raise ForbiddenError("Presigned URL targeting localhost is blocked by SSRF policy.")
-
     try:
-        ipaddress.ip_address(hostname)
+        parsed_ip = ipaddress.ip_address(hostname)
     except ValueError:
         is_ip_literal = False
+        parsed_ip = None
     else:
         is_ip_literal = True
 
+    if is_ip_literal and parsed_ip is not None:
+        ascii_host = str(parsed_ip)
+    else:
+        try:
+            ascii_host = hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ValueError(
+                f"Presigned URL contains an invalid IDNA hostname: {hostname!r}."
+            ) from exc
+
+    ip_check = _is_link_local_or_imds_ip if allow_insecure_http else _is_blocked_ssrf_ip
+
+    if not allow_insecure_http:
+        host_norm = ascii_host.rstrip(".").lower()
+        if host_norm == "localhost" or host_norm.endswith(".localhost"):
+            raise ForbiddenError("Presigned URL targeting localhost is blocked by SSRF policy.")
+
     if is_ip_literal:
-        if _is_blocked_ssrf_ip(hostname):
+        if ip_check(ascii_host):
             raise ForbiddenError(
                 f"Presigned URL target IP '{hostname}' is blocked by SSRF policy."
             )
-        return cleaned
+        return _make_validated_presigned_target(
+            cleaned,
+            parsed,
+            scheme=scheme,
+            hostname=hostname,
+            ascii_host=ascii_host,
+            port=port,
+            is_ip_literal=True,
+            pinned_ip=ascii_host,
+        )
 
     if dns_resolver is not None:
-        resolved_ips = list(dns_resolver(hostname, port))
+        resolved_ips = list(dns_resolver(ascii_host, port))
         if not resolved_ips:
             raise NetworkError(f"DNS resolution returned no addresses for '{hostname}'.")
+        canonical_ips: list[str] = []
         for ip_str in resolved_ips:
-            if _is_blocked_ssrf_ip(ip_str):
+            if "%" in ip_str or ip_check(ip_str):
                 raise ForbiddenError(
                     f"Presigned URL host '{hostname}' resolved to blocked IP '{ip_str}'."
                 )
-        return cleaned
+            canonical_ips.append(str(ipaddress.ip_address(ip_str)))
+        return _make_validated_presigned_target(
+            cleaned,
+            parsed,
+            scheme=scheme,
+            hostname=hostname,
+            ascii_host=ascii_host,
+            port=port,
+            is_ip_literal=False,
+            pinned_ip=canonical_ips[0],
+        )
 
     try:
-        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as exc:
-        if has_custom_transport:
-            return cleaned
+        infos = socket.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError, UnicodeError) as exc:
+        if has_custom_transport and isinstance(exc, socket.gaierror):
+            return _make_validated_presigned_target(
+                cleaned,
+                parsed,
+                scheme=scheme,
+                hostname=hostname,
+                ascii_host=ascii_host,
+                port=port,
+                is_ip_literal=False,
+                pinned_ip=None,
+            )
         raise NetworkError(f"DNS resolution failed for presigned host '{hostname}'.") from exc
 
     resolved_ips = []
@@ -1113,12 +1245,23 @@ def _validate_presigned_url_sync(
             resolved_ips.append(sockaddr[0])
     if not resolved_ips:
         raise NetworkError(f"DNS resolution returned no addresses for '{hostname}'.")
+    canonical_ips = []
     for ip_str in resolved_ips:
-        if _is_blocked_ssrf_ip(ip_str):
+        if "%" in ip_str or ip_check(ip_str):
             raise ForbiddenError(
                 f"Presigned URL host '{hostname}' resolved to blocked IP '{ip_str}'."
             )
-    return cleaned
+        canonical_ips.append(str(ipaddress.ip_address(ip_str)))
+    return _make_validated_presigned_target(
+        cleaned,
+        parsed,
+        scheme=scheme,
+        hostname=hostname,
+        ascii_host=ascii_host,
+        port=port,
+        is_ip_literal=False,
+        pinned_ip=canonical_ips[0],
+    )
 
 
 def _decode_presigned_slice(
@@ -1490,8 +1633,10 @@ class HttpxCoordinatorAdapter:
                 and self._presigned_transport is None
                 and _is_h2_available()
             )
+            reject_cookies = http.cookiejar.CookieJar(policy=_RejectAllCookiesPolicy())
             self._presigned_client = httpx.AsyncClient(
                 headers={},
+                cookies=reject_cookies,
                 timeout=self._transfer_timeout,
                 limits=self._limits,
                 http2=enable_h2,
@@ -2245,7 +2390,7 @@ class HttpxCoordinatorAdapter:
                 f"({MAX_PHB1_BLOB_BYTES} bytes)."
             )
 
-        validated_url = await anyio.to_thread.run_sync(
+        target = await anyio.to_thread.run_sync(
             lambda: _validate_presigned_url_sync(
                 url,
                 allow_insecure_http=self._allow_insecure_http,
@@ -2256,15 +2401,18 @@ class HttpxCoordinatorAdapter:
         client = await self._ensure_presigned_client()
         client.cookies.clear()
         action = "Download presigned range"
-        headers = {
-            "Range": f"bytes={start}-{end}",
-            "Accept-Encoding": "identity",
-        }
+        request_url, headers, extensions = _build_presigned_request_params(
+            target,
+            start=start,
+            end=end,
+            pin_ip=(self._presigned_transport is None),
+        )
         try:
             async with client.stream(
                 "GET",
-                validated_url,
+                request_url,
                 headers=headers,
+                extensions=extensions or None,
                 timeout=self._transfer_timeout,
             ) as response:
                 code = response.status_code

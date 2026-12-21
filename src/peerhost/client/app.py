@@ -69,6 +69,7 @@ from peerhost.shared.paths import (
 )
 from peerhost.shared.process import ProcessTracker
 from peerhost.shared.protocol import (
+    MAX_PEER_DISK_MB,
     PeerRankRole,
     SessionStatusResponse,
     WorldSyncConfigResponse,
@@ -778,8 +779,16 @@ class ClientApp:
                         mirror=mirror,
                         cache_dir=self._settings.cache_dir,
                     )
+                    used_v2_fallback = bool(
+                        getattr(self._sync_engine, "last_sync_used_v2_fallback", False)
+                    )
                     detail = self._sync_engine.last_snapshot_detail
-                    if report.success and self._sync_engine.last_snapshot_rev > 0:
+                    if used_v2_fallback:
+                        if self._ws_client is not None and _supports_kwarg(
+                            self._ws_client.update_state, "local_world_mb"
+                        ):
+                            self._ws_client.update_state(local_world_mb=None)
+                    elif report.success and self._sync_engine.last_snapshot_rev > 0:
                         self._last_synced_rev = max(
                             self._last_synced_rev,
                             self._sync_engine.last_snapshot_rev,
@@ -799,9 +808,11 @@ class ClientApp:
                                     and not isinstance(total_raw, bool)
                                     and total_raw >= 0
                                 ):
-                                    ws_updates["local_world_mb"] = total_raw // (1024 * 1024)
+                                    ws_updates["local_world_mb"] = min(
+                                        MAX_PEER_DISK_MB, total_raw // (1024 * 1024)
+                                    )
                             self._ws_client.update_state(**ws_updates)
-                    if not getattr(self._sync_engine, "last_sync_used_v2_fallback", False):
+                    if not used_v2_fallback:
                         static_fn = getattr(
                             self._sync_engine, "sync_static_files_from_server", None
                         )
@@ -1120,7 +1131,9 @@ class ClientApp:
                             and not isinstance(total_raw, bool)
                             and total_raw >= 0
                         ):
-                            ws_updates["local_world_mb"] = total_raw // (1024 * 1024)
+                            ws_updates["local_world_mb"] = min(
+                                MAX_PEER_DISK_MB, total_raw // (1024 * 1024)
+                            )
                     self._ws_client.update_state(**ws_updates)
             return result
 

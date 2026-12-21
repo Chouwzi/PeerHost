@@ -75,6 +75,7 @@ from peerhost.server.snapshot_store import (
     BlobQuotaExceededError,
     BlobTooLargeError,
     InvalidBlobHashError,
+    ManifestStreamBusyError,
     MissingBlobsError,
     SnapshotNotFoundError,
     SnapshotPolicyError,
@@ -903,7 +904,8 @@ async def _serve_manifest_zstd(
 
     started_at = time.monotonic()
     idle_timeout = snapshot_store.cold_archive_idle_timeout_seconds
-    max_duration = snapshot_store.cold_archive_max_duration_seconds
+    raw_max_duration = snapshot_store.cold_archive_max_duration_seconds
+    max_duration: float = min(raw_max_duration, 120.0) if raw_max_duration is not None else 120.0
     iterator = snapshot_store.iter_snapshot_manifest_zstd(summary.rev).__aiter__()
     try:
         first_chunk = await iterator.__anext__()
@@ -915,6 +917,13 @@ async def _serve_manifest_zstd(
     except ValueError as exc:
         await _close_async_iter(iterator)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ManifestStreamBusyError as exc:
+        await _close_async_iter(iterator)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Too many concurrent manifest.zst streams; please retry.",
+            headers={"Retry-After": "5"},
+        ) from exc
     except TimeoutError as exc:
         await _close_async_iter(iterator)
         raise HTTPException(
@@ -926,16 +935,14 @@ async def _serve_manifest_zstd(
         await _close_async_iter(iterator)
         raise
 
-    remaining_max: float | None = None
-    if max_duration is not None:
-        remaining_max = max_duration - (time.monotonic() - started_at)
-        if remaining_max <= 0:
-            await _close_async_iter(iterator)
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Snapshot manifest stream timed out; please retry.",
-                headers={"Retry-After": "5"},
-            )
+    remaining_max = max_duration - (time.monotonic() - started_at)
+    if remaining_max <= 0:
+        await _close_async_iter(iterator)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Snapshot manifest stream timed out; please retry.",
+            headers={"Retry-After": "5"},
+        )
 
     headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
     if etag:
@@ -1061,10 +1068,7 @@ async def commit_world_snapshot(
     else:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail=(
-                f"Unsupported Content-Encoding '{content_encoding}'; "
-                "expected 'identity' or 'zstd'."
-            ),
+            detail="Unsupported Content-Encoding; expected 'identity' or 'zstd'.",
         )
 
     max_raw_bytes = settings.max_snapshot_commit_raw_bytes

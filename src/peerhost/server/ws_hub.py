@@ -1908,6 +1908,7 @@ class WsHub:
                         f"Target host {resolved_target!r} is not connected on control WebSocket."
                     )
                 # SEC-30: Refuse explicit handoff to a peer with opt_in_host=False.
+                self.sync_head_world_bytes()
                 ranked_entries = self._election.rank(
                     source_host_id, head_rev, now=self._clock()
                 )

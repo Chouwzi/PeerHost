@@ -624,9 +624,11 @@ class TestNbtCodec:
             decode_anvil_chunk_nbt(COMPRESSION_LZ4, lz4_bomb)
 
     def test_decode_rejects_external_flag_and_invalid_compression_types(self) -> None:
-        with pytest.raises(NbtFormatError):
+        with pytest.raises(NbtFormatError, match="External"):
             decode_anvil_chunk_nbt(COMPRESSION_ZLIB | EXTERNAL_CHUNK_FLAG, b"")
-        with pytest.raises(NbtFormatError):
+        with pytest.raises(NbtFormatError, match="Unsupported Anvil chunk compression type: -1"):
+            decode_anvil_chunk_nbt(-1, b"abc")
+        with pytest.raises(NbtFormatError, match="Unsupported Anvil chunk compression type: 99"):
             decode_anvil_chunk_nbt(99, b"abc")
         with pytest.raises(NbtFormatError):
             decode_anvil_chunk_nbt(True, b"abc")  # type: ignore[arg-type]

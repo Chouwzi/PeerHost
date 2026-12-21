@@ -149,6 +149,7 @@ DEFAULT_COLD_ARCHIVE_CHUNK_SIZE: int = 65_536
 DEFAULT_MAX_CONCURRENT_BLOB_BATCHES: int = 4
 DEFAULT_BLOB_BATCH_CHUNK_TIMEOUT_SECONDS: float = 30.0
 DEFAULT_MAX_CONCURRENT_COLD_ARCHIVES: int = 3
+DEFAULT_MAX_CONCURRENT_MANIFEST_ZSTD: int = 4
 DEFAULT_COLD_ARCHIVE_IDLE_TIMEOUT_SECONDS: float = 30.0
 DEFAULT_COLD_ARCHIVE_MAX_DURATION_SECONDS: float = 600.0
 
@@ -168,12 +169,11 @@ _STREAM_IO_CHUNK_SIZE: int = 65_536
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _MCA_HEADER_UINT32_STRUCT = struct.Struct("!1024I")
 _MCA_CHUNK_PREFIX_STRUCT = struct.Struct("!IB")
-_STAGING_AUTO_SCALE_THRESHOLD_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 _MAX_RAW_NBT_BYTES: int = 16 * 1024 * 1024  # 16 MiB (matches client nbt_codec cap)
 _MAX_PRECOMPUTED_MCA_ZLIB_BYTES: int = 4 * 1024 * 1024  # 4 MiB cache cap per codec=1 .mca stream
 _S3_OBSOLETE_PACK_EXTRA_GRACE_SECONDS: float = 60.0
 _PACK_ENTRY_OVERHEAD_BYTES: int = 41
-_MANIFEST_STREAM_FILE_BATCH: int = 256
+_MANIFEST_STREAM_FILE_BATCH: int = 32
 _FV_MAGIC: bytes = b"FV01"
 _FV_HEADER_STRUCT = struct.Struct("!4sI")
 _FV_CHUNK_STRUCT = struct.Struct("!QBIQ32sBQ")
@@ -208,6 +208,12 @@ _CREATE_BLOBS_SQL: str = """
         pack_offset INTEGER NULL CHECK (pack_offset IS NULL OR pack_offset >= 0),
         pack_wire_len INTEGER NULL CHECK (pack_wire_len IS NULL OR pack_wire_len >= 0),
         pack_flags INTEGER NULL CHECK (pack_flags IS NULL OR pack_flags IN (0, 1))
+    ) WITHOUT ROWID
+    """
+
+_CREATE_ORPHAN_REFRESHES_SQL: str = """
+    CREATE TABLE IF NOT EXISTS orphan_refreshes (
+        hash TEXT PRIMARY KEY REFERENCES blobs(hash) ON DELETE CASCADE
     ) WITHOUT ROWID
     """
 
@@ -272,6 +278,7 @@ _SCHEMA_SQL: tuple[str, ...] = (
     _CREATE_PACKS_SQL,
     _CREATE_IDX_PACKS_OBSOLETE_SQL,
     _CREATE_BLOBS_SQL,
+    _CREATE_ORPHAN_REFRESHES_SQL,
     _CREATE_IDX_BLOBS_ORPHAN_SQL,
     _CREATE_IDX_BLOBS_PACK_SQL,
     _CREATE_FILE_VERSIONS_SQL,
@@ -314,6 +321,10 @@ _SCHEMA_SQL: tuple[str, ...] = (
 
 class SnapshotStoreError(Exception):
     """Base domain exception for :class:`SnapshotStore` operations."""
+
+
+class ManifestStreamBusyError(SnapshotStoreError):
+    """Raised when too many concurrent ``manifest.zst`` streams are active (HTTP 503)."""
 
 
 class InvalidBlobHashError(SnapshotStoreError):
@@ -651,7 +662,7 @@ def _iter_file_version_chunk_tuples(
     chunk_count: int,
 ) -> Iterator[tuple[int, int, int, int, str, int, int]]:
     """Yield ``(slot_idx, comp_type, ts_sec, payload_size, blob_hash, codec, raw_size)`` tuples."""
-    if chunk_count == 0 or not chunks_zstd:
+    if chunk_count == 0:
         return
     raw = _decompress_file_version_raw(chunks_zstd, chunk_count)
     view = memoryview(raw)[_FV_HEADER_STRUCT.size :]
@@ -689,7 +700,7 @@ def _decode_file_version_chunks(chunks_zstd: bytes, chunk_count: int) -> list[Sn
 
 def _iter_file_version_chunk_hashes(chunks_zstd: bytes, chunk_count: int) -> Iterator[str]:
     """Yield blob hashes referenced by ``chunks_zstd`` without allocating Pydantic models."""
-    if chunk_count == 0 or not chunks_zstd:
+    if chunk_count == 0:
         return
     raw = _decompress_file_version_raw(chunks_zstd, chunk_count)
     view = memoryview(raw)[_FV_HEADER_STRUCT.size :]
@@ -1153,6 +1164,7 @@ class SnapshotStore:
         self._cache_lock = threading.Lock()
         self._blob_batch_semaphore = asyncio.Semaphore(self._max_concurrent_blob_batches)
         self._cold_archive_semaphore = asyncio.Semaphore(self._max_concurrent_cold_archives)
+        self._manifest_zstd_semaphore = asyncio.Semaphore(DEFAULT_MAX_CONCURRENT_MANIFEST_ZSTD)
         self._inflight_orphan_bytes: int = 0
         self._conn: sqlite3.Connection | None = None
         self._commits_since_checkpoint: int = 0
@@ -1204,9 +1216,12 @@ class SnapshotStore:
             return self._max_staging_blob_bytes
         if (
             self._orphan_staging_grace_seconds > 0.0
-            and self._max_orphan_blob_bytes >= _STAGING_AUTO_SCALE_THRESHOLD_BYTES
+            and self._max_orphan_blob_bytes >= DEFAULT_MAX_ORPHAN_BLOB_BYTES
         ):
-            return max(self._max_orphan_blob_bytes, DEFAULT_MAX_STAGING_BLOB_BYTES)
+            auto_limit = max(self._max_orphan_blob_bytes, DEFAULT_MAX_STAGING_BLOB_BYTES)
+            if self._max_world_bytes is not None:
+                return max(self._max_orphan_blob_bytes, min(auto_limit, self._max_world_bytes))
+            return auto_limit
         return self._max_orphan_blob_bytes
 
     def _backend_requires_presign_grace(self) -> bool:
@@ -1216,7 +1231,7 @@ class SnapshotStore:
             try:
                 probe = self._pack_backend.presign_get_url("0" * 32, expires_seconds=60)
             except Exception:
-                probe = None
+                return True
             self._backend_supports_presign_cache = probe is not None
         return self._backend_supports_presign_cache
 
@@ -1854,6 +1869,7 @@ class SnapshotStore:
             staged: dict[str, _StagedBlob] = {}
             staged_tmp_paths: list[Path] = []
             uncommitted_pack_ids: list[str] = []
+            unused_packs_to_delete: list[str] = []
             reserved_ref: list[int] = [0]
             ordered_hashes: list[str] = []
             dup_in_batch = 0
@@ -2100,8 +2116,6 @@ class SnapshotStore:
 
                     written_packs = await anyio.to_thread.run_sync(_write_new_packs)
 
-                unused_packs_to_delete: list[str] = []
-
                 def _commit_staged() -> BlobBatchUploadResponse:
                     now_ts = time.time()
                     moved_targets: list[Path] = []
@@ -2121,6 +2135,24 @@ class SnapshotStore:
                             self._check_orphan_quota(
                                 current_orphan, current_stale, new_orphan_bytes
                             )
+
+                            def _maybe_refresh_orphan_once(target_digest: str) -> None:
+                                _, existing_ref_count = existing[target_digest]
+                                if (
+                                    existing_ref_count == 0
+                                    and current_orphan <= self._max_orphan_blob_bytes
+                                    and current_stale < self._max_orphan_blob_bytes
+                                ):
+                                    cur = conn.execute(
+                                        "INSERT OR IGNORE INTO orphan_refreshes (hash) VALUES (?)",
+                                        (target_digest,),
+                                    )
+                                    if cur.rowcount == 1:
+                                        conn.execute(
+                                            "UPDATE blobs SET created_at = ? "
+                                            "WHERE hash = ? AND ref_count = 0",
+                                            (now_ts, target_digest),
+                                        )
 
                             stored_count = 0
                             dedup_count = dup_in_batch
@@ -2142,10 +2174,7 @@ class SnapshotStore:
                                         dedup_count += 1
                                         continue
                                     if digest in existing:
-                                        conn.execute(
-                                            "UPDATE blobs SET created_at = ? WHERE hash = ?",
-                                            (now_ts, digest),
-                                        )
+                                        _maybe_refresh_orphan_once(digest)
                                         dedup_count += 1
                                         continue
                                     located = packed_lookup.get(digest)
@@ -2224,17 +2253,13 @@ class SnapshotStore:
                                         moved_targets.append(final_target)
 
                                     if digest in existing:
-                                        conn.execute(
-                                            "UPDATE blobs SET created_at = ? WHERE hash = ?",
-                                            (now_ts, digest),
-                                        )
+                                        _maybe_refresh_orphan_once(digest)
                                         dedup_count += 1
                                     else:
                                         conn.execute(
                                             "INSERT INTO blobs (hash, size_bytes, ref_count, "
                                             "created_at) VALUES (?, ?, 0, ?) "
-                                            "ON CONFLICT(hash) DO UPDATE "
-                                            "SET created_at = excluded.created_at",
+                                            "ON CONFLICT(hash) DO NOTHING",
                                             (digest, entry.size_bytes, now_ts),
                                         )
                                         stored_count += 1
@@ -2268,15 +2293,6 @@ class SnapshotStore:
                 else:
                     result = await anyio.to_thread.run_sync(_commit_staged)
 
-                if unused_packs_to_delete and self._pack_backend is not None:
-                    pb = self._pack_backend
-
-                    def _drop_unused(ids: list[str] = unused_packs_to_delete) -> None:
-                        for pid in ids:
-                            with contextlib.suppress(Exception):
-                                pb.delete_pack(pid)
-
-                    await anyio.to_thread.run_sync(_drop_unused)
                 return result
             finally:
                 with anyio.CancelScope(shield=True):
@@ -2294,11 +2310,13 @@ class SnapshotStore:
                                 unlink_quietly(path)
 
                         await anyio.to_thread.run_sync(_cleanup_leftovers)
-                    if uncommitted_pack_ids and self._pack_backend is not None:
-                        orphan_pids = list(uncommitted_pack_ids)
+                    packs_to_drop = list(
+                        dict.fromkeys([*uncommitted_pack_ids, *unused_packs_to_delete])
+                    )
+                    if packs_to_drop and self._pack_backend is not None:
                         pb_cleanup = self._pack_backend
 
-                        def _cleanup_packs(pids: list[str] = orphan_pids) -> None:
+                        def _cleanup_packs(pids: list[str] = packs_to_drop) -> None:
                             for pid in pids:
                                 with contextlib.suppress(Exception):
                                     pb_cleanup.delete_pack(pid)
@@ -2850,6 +2868,7 @@ class SnapshotStore:
             max_mca_bytes = min(DEFAULT_MAX_MCA_BYTES, self._max_file_assembly_bytes)
             max_nbt_bytes = min(_MAX_RAW_NBT_BYTES, self._max_blob_bytes)
             next_sector = 2
+            total_codec1_raw_bytes = 0
             seen_slots: set[int] = set()
             for chunk in sorted(spec.chunks, key=lambda c: c.slot_idx):
                 if not (0 <= chunk.slot_idx < SLOT_COUNT):
@@ -2901,10 +2920,21 @@ class SnapshotStore:
                             f"External chunk slot {chunk.slot_idx} in {norm_path!r} "
                             "cannot use codec=1."
                         )
+                    if chunk.payload_size <= 0:
+                        raise SnapshotValidationError(
+                            f"anvil_mca codec=1 chunk slot {chunk.slot_idx} payload_size "
+                            f"({chunk.payload_size}) must be > 0 in {norm_path!r}."
+                        )
                     if not (0 < chunk.raw_size <= max_nbt_bytes):
                         raise SnapshotValidationError(
                             f"anvil_mca codec=1 chunk slot {chunk.slot_idx} raw_size "
                             f"({chunk.raw_size}) must be in 1..{max_nbt_bytes} in {norm_path!r}."
+                        )
+                    total_codec1_raw_bytes += chunk.raw_size
+                    if total_codec1_raw_bytes > max_mca_bytes:
+                        raise SnapshotValidationError(
+                            f"anvil_mca aggregate codec=1 raw_size ({total_codec1_raw_bytes} B) "
+                            f"exceeds maximum ({max_mca_bytes} B) in {norm_path!r}."
                         )
                     if c_hash == EMPTY_BLAKE3:
                         raise SnapshotValidationError(
@@ -3332,6 +3362,10 @@ class SnapshotStore:
             conn.executemany(
                 "UPDATE blobs SET ref_count = ref_count + ? WHERE hash = ?",
                 [(count, digest) for digest, count in new_blob_refs.items()],
+            )
+            conn.executemany(
+                "DELETE FROM orphan_refreshes WHERE hash = ?",
+                [(digest,) for digest in new_blob_refs],
             )
 
     def _cache_put(self, detail: SnapshotDetailResponse, etag: str) -> None:
@@ -4088,6 +4122,14 @@ class SnapshotStore:
             _validate_int_bound(rev, name="rev", minimum=1)
         _validate_int_bound(chunk_size, name="chunk_size", minimum=1024)
 
+        if self._manifest_zstd_semaphore.locked():
+            raise ManifestStreamBusyError(
+                "Too many concurrent manifest.zst streams in progress; please retry."
+            )
+        await self._manifest_zstd_semaphore.acquire()
+
+        pinned_holder: list[int | None] = [None]
+
         def _pin_and_load_summary() -> tuple[int, SnapshotSummary]:
             with self._write_lock:
                 conn = self._ensure_open_locked()
@@ -4105,10 +4147,11 @@ class SnapshotStore:
                     raise SnapshotNotFoundError(f"Snapshot rev {target_rev} not found.")
                 with self._pin_lock:
                     self._pinned_revs[target_rev] = self._pinned_revs.get(target_rev, 0) + 1
+                    pinned_holder[0] = target_rev
                 return target_rev, self._row_to_summary(row)
 
-        pinned_rev, summary = await anyio.to_thread.run_sync(_pin_and_load_summary)
         try:
+            pinned_rev, summary = await anyio.to_thread.run_sync(_pin_and_load_summary)
             zstd = _import_zstandard()
             compressor = zstd.ZstdCompressor(level=zstd_level).compressobj()
 
@@ -4171,7 +4214,11 @@ class SnapshotStore:
             for pos in range(0, len(tail), chunk_size):
                 yield tail[pos : pos + chunk_size]
         finally:
-            self._unpin_rev(pinned_rev)
+            with anyio.CancelScope(shield=True):
+                if pinned_holder[0] is not None:
+                    self._unpin_rev(pinned_holder[0])
+                    pinned_holder[0] = None
+                self._manifest_zstd_semaphore.release()
 
     async def list_snapshots(
         self,
@@ -5226,8 +5273,11 @@ class SnapshotStore:
         spec: SnapshotFileSpec,
         *,
         piece_size: int = _STREAM_IO_CHUNK_SIZE,
+        deadline: float | None = None,
     ) -> tuple[int, Iterator[bytes]]:
         """Return ``(exact_byte_size, streaming_chunk_iterator)`` without full-file buffering."""
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("Cold archive preparation exceeded max duration.")
         if spec.mode == "anvil_empty":
             return 0, iter(())
 
@@ -5397,6 +5447,9 @@ class SnapshotStore:
             timestamps = [0] * SLOT_COUNT
             # (slot, eff_comp_type, eff_payload_size, precomputed_zlib_or_none, sector_count)
             plan: deque[tuple[SnapshotChunkSpec, int, int, bytes | None, int]] = deque()
+            # Memoize codec=1 compression per (blob_hash, raw_size) within this .mca so duplicate
+            # blob_hash slots are not re-read, re-hashed, or re-compressed up to 1,024x!
+            codec1_memo: dict[tuple[str, int], tuple[int, bytes | None]] = {}
             precomputed_cache_bytes = 0
             next_sector = 2
             seen: set[int] = set()
@@ -5414,10 +5467,16 @@ class SnapshotStore:
                         f"Canonical NBT BLAKE3 mismatch at slot {target_slot.slot_idx} "
                         f"in {spec.path!r}."
                     )
-                # Outbound ZLIB compression only (bounded, zero server decompression!).
-                return zlib.compress(raw_nbt, level=6)
+                # Outbound ZLIB compression only (bounded, zero server decompression!);
+                # deterministically fall back to level 9 if level 6 exceeds inline 1 MiB cap.
+                compressed_out = zlib.compress(raw_nbt, level=6)
+                if len(compressed_out) > MAX_INLINE_PAYLOAD_BYTES:
+                    compressed_out = zlib.compress(raw_nbt, level=9)
+                return compressed_out
 
             for slot in ordered_slots:
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError("Cold archive preparation exceeded max duration.")
                 if not (0 <= slot.slot_idx < SLOT_COUNT) or slot.slot_idx in seen:
                     raise SnapshotValidationError(
                         f"Invalid or duplicate anvil_mca slot {slot.slot_idx} in {spec.path!r}."
@@ -5435,20 +5494,26 @@ class SnapshotStore:
                             f"External anvil_mca slot {slot.slot_idx} in {spec.path!r} "
                             "cannot use codec=1."
                         )
-                    compressed = _compress_canonical_nbt_slot(slot)
                     eff_comp_type = COMPRESSION_ZLIB
-                    eff_payload_size = len(compressed)
-                    if eff_payload_size > MAX_INLINE_PAYLOAD_BYTES:
-                        raise SnapshotValidationError(
-                            f"Compressed codec=1 slot {slot.slot_idx} ({eff_payload_size} B) "
-                            f"exceeds MAX_INLINE_PAYLOAD_BYTES in {spec.path!r}."
-                        )
-                    if (
-                        precomputed_cache_bytes + eff_payload_size
-                        <= _MAX_PRECOMPUTED_MCA_ZLIB_BYTES
-                    ):
-                        precomputed = compressed
-                        precomputed_cache_bytes += eff_payload_size
+                    memo_key = (slot.blob_hash, slot.raw_size)
+                    cached_entry = codec1_memo.get(memo_key)
+                    if cached_entry is not None:
+                        eff_payload_size, precomputed = cached_entry
+                    else:
+                        compressed = _compress_canonical_nbt_slot(slot)
+                        eff_payload_size = len(compressed)
+                        if eff_payload_size > MAX_INLINE_PAYLOAD_BYTES:
+                            raise SnapshotValidationError(
+                                f"Compressed codec=1 slot {slot.slot_idx} ({eff_payload_size} B) "
+                                f"exceeds MAX_INLINE_PAYLOAD_BYTES in {spec.path!r}."
+                            )
+                        if (
+                            precomputed_cache_bytes + eff_payload_size
+                            <= _MAX_PRECOMPUTED_MCA_ZLIB_BYTES
+                        ):
+                            precomputed = compressed
+                            precomputed_cache_bytes += eff_payload_size
+                        codec1_memo[memo_key] = (eff_payload_size, precomputed)
                 else:
                     if not (0 <= slot.payload_size <= MAX_INLINE_PAYLOAD_BYTES):
                         raise SnapshotValidationError(
@@ -5477,6 +5542,7 @@ class SnapshotStore:
                 plan.append((slot, eff_comp_type, eff_payload_size, precomputed, sector_count))
                 next_sector = end_sector
 
+            codec1_memo.clear()
             compacted_size = next_sector * SECTOR_BYTES
             header_buf = bytearray(HEADER_BYTES)
             _MCA_HEADER_UINT32_STRUCT.pack_into(header_buf, 0, *locations)
@@ -5485,7 +5551,11 @@ class SnapshotStore:
 
             def _mca_iter() -> Iterator[bytes]:
                 yield header_bytes
+                recompute_lru: OrderedDict[tuple[str, int], bytes] = OrderedDict()
+                recompute_lru_bytes = 0
                 while plan:
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise TimeoutError("Cold archive preparation exceeded max duration.")
                     slot, eff_comp_type, eff_payload_size, precomputed, sector_count = (
                         plan.popleft()
                     )
@@ -5498,13 +5568,29 @@ class SnapshotStore:
                         payload = precomputed
                         precomputed = None
                     elif slot.codec == BLOB_CODEC_CANONICAL_NBT:
-                        payload = _compress_canonical_nbt_slot(slot)
-                        if len(payload) != eff_payload_size:
-                            raise BlobHashMismatchError(
-                                f"Recomputed codec=1 size mismatch at slot {slot.slot_idx} "
-                                f"in {spec.path!r}: expected {eff_payload_size}, "
-                                f"got {len(payload)}."
-                            )
+                        lru_key = (slot.blob_hash, slot.raw_size)
+                        cached_recomp = recompute_lru.get(lru_key)
+                        if cached_recomp is not None:
+                            recompute_lru.move_to_end(lru_key)
+                            payload = cached_recomp
+                        else:
+                            payload = _compress_canonical_nbt_slot(slot)
+                            if len(payload) != eff_payload_size:
+                                raise BlobHashMismatchError(
+                                    f"Recomputed codec=1 size mismatch at slot {slot.slot_idx} "
+                                    f"in {spec.path!r}: expected {eff_payload_size}, "
+                                    f"got {len(payload)}."
+                                )
+                            if eff_payload_size <= _MAX_PRECOMPUTED_MCA_ZLIB_BYTES:
+                                while (
+                                    recompute_lru
+                                    and recompute_lru_bytes + eff_payload_size
+                                    > _MAX_PRECOMPUTED_MCA_ZLIB_BYTES
+                                ):
+                                    _, evicted = recompute_lru.popitem(last=False)
+                                    recompute_lru_bytes -= len(evicted)
+                                recompute_lru[lru_key] = payload
+                                recompute_lru_bytes += eff_payload_size
                     else:
                         payload = self._read_blob_bytes_sync(slot.blob_hash)
                         if len(payload) != eff_payload_size:
@@ -5538,7 +5624,11 @@ class SnapshotStore:
 
         raise SnapshotValidationError(f"Unsupported snapshot file mode: {spec.mode!r}.")
 
-    def _pin_and_load_snapshot_sync(self, rev: int | None) -> tuple[int, SnapshotDetailResponse]:
+    def _pin_and_load_snapshot_sync(
+        self,
+        rev: int | None,
+        pinned_holder: list[int | None] | None = None,
+    ) -> tuple[int, SnapshotDetailResponse]:
         """Atomically verify ``rev`` exists and acquire a pin under ``_write_lock``."""
         with self._write_lock:
             conn = self._ensure_open_locked()
@@ -5556,6 +5646,8 @@ class SnapshotStore:
                 raise SnapshotNotFoundError(f"Snapshot rev {target_rev} not found.")
             with self._pin_lock:
                 self._pinned_revs[target_rev] = self._pinned_revs.get(target_rev, 0) + 1
+                if pinned_holder is not None:
+                    pinned_holder[0] = target_rev
             try:
                 summary = self._row_to_summary(row)
                 tree = self._load_tree_locked(conn, target_rev)
@@ -5565,6 +5657,8 @@ class SnapshotStore:
                 )
             except BaseException:
                 self._unpin_rev(target_rev)
+                if pinned_holder is not None:
+                    pinned_holder[0] = None
                 raise
             return target_rev, detail
 
@@ -5594,8 +5688,11 @@ class SnapshotStore:
         if rev is not None:
             _validate_int_bound(rev, name="rev", minimum=1)
 
-        pinned_rev, detail = await anyio.to_thread.run_sync(self._pin_and_load_snapshot_sync, rev)
+        pinned_holder: list[int | None] = [None]
         try:
+            pinned_rev, detail = await anyio.to_thread.run_sync(
+                self._pin_and_load_snapshot_sync, rev, pinned_holder
+            )
 
             def _apply() -> MaterializeResult:
                 with self._write_lock:
@@ -5761,7 +5858,9 @@ class SnapshotStore:
 
             return await anyio.to_thread.run_sync(_apply)
         finally:
-            self._unpin_rev(pinned_rev)
+            if pinned_holder[0] is not None:
+                self._unpin_rev(pinned_holder[0])
+                pinned_holder[0] = None
 
     async def stream_cold_archive(
         self,
@@ -5829,18 +5928,18 @@ class SnapshotStore:
         else:
             await self._cold_archive_semaphore.acquire()
 
-        pinned_rev: int | None = None
+        pinned_holder: list[int | None] = [None]
         try:
             zstd = _import_zstandard()
             step_timeout = _remaining_timeout()
             if step_timeout is not None:
                 with anyio.fail_after(step_timeout):
-                    pinned_rev, detail = await anyio.to_thread.run_sync(
-                        self._pin_and_load_snapshot_sync, rev
+                    _, detail = await anyio.to_thread.run_sync(
+                        self._pin_and_load_snapshot_sync, rev, pinned_holder
                     )
             else:
-                pinned_rev, detail = await anyio.to_thread.run_sync(
-                    self._pin_and_load_snapshot_sync, rev
+                _, detail = await anyio.to_thread.run_sync(
+                    self._pin_and_load_snapshot_sync, rev, pinned_holder
                 )
 
             active_policy = self._policy
@@ -5861,6 +5960,7 @@ class SnapshotStore:
                         self._prepare_spec_chunk_stream_sync,
                         spec,
                         piece_size=io_piece_size,
+                        deadline=deadline,
                     )
                 )
                 try:
@@ -5954,8 +6054,9 @@ class SnapshotStore:
                 yield final_bytes[pos : pos + chunk_size]
                 _check_resume_timeouts()
         finally:
-            if pinned_rev is not None:
-                self._unpin_rev(pinned_rev)
+            if pinned_holder[0] is not None:
+                self._unpin_rev(pinned_holder[0])
+                pinned_holder[0] = None
             self._cold_archive_semaphore.release()
 
     async def get_stats(self) -> SnapshotStats:
@@ -6029,6 +6130,7 @@ __all__ = [
     "DEFAULT_MAX_BATCH_WIRE_BYTES",
     "DEFAULT_MAX_BLOB_BYTES",
     "DEFAULT_MAX_CACHED_SNAPSHOT_CHUNKS",
+    "DEFAULT_MAX_CONCURRENT_MANIFEST_ZSTD",
     "DEFAULT_MAX_ORPHAN_BLOB_BYTES",
     "DEFAULT_MAX_STAGING_BLOB_BYTES",
     "DEFAULT_ORPHAN_STAGING_GRACE_SECONDS",
@@ -6038,6 +6140,7 @@ __all__ = [
     "DEFAULT_ZSTD_LEVEL",
     "GcResult",
     "InvalidBlobHashError",
+    "ManifestStreamBusyError",
     "MaterializeResult",
     "MissingBlobsError",
     "PackCompactResult",

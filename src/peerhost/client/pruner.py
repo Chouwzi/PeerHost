@@ -357,7 +357,12 @@ def _read_file_nofollow_with_stat(
 ) -> tuple[bytes, _FileStatFingerprint]:
     """Read a regular non-symlink file via ``O_NOFOLLOW`` and return ``(data, stat_fp)``."""
     _assert_not_symlink(path, label=label)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(os.fspath(path), flags)
     except OSError as exc:
@@ -551,13 +556,14 @@ def _probe_session_lock(
         import fcntl
 
         nofollow = getattr(os, "O_NOFOLLOW", 0)
+        nonblock = getattr(os, "O_NONBLOCK", 0)
         read_only = False
         try:
-            fd = os.open(os.fspath(lock_path), os.O_RDWR | nofollow)
+            fd = os.open(os.fspath(lock_path), os.O_RDWR | nofollow | nonblock)
         except PermissionError:
             read_only = True
             try:
-                fd = os.open(os.fspath(lock_path), os.O_RDONLY | nofollow)
+                fd = os.open(os.fspath(lock_path), os.O_RDONLY | nofollow | nonblock)
             except OSError as exc:
                 raise PrunerSafetyError(
                     f"Unable to probe session.lock at {lock_path}: {exc}"
@@ -915,11 +921,21 @@ def _load_dimension_metadata(
     spawn_protect_radius: int,
 ) -> tuple[tuple[int, int] | None, set[tuple[int, int]]]:
     """Load spawn chunk and forced chunks for ``dim``, rejecting symlinks and corrupt metadata."""
-    # Always verify level.dat candidates are not symlinks.
+    # Always verify level.dat candidates are not symlinks or special files (e.g. FIFOs).
     level_dat_path: Path | None = None
     for cand in dim.level_dat_candidates:
         _assert_not_symlink(cand, label="level.dat")
-        if level_dat_path is None and cand.exists():
+        try:
+            st_cand = cand.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PrunerSafetyError(
+                f"Fail-closed abort: unable to inspect level.dat at {cand}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(st_cand.st_mode):
+            raise PrunerSafetyError(f"Refusing non-regular level.dat: {cand}")
+        if level_dat_path is None:
             level_dat_path = cand
 
     spawn_chunk: tuple[int, int] | None = None
@@ -952,7 +968,17 @@ def _load_dimension_metadata(
         for folder in search_dirs:
             chunks_dat = folder / "chunks.dat"
             _assert_not_symlink(chunks_dat, label="chunks.dat")
-            if chunks_dat.exists():
+            try:
+                st_cd: os.stat_result | None = chunks_dat.lstat()
+            except FileNotFoundError:
+                st_cd = None
+            except OSError as exc:
+                raise PrunerSafetyError(
+                    f"Fail-closed abort: unable to inspect chunks.dat at {chunks_dat}: {exc}"
+                ) from exc
+            if st_cd is not None:
+                if not stat.S_ISREG(st_cd.st_mode):
+                    raise PrunerSafetyError(f"Refusing non-regular chunks.dat: {chunks_dat}")
                 resolved_cd = chunks_dat.resolve()
                 if resolved_cd not in seen_data_files:
                     seen_data_files.add(resolved_cd)
@@ -968,7 +994,20 @@ def _load_dimension_metadata(
 
             tickets_dat = folder / "chunk_tickets.dat"
             _assert_not_symlink(tickets_dat, label="chunk_tickets.dat")
-            if tickets_dat.exists():
+            try:
+                st_td: os.stat_result | None = tickets_dat.lstat()
+            except FileNotFoundError:
+                st_td = None
+            except OSError as exc:
+                raise PrunerSafetyError(
+                    f"Fail-closed abort: unable to inspect chunk_tickets.dat at "
+                    f"{tickets_dat}: {exc}"
+                ) from exc
+            if st_td is not None:
+                if not stat.S_ISREG(st_td.st_mode):
+                    raise PrunerSafetyError(
+                        f"Refusing non-regular chunk_tickets.dat: {tickets_dat}"
+                    )
                 resolved_td = tickets_dat.resolve()
                 if resolved_td not in seen_data_files:
                     seen_data_files.add(resolved_td)
@@ -1145,37 +1184,6 @@ def _plan_aux_from_meta(
         )
 
     return _PlannedMcaMutation(meta.path, "keep", frozenset(), meta.stat_fp), raw_size, raw_size
-
-
-def _plan_aux_mca(
-    aux_path: Path,
-    deleted_slot_indices: frozenset[int],
-) -> tuple[_PlannedMcaMutation, int, int, bool]:
-    """Plan lockstep deletion/compaction for a sibling ``entities/`` or ``poi/`` ``.mca`` file.
-
-    Returns ``(mutation, bytes_before, bytes_after, is_corrupt)``.
-    """
-    try:
-        raw, stat_fp = _read_file_nofollow_with_stat(
-            aux_path, max_bytes=DEFAULT_MAX_MCA_BYTES, label="aux .mca file"
-        )
-        split_res = split_mca_chunks(raw)
-    except (AnvilFormatError, _FileTooLargeError, OSError) as exc:
-        logger.warning("Skipping corrupt auxiliary .mca %s (fail-closed): %s", aux_path, exc)
-        try:
-            size = aux_path.lstat().st_size
-        except OSError:
-            size = 0
-        return _PlannedMcaMutation(aux_path, "keep", frozenset()), size, size, True
-
-    meta = _AuxRegionMeta(
-        path=aux_path,
-        raw_size=split_res.raw_size,
-        slot_sectors=_slot_sectors_from_split(split_res),
-        stat_fp=stat_fp,
-    )
-    mut, before, after = _plan_aux_from_meta(meta, deleted_slot_indices)
-    return mut, before, after, False
 
 
 # ---------------------------------------------------------------------------
@@ -1519,9 +1527,14 @@ def _apply_mca_mutation(mutation: _PlannedMcaMutation) -> None:
         )
         return
 
-    raw, current_stat = _read_file_nofollow_with_stat(
-        mutation.path, max_bytes=DEFAULT_MAX_MCA_BYTES, label=".mca file"
-    )
+    try:
+        raw, current_stat = _read_file_nofollow_with_stat(
+            mutation.path, max_bytes=DEFAULT_MAX_MCA_BYTES, label=".mca file"
+        )
+    except FileNotFoundError as exc:
+        raise PrunerSafetyError(
+            f"Refusing to compact .mca file removed concurrently since scan: {mutation.path}"
+        ) from exc
     if mutation.expected_stat is not None and current_stat != mutation.expected_stat:
         raise PrunerSafetyError(
             f"Refusing to compact .mca file modified concurrently since scan: {mutation.path}"

@@ -286,7 +286,7 @@ npm run check  # tsc --noEmit && vite build && node scripts/verify-design.mjs
 
 Mặc định, `./setup.sh` đặt `PEERHOST_PACK_BACKEND=local` và `PEERHOST_AUTO_GC_INTERVAL_SECONDS=300` — không cần tạo tài khoản cloud bên ngoài, vẫn tự đóng gói blob vào file `.phpack` (`16 MiB`) và tự động dọn rác / nén gọn pack phân mảnh.
 
-- **Tùy chọn đẩy lưu trữ sang S3 / Cloudflare R2 / Backblaze B2 / Garage:** Để giảm tải ổ cứng VPS nhỏ, đặt `PEERHOST_PACK_BACKEND=s3` và điền `PEERHOST_PACK_S3_ENDPOINT`, `PEERHOST_PACK_S3_BUCKET`, `PEERHOST_PACK_S3_REGION`, `PEERHOST_PACK_S3_ACCESS_KEY_ID`, `PEERHOST_PACK_S3_SECRET_ACCESS_KEY` trong `.env` (giữ `PEERHOST_PACK_S3_ALLOW_INSECURE_HTTP=false`). Máy Standby sẽ tải trực tiếp từng đoạn byte bằng HTTPS `Range` GET đã ký mà không bao giờ gửi khóa PeerHost sang S3.
+- **Tùy chọn đẩy lưu trữ sang S3 / Cloudflare R2 / Backblaze B2 / Garage:** Để giảm tải ổ cứng VPS nhỏ, đặt `PEERHOST_PACK_BACKEND=s3` và điền `PEERHOST_PACK_S3_ENDPOINT`, `PEERHOST_PACK_S3_BUCKET`, `PEERHOST_PACK_S3_REGION`, `PEERHOST_PACK_S3_ACCESS_KEY_ID`, `PEERHOST_PACK_S3_SECRET_ACCESS_KEY` trong `.env` (hoặc `deploy/.env` khi dùng `./setup.sh`; giữ `PEERHOST_PACK_S3_ALLOW_INSECURE_HTTP=false`). Máy Standby sẽ tải trực tiếp từng đoạn byte bằng HTTPS `Range` GET đã ký mà không bao giờ gửi khóa PeerHost sang S3.
 - **Công cụ tỉa chunk an toàn Offline (`peerhost-client prune-world`):** Tắt server Minecraft trước khi chạy. Lệnh mặc định chạy thử chỉ đọc (`--dry-run`), tự chặn nếu còn `session.lock` hoặc tiến trình Java đang mở map, bảo vệ vùng spawn, `/forceload`, vành đệm 1 chunk xuyên vùng, chunk `InhabitedTime < 0` (`MC-304719`), chunk ngoài `.mcc`, và tự dừng trước khi sửa đĩa nếu tỷ lệ xóa vượt `90%` (`--max-delete-ratio`):
 
 ```bash

@@ -2405,3 +2405,391 @@ class TestScalingAppWsAndStateMachine:
 
         sse_hold.set()
         await app.stop_sse_listener()
+
+
+class TestFinalAuditFixWaveClient:
+    async def test_presigned_ssrf_blocks_imds_with_allow_insecure_http_and_invalid_idna(
+        self,
+    ) -> None:
+        # 1. IMDS / link-local MUST be blocked EVEN when allow_insecure_http=True!
+        for imds_url in (
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/pack.phpack",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        ):
+            with pytest.raises(ForbiddenError):
+                api_mod._validate_presigned_url_sync(
+                    imds_url,
+                    allow_insecure_http=True,
+                    dns_resolver=None,
+                    has_custom_transport=True,
+                )
+
+        # DNS resolving to 169.254.169.254 MUST also be blocked when allow_insecure_http=True!
+        with pytest.raises(ForbiddenError):
+            api_mod._validate_presigned_url_sync(
+                "http://metadata.internal/pack.phpack",
+                allow_insecure_http=True,
+                dns_resolver=lambda _h, _p: ["169.254.169.254"],
+                has_custom_transport=False,
+            )
+
+        # Loopback and LAN private IPs remain allowed when allow_insecure_http=True.
+        loop_target = api_mod._validate_presigned_url_sync(
+            "http://127.0.0.1:9000/bucket/pack.phpack",
+            allow_insecure_http=True,
+            dns_resolver=None,
+            has_custom_transport=True,
+        )
+        assert loop_target.pinned_ip == "127.0.0.1"
+        lan_target = api_mod._validate_presigned_url_sync(
+            "http://192.168.1.50:9000/bucket/pack.phpack",
+            allow_insecure_http=True,
+            dns_resolver=None,
+            has_custom_transport=True,
+        )
+        assert lan_target.pinned_ip == "192.168.1.50"
+
+        # 2. Invalid IDNA label (>63 chars) must not leak uncaught UnicodeError.
+        bad_idna_url = f"https://{'a' * 70}.example.com/bucket/pack.phpack"
+        with pytest.raises((ValueError, api_mod.NetworkError, ForbiddenError)):
+            api_mod._validate_presigned_url_sync(
+                bad_idna_url,
+                allow_insecure_http=False,
+                dns_resolver=None,
+                has_custom_transport=False,
+            )
+
+    async def test_presigned_dns_pinning_prevents_rebinding_and_rejects_cookies(self) -> None:
+        # 1. DNS rebinding: resolver returns public IP on 1st call, 127.0.0.1 on 2nd call.
+        # Validation MUST pin the 1st lookup IP into connect_url + Host + sni_hostname!
+        lookups = {"count": 0}
+
+        def _rebinding_resolver(host: str, port: int) -> list[str]:
+            lookups["count"] += 1
+            if lookups["count"] == 1:
+                return ["93.184.216.34"]
+            return ["127.0.0.1"]
+
+        target = api_mod._validate_presigned_url_sync(
+            "https://acct.r2.example.com/world/p.phpack?X-Amz-Signature=deadbeef",
+            allow_insecure_http=False,
+            dns_resolver=_rebinding_resolver,
+            has_custom_transport=False,
+        )
+        assert lookups["count"] == 1
+        assert target.pinned_ip == "93.184.216.34"
+        assert target.connect_url == "https://93.184.216.34/world/p.phpack?X-Amz-Signature=deadbeef"
+        assert target.host_header == "acct.r2.example.com"
+        assert target.sni_hostname == "acct.r2.example.com"
+
+        req_url, req_hdrs, req_ext = api_mod._build_presigned_request_params(
+            target,
+            start=10,
+            end=19,
+            pin_ip=True,
+        )
+        assert req_url == "https://93.184.216.34/world/p.phpack?X-Amz-Signature=deadbeef"
+        assert req_hdrs["Host"] == "acct.r2.example.com"
+        assert req_hdrs["Range"] == "bytes=10-19"
+        assert req_ext == {"sni_hostname": "acct.r2.example.com"}
+
+        # 2. Set-Cookie on presigned origin must NEVER be stored or echoed on subsequent calls.
+        seen_cookie_headers: list[str | None] = []
+        payload = b"0123456789"
+        h = blake3_bytes(payload)
+
+        def _cookie_handler(request: httpx.Request) -> httpx.Response:
+            seen_cookie_headers.append(request.headers.get("cookie"))
+            return httpx.Response(
+                206,
+                headers={
+                    "Set-Cookie": "session=evil-tracker; Path=/",
+                    "Content-Range": "bytes 0-9/10",
+                },
+                content=payload,
+            )
+
+        async with HttpxCoordinatorAdapter(
+            "https://coord.example.com",
+            presigned_transport=httpx.MockTransport(_cookie_handler),
+            presigned_dns_resolver=lambda _h, _p: ["93.184.216.34"],
+        ) as adapter:
+            got1 = await adapter.download_presigned_range(
+                "https://acct.r2.example.com/world/p.phpack",
+                0,
+                9,
+                expected_hash=h,
+                flags=BLOB_FLAG_RAW,
+                raw_len=10,
+            )
+            assert got1 == payload
+            assert adapter._presigned_client is not None
+            assert len(adapter._presigned_client.cookies.jar) == 0
+            got2 = await adapter.download_presigned_range(
+                "https://acct.r2.example.com/world/p.phpack",
+                0,
+                9,
+                expected_hash=h,
+                flags=BLOB_FLAG_RAW,
+                raw_len=10,
+            )
+            assert got2 == payload
+            assert seen_cookie_headers == [None, None]
+            assert len(adapter._presigned_client.cookies.jar) == 0
+
+    async def test_codec1_zlib_level9_fallback_in_wave_and_large_mca_sync(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from peerhost.shared.anvil import MAX_INLINE_PAYLOAD_BYTES
+
+        raw_nbt = b"\x0a\x00\x00" + (b"compressible-nbt-" * 300) + b"\x00"
+        raw_h = blake3_bytes(raw_nbt)
+        z9 = zlib.compress(raw_nbt, level=9)
+        assert len(z9) < MAX_INLINE_PAYLOAD_BYTES
+
+        # Simulate isal level-3 returning > MAX_INLINE_PAYLOAD_BYTES while stdlib level-9 fits!
+        monkeypatch.setattr(
+            sync_mod,
+            "encode_anvil_chunk_zlib",
+            lambda _data, level=6: b"x" * (MAX_INLINE_PAYLOAD_BYTES + 1),
+        )
+
+        # Case 1: Regular wave sync path (small .mca <= sync_ram_budget_bytes)
+        w1 = tmp_path / "wave_world"
+        w1.mkdir()
+        coord1 = FakeScalingCoordinator()
+        coord1.blobs[raw_h] = raw_nbt
+        spec1 = SnapshotFileSpec(
+            path="region/r.0.0.mca",
+            mode="anvil_mca",
+            size_bytes=16_384,
+            blake3_hex=blake3_bytes(b"wave"),
+            chunks=[
+                SnapshotChunkSpec(
+                    slot_idx=0,
+                    compression_type=COMPRESSION_ZLIB,
+                    timestamp_sec=100,
+                    payload_size=len(z9),
+                    blob_hash=raw_h,
+                    codec=BLOB_CODEC_CANONICAL_NBT,
+                    raw_size=len(raw_nbt),
+                )
+            ],
+        )
+        detail1 = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=16_384),
+            files=[spec1],
+        )
+        eng1 = SyncEngine(coord1, w1, retry_base_delay_seconds=0.0)
+        rep1 = await eng1.sync_from_snapshot(detail1, cold_clone_fallback=False)
+        assert rep1.success is True
+        parsed1 = split_mca_chunks((w1 / "region" / "r.0.0.mca").read_bytes())
+        assert decode_anvil_chunk_nbt(
+            parsed1.occupied_slots[0].compression_type,
+            parsed1.blobs[parsed1.occupied_slots[0].blob_hash],
+        ) == raw_nbt
+
+        # Case 2: Large streaming _sync_large_mca_file path (budget < spec.size_bytes)
+        w2 = tmp_path / "large_world"
+        w2.mkdir()
+        coord2 = FakeScalingCoordinator()
+        coord2.blobs[raw_h] = raw_nbt
+        spec2 = SnapshotFileSpec(
+            path="region/r.0.0.mca",
+            mode="anvil_mca",
+            size_bytes=131_072,
+            blake3_hex=blake3_bytes(b"large"),
+            chunks=[
+                SnapshotChunkSpec(
+                    slot_idx=0,
+                    compression_type=COMPRESSION_ZLIB,
+                    timestamp_sec=200,
+                    payload_size=len(z9),
+                    blob_hash=raw_h,
+                    codec=BLOB_CODEC_CANONICAL_NBT,
+                    raw_size=len(raw_nbt),
+                )
+            ],
+        )
+        detail2 = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=131_072),
+            files=[spec2],
+        )
+        eng2 = SyncEngine(
+            coord2,
+            w2,
+            retry_base_delay_seconds=0.0,
+            sync_ram_budget_bytes=64 * 1024,
+        )
+        rep2 = await eng2.sync_from_snapshot(detail2, cold_clone_fallback=False)
+        assert rep2.success is True
+        parsed2 = split_mca_chunks((w2 / "region" / "r.0.0.mca").read_bytes())
+        assert decode_anvil_chunk_nbt(
+            parsed2.occupied_slots[0].compression_type,
+            parsed2.blobs[parsed2.occupied_slots[0].blob_hash],
+        ) == raw_nbt
+
+    async def test_sync_cache_invalidation_tar_overhead_and_commit_close_on_oserror(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from peerhost.shared.policy import DEFAULT_SYNC_POLICY
+
+        # 1. invalidate_snapshot_cache clears _snapshot_meta_cache.
+        w = tmp_path / "world"
+        w.mkdir()
+        coord = FakeScalingCoordinator()
+        d = b"hello-cache"
+        h = blake3_bytes(d)
+        coord.blobs[h] = d
+        spec = SnapshotFileSpec(
+            path="level.dat", mode="whole", size_bytes=len(d), blake3_hex=h, blob_hash=h
+        )
+        detail = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=len(d)),
+            files=[spec],
+        )
+        eng = SyncEngine(coord, w, retry_base_delay_seconds=0.0)
+        assert (await eng.sync_from_snapshot(detail, cold_clone_fallback=False)).success is True
+        assert eng.get_snapshot_meta("level.dat") is not None
+        eng.invalidate_snapshot_cache()
+        assert eng.get_snapshot_meta("level.dat") is None
+
+        # 2. Cold-clone pre-download cap accounts for POSIX tar overhead (len(specs)*1024 + 1024).
+        w_cc = tmp_path / "cold"
+        w_cc.mkdir()
+        coord_cc = FakeScalingCoordinator()
+        coord_cc.blobs[h] = d
+        eng_cc = SyncEngine(
+            coord_cc,
+            w_cc,
+            retry_base_delay_seconds=0.0,
+            # File is 11 bytes, tar overhead for 1 file is 2048 -> estimated_total = 2059 > 500!
+            max_cold_archive_bytes=500,
+        )
+        cold_res = await eng_cc._sync_via_cold_archive(
+            coord_cc,
+            DEFAULT_SYNC_POLICY,
+            rev=1,
+            cache_dir=None,
+            token=None,
+            phase_name="Sync",
+            snapshot_detail=detail,
+        )
+        assert cold_res is None
+
+        # 3. _commit_large closes final_out even when os.fsync raises OSError (ENOSPC).
+        w_err = tmp_path / "err_world"
+        w_err.mkdir()
+        big = b"Z" * (128 * 1024)
+        fsplit = split_fixed_blocks(big, block_size=FIXED_64K_BLOCK_BYTES)
+        coord_err = FakeScalingCoordinator()
+        for bh, blk in fsplit.blobs.items():
+            coord_err.blobs[bh] = blk
+        big_spec = SnapshotFileSpec(
+            path="data/big.bin",
+            mode="fixed_64k",
+            size_bytes=len(big),
+            blake3_hex=blake3_bytes(big),
+            chunks=[
+                SnapshotChunkSpec(
+                    slot_idx=i,
+                    payload_size=len(fsplit.blobs[bh]),
+                    blob_hash=bh,
+                )
+                for i, bh in enumerate(fsplit.block_hashes)
+            ],
+        )
+        detail_err = SnapshotDetailResponse(
+            summary=_make_summary(rev=1, file_count=1, total_bytes=len(big)),
+            files=[big_spec],
+        )
+        opened_handles: list[Any] = []
+        orig_fdopen = os.fdopen
+
+        def _track_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+            fh = orig_fdopen(fd, *args, **kwargs)
+            opened_handles.append(fh)
+            return fh
+
+        def _fail_fsync(_fd: int) -> None:
+            raise OSError("simulated ENOSPC")
+
+        monkeypatch.setattr(sync_mod.os, "fdopen", _track_fdopen)
+        monkeypatch.setattr(sync_mod.os, "fsync", _fail_fsync)
+        eng_err = SyncEngine(
+            coord_err,
+            w_err,
+            retry_base_delay_seconds=0.0,
+            sync_ram_budget_bytes=64 * 1024,
+        )
+        rep_err = await eng_err.sync_from_snapshot(detail_err, cold_clone_fallback=False)
+        assert rep_err.success is False
+        assert len(opened_handles) >= 1
+        assert all(hnd.closed for hnd in opened_handles)
+
+    async def test_ws_control_and_client_app_clamp_local_world_mb_backward_clock_and_v2_clear(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.shared.protocol import MAX_PEER_DISK_MB
+
+        # 1. collect_local_metrics & WsControlClient.update_state clamp to MAX_PEER_DISK_MB.
+        m = collect_local_metrics(local_world_mb=MAX_PEER_DISK_MB + 50_000)
+        assert m.local_world_mb == MAX_PEER_DISK_MB
+
+        ws = WsControlClient("https://coord.example.com", "peer-1")
+        ws.update_state(local_world_mb=MAX_PEER_DISK_MB + 999)
+        assert ws._local_world_mb == MAX_PEER_DISK_MB
+
+        # Passing local_world_mb=None explicitly clears tracked value!
+        ws.update_state(local_world_mb=None)
+        assert ws._local_world_mb is None
+
+        # 2. Backward clock in _cached_local_world_mb must refresh instead of returning stale cache!
+        w_dir = tmp_path / "clock_world"
+        w_dir.mkdir()
+        (w_dir / "a.bin").write_bytes(b"0" * (2 * 1024 * 1024))
+        ws_mod._WORLD_SIZE_CACHE.clear()
+        now_box = [1000.0]
+        assert ws_mod._cached_local_world_mb(w_dir, ttl_seconds=60.0, clock=lambda: now_box[0]) == 2
+        (w_dir / "b.bin").write_bytes(b"1" * (2 * 1024 * 1024))
+        # Jump clock backward -> (now - cached[0]) < 0 -> MUST refresh to 4 MiB!
+        now_box[0] = 500.0
+        assert ws_mod._cached_local_world_mb(w_dir, ttl_seconds=60.0, clock=lambda: now_box[0]) == 4
+
+        # 3. ClientApp.sync_world clears local_world_mb on v2 fallback instead of keeping stale v3!
+        settings = ClientSettings(
+            server_url="https://coord.example.com",
+            host_id="peer-fallback",
+            base_dir=tmp_path / "app_base",
+            watch_dir=tmp_path / "app_base" / "world",
+            cache_dir=tmp_path / "app_base" / "cache",
+            runtime_dir=tmp_path / "app_base" / "runtime",
+            delta_sync_enabled=True,
+        )
+        (tmp_path / "app_base" / "world").mkdir(parents=True)
+        coord = FakeScalingCoordinator(files={"level.dat": b"v2-level"})
+        coord.get_snapshot_error = NotFoundError("no snapshots yet", status_code=404)
+        coord.delta_error = NotFoundError("no deltas", status_code=404)
+        app = ClientApp(
+            settings,
+            coordinator=coord,
+            tunnel_manager=_FakeTunnelManager(),  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        ws_app = WsControlClient(settings.server_url, settings.host_id)
+        ws_app.update_state(local_world_mb=4096)
+        app._ws_client = ws_app
+        # Simulate stale v3 state left on sync_engine before v2 fallback happens.
+        app._sync_engine._last_snapshot_rev = 5
+        app._sync_engine._last_snapshot_detail = SnapshotDetailResponse(
+            summary=_make_summary(rev=5, file_count=1, total_bytes=4096 * 1024 * 1024),
+            files=[],
+        )
+        rep = await app.sync_world()
+        assert rep.success is True
+        assert app._sync_engine.last_sync_used_v2_fallback is True
+        assert ws_app._local_world_mb is None
+

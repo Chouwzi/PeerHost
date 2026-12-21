@@ -1,5 +1,7 @@
 import type { IncomingSseEvent } from "../api/sse";
+import type { FilePolicyKind, SseEventName, StandbyMode } from "../api/types";
 import { sanitizeLogLine } from "./ansi";
+import type { I18nKey, Locale } from "./i18n";
 
 export function formatBytes(bytes: number | null | undefined, decimals = 1): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) return "-";
@@ -11,6 +13,17 @@ export function formatBytes(bytes: number | null | undefined, decimals = 1): str
   const val = abs / 1024 ** idx;
   const fixed = idx === 0 ? String(Math.round(val)) : val.toFixed(val >= 100 ? 0 : decimals);
   return `${sign}${fixed} ${units[idx]}`;
+}
+
+export function formatMb(mb: number | null | undefined): string {
+  if (mb === null || mb === undefined || !Number.isFinite(mb)) return "-";
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GiB`;
+  return `${Math.round(mb)} MiB`;
+}
+
+export function formatMbps(mbps: number | null | undefined): string {
+  if (mbps === null || mbps === undefined || !Number.isFinite(mbps)) return "-";
+  return `${mbps >= 100 ? mbps.toFixed(0) : mbps.toFixed(1)} Mbps`;
 }
 
 export function formatPercent(value: number | null | undefined, decimals = 1): string {
@@ -53,6 +66,11 @@ export function formatClock(iso: string | null | undefined): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+export function formatShortClock(iso: string | null | undefined): string {
+  const full = formatClock(iso);
+  return full.slice(0, 5);
+}
+
 export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return "-";
   const d = new Date(iso);
@@ -74,6 +92,64 @@ export function computeSavingsRatio(uploaded: number, rawEquiv: number): number 
   return Math.max(0, Math.min(1, 1 - uploaded / rawEquiv));
 }
 
+export function eventLabelKey(event: SseEventName | string): I18nKey | null {
+  switch (event) {
+    case "snapshot_committed":
+      return "evtSnapshotCommitted";
+    case "session_claimed":
+      return "evtSessionClaimed";
+    case "session_released":
+      return "evtSessionReleased";
+    case "session_expired":
+      return "evtSessionExpired";
+    case "peer_suspect":
+      return "evtPeerSuspect";
+    case "handoff_state":
+      return "evtHandoffState";
+    case "standby_ranked":
+      return "evtStandbyRanked";
+    case "audit_event":
+      return "evtAuditEvent";
+    case "resync_required":
+      return "evtResyncRequired";
+    case "console_line":
+      return "evtConsoleLine";
+    default:
+      return null;
+  }
+}
+
+export function standbyModeKey(mode: StandbyMode | string): I18nKey | null {
+  if (mode === "hot_paper") return "modeHotPaper";
+  if (mode === "warm") return "modeWarm";
+  if (mode === "off") return "modeOff";
+  return null;
+}
+
+export function policyLabelKey(policy: FilePolicyKind | string): I18nKey | null {
+  if (policy === "mutable") return "policyMutable";
+  if (policy === "readonly") return "policyReadonly";
+  if (policy === "restricted") return "policyRestricted";
+  if (policy === "ignored") return "policyIgnored";
+  return null;
+}
+
+export function snapshotKindKey(kind: string): I18nKey | null {
+  if (kind === "auto") return "kindAuto";
+  if (kind === "manual") return "kindManual";
+  if (kind === "handoff") return "kindHandoff";
+  if (kind === "rollback") return "kindRollback";
+  if (kind === "admin") return "kindAdmin";
+  return null;
+}
+
+export function auditResultKey(result: string): I18nKey | null {
+  if (result === "ok") return "resultOk";
+  if (result === "denied") return "resultDenied";
+  if (result === "error") return "resultError";
+  return null;
+}
+
 /** Allow ONLY explicit `http:` or `https:` URLs to prevent `javascript:` / `data:` injection. */
 export function safeExternalUrl(raw: string | null | undefined): string | null {
   if (!raw || typeof raw !== "string") return null;
@@ -90,33 +166,48 @@ export function safeExternalUrl(raw: string | null | undefined): string | null {
   }
 }
 
-export function summarizeSseEvent(evt: IncomingSseEvent): string {
+export function summarizeSseEvent(evt: IncomingSseEvent, locale: Locale = "en"): string {
   const d = evt.data;
+  const vi = locale === "vi";
   const str = (k: string): string =>
     typeof d[k] === "string" ? sanitizeLogLine(String(d[k])) : "";
   const num = (k: string): string => (typeof d[k] === "number" ? String(d[k]) : "");
 
   switch (evt.event) {
-    case "snapshot_committed":
-      return `rev ${num("rev") || "?"} ${str("host_id") ? `by ${str("host_id")}` : ""} (${formatBytes(typeof d.uploaded_bytes === "number" ? d.uploaded_bytes : null)})`.trim();
+    case "snapshot_committed": {
+      const host = str("host_id");
+      const rev = num("rev") || "?";
+      const size = formatBytes(typeof d.uploaded_bytes === "number" ? d.uploaded_bytes : null);
+      if (vi) {
+        return `rev ${rev}${host ? ` từ ${host}` : ""} (${size})`.trim();
+      }
+      return `rev ${rev}${host ? ` by ${host}` : ""} (${size})`.trim();
+    }
     case "session_claimed": {
       const ep = num("host_epoch") || num("epoch") || "?";
-      return `${str("host_id") || "host"} claimed epoch ${ep}`;
+      const host = str("host_id") || "host";
+      return vi ? `${host} nhận khóa ở epoch ${ep}` : `${host} claimed epoch ${ep}`;
     }
-    case "session_released":
-      return `${str("host_id") || "host"} released lease lock`;
+    case "session_released": {
+      const host = str("host_id") || "host";
+      return vi ? `${host} đã gỡ khóa Host` : `${host} released lease lock`;
+    }
     case "session_expired": {
       const ep = num("host_epoch") || num("epoch") || "?";
-      return `${str("host_id") || "host"} lease expired at epoch ${ep}`;
+      const host = str("host_id") || "host";
+      return vi ? `Khóa của ${host} hết hạn ở epoch ${ep}` : `${host} lease expired at epoch ${ep}`;
     }
-    case "peer_suspect":
-      return `${str("host_id") || "host"} missed heartbeat`;
+    case "peer_suspect": {
+      const host = str("host_id") || "host";
+      return vi ? `${host} trễ tín hiệu Heartbeat` : `${host} missed heartbeat`;
+    }
     case "handoff_state": {
       const state = str("state") || str("phase") || "IDLE";
       const from = str("from_host_id") || str("source_host_id");
       const to = str("to_host_id") || str("target_host_id");
       const msg = str("message") || str("error");
-      const route = from && to ? `${from} to ${to}` : "";
+      const sep = vi ? "sang" : "to";
+      const route = from && to ? `${from} ${sep} ${to}` : "";
       const detail = route && msg ? `${route} (${msg})` : route || msg;
       return `${state} ${detail}`.trim();
     }
@@ -129,12 +220,16 @@ export function summarizeSseEvent(evt: IncomingSseEvent): string {
             : Array.isArray(d.standby)
               ? d.standby.length
               : 0;
-      return `Standby ranking updated (${count} peers)`;
+      return vi
+        ? `Cập nhật xếp hạng (${count} máy)`
+        : `Standby ranking updated (${count} peers)`;
     }
     case "audit_event":
       return `${str("action")} ${str("target")} (${str("result") || "ok"})`.trim();
     case "resync_required":
-      return "Event stream buffer overflow; view refreshed";
+      return vi
+        ? "Tràn bộ đệm sự kiện, đã đồng bộ lại dữ liệu"
+        : "Event stream buffer overflow; view refreshed";
     case "console_line":
       return str("line").slice(0, 120);
   }

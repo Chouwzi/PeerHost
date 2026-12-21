@@ -23,19 +23,44 @@ import {
   IconUsers,
 } from "./Icons";
 
-const NAV_ITEMS: ReadonlyArray<{
-  id: RouteId;
-  labelKey: I18nKey;
-  icon: ComponentChildren;
+export interface NavBadges {
+  onlinePlayers: number;
+  handoffAlert: "active" | "abort" | null;
+  orphanWarn: boolean;
+  consoleErrors: number;
+}
+
+const NAV_GROUPS: ReadonlyArray<{
+  groupKey: I18nKey;
+  items: ReadonlyArray<{
+    id: RouteId;
+    labelKey: I18nKey;
+    icon: ComponentChildren;
+  }>;
 }> = [
-  { id: "overview", labelKey: "navOverview", icon: <IconOverview size={16} /> },
-  { id: "failover", labelKey: "navFailover", icon: <IconFailover size={16} /> },
-  { id: "snapshots", labelKey: "navSnapshots", icon: <IconSnapshots size={16} /> },
-  { id: "files", labelKey: "navFiles", icon: <IconFolder size={16} /> },
-  { id: "addons", labelKey: "navAddons", icon: <IconPackage size={16} /> },
-  { id: "players", labelKey: "navPlayers", icon: <IconUsers size={16} /> },
-  { id: "settings", labelKey: "navSettings", icon: <IconSettings size={16} /> },
-  { id: "console", labelKey: "navConsole", icon: <IconTerminal size={16} /> },
+  {
+    groupKey: "navGroupOps",
+    items: [
+      { id: "overview", labelKey: "navOverview", icon: <IconOverview size={16} /> },
+      { id: "failover", labelKey: "navFailover", icon: <IconFailover size={16} /> },
+      { id: "players", labelKey: "navPlayers", icon: <IconUsers size={16} /> },
+    ],
+  },
+  {
+    groupKey: "navGroupWorld",
+    items: [
+      { id: "snapshots", labelKey: "navSnapshots", icon: <IconSnapshots size={16} /> },
+      { id: "files", labelKey: "navFiles", icon: <IconFolder size={16} /> },
+      { id: "addons", labelKey: "navAddons", icon: <IconPackage size={16} /> },
+    ],
+  },
+  {
+    groupKey: "navGroupSystem",
+    items: [
+      { id: "console", labelKey: "navConsole", icon: <IconTerminal size={16} /> },
+      { id: "settings", labelKey: "navSettings", icon: <IconSettings size={16} /> },
+    ],
+  },
 ];
 
 export function Sidebar({
@@ -47,6 +72,7 @@ export function Sidebar({
   onOpenPalette,
   sseState,
   activeHostId,
+  badges,
   theme,
   onCycleTheme,
   onToggleLocale,
@@ -60,6 +86,7 @@ export function Sidebar({
   onOpenPalette: () => void;
   sseState: SseConnectionState;
   activeHostId: string | null;
+  badges: NavBadges;
   theme: ThemeMode;
   onCycleTheme: () => void;
   onToggleLocale: () => void;
@@ -99,6 +126,35 @@ export function Sidebar({
         ? t("themeDark")
         : t("themeSystem");
 
+  const renderBadge = (id: RouteId): ComponentChildren => {
+    if (id === "players" && badges.onlinePlayers > 0) {
+      return <span class="nav-badge nav-badge-ok">{badges.onlinePlayers}</span>;
+    }
+    if (id === "failover" && badges.handoffAlert) {
+      return (
+        <span
+          class={
+            badges.handoffAlert === "abort"
+              ? "dot dot-danger"
+              : "dot dot-info"
+          }
+          aria-hidden="true"
+        />
+      );
+    }
+    if (id === "snapshots" && badges.orphanWarn) {
+      return <span class="dot dot-warn" aria-hidden="true" />;
+    }
+    if (id === "console" && badges.consoleErrors > 0) {
+      return (
+        <span class="nav-badge nav-badge-danger">
+          {badges.consoleErrors > 99 ? "99+" : badges.consoleErrors}
+        </span>
+      );
+    }
+    return null;
+  };
+
   return (
     <>
       <header class="mobile-topbar">
@@ -127,7 +183,7 @@ export function Sidebar({
             aria-label={t("quickJump")}
             onClick={onOpenPalette}
           >
-            <IconSearch size={14} />
+            <IconSearch size={15} />
           </button>
         </div>
       </header>
@@ -169,6 +225,23 @@ export function Sidebar({
           </button>
         </div>
 
+        {/* Top operational status summary (keeps critical host & stream status visible at top) */}
+        <div class="sidebar-status">
+          <span class="sidebar-status-host truncate" title={activeHostId || t("unlockedHost")}>
+            <span
+              class={`dot ${activeHostId ? "dot-ok" : "dot-muted"}`}
+              aria-hidden="true"
+            />
+            <span class={activeHostId ? "mono truncate" : "truncate text-muted"}>
+              {activeHostId || t("unlockedHost")}
+            </span>
+          </span>
+          <span class="sidebar-status-stream" title={streamLabel}>
+            <span class={`dot ${streamDot}`} aria-hidden="true" />
+            <span>{streamLabel}</span>
+          </span>
+        </div>
+
         <button
           type="button"
           class="jump-trigger"
@@ -184,47 +257,44 @@ export function Sidebar({
           <span class="kbd">Ctrl K</span>
         </button>
 
-        <nav class="nav-list" aria-label="Primary">
-          {NAV_ITEMS.map((item) => {
-            const active = item.id === route;
-            return (
-              <a
-                key={item.id}
-                href={ROUTE_PATHS[item.id]}
-                class={active ? "nav-item nav-item-active" : "nav-item"}
-                aria-current={active ? "page" : undefined}
-                onClick={(e) => {
-                  e.preventDefault();
-                  onNavigate(item.id);
-                  onCloseMobile();
-                }}
-              >
-                {item.icon}
-                <span class="truncate">{t(item.labelKey)}</span>
-              </a>
-            );
-          })}
+        <nav class="nav-list" aria-label={t("navPrimaryLabel")}>
+          {NAV_GROUPS.map((group) => (
+            <div key={group.groupKey} class="nav-group">
+              <div class="nav-group-label">{t(group.groupKey)}</div>
+              {group.items.map((item) => {
+                const active = item.id === route;
+                return (
+                  <a
+                    key={item.id}
+                    href={ROUTE_PATHS[item.id]}
+                    class={active ? "nav-item nav-item-active" : "nav-item"}
+                    aria-current={active ? "page" : undefined}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      onNavigate(item.id);
+                      onCloseMobile();
+                    }}
+                  >
+                    <span class="nav-item-main truncate">
+                      {item.icon}
+                      <span class="truncate">{t(item.labelKey)}</span>
+                    </span>
+                    {renderBadge(item.id)}
+                  </a>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         <div class="sidebar-footer">
-          <div class="stream-indicator">
-            <span class="stream-indicator-left truncate">
-              <span class={`dot ${streamDot}`} aria-hidden="true" />
-              <span class="truncate">{streamLabel}</span>
-            </span>
-            {activeHostId ? (
-              <span class="mono truncate" title={activeHostId}>
-                {activeHostId}
-              </span>
-            ) : null}
-          </div>
-
           <div class="sidebar-prefs">
             <button
               type="button"
               class="pref-btn"
               onClick={onToggleLocale}
-              title="Language"
+              title={t("langToggleLabel")}
+              aria-label={t("langToggleLabel")}
             >
               <IconGlobe size={13} />
               <span>{locale === "en" ? "EN" : "VI"}</span>
@@ -234,6 +304,7 @@ export function Sidebar({
               class="pref-btn"
               onClick={onCycleTheme}
               title={themeLabel}
+              aria-label={`${t("paletteTheme")}: ${themeLabel}`}
             >
               {themeIcon}
               <span>{themeLabel}</span>

@@ -2,7 +2,9 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { useI18n } from "../lib/i18n";
 import type { RouteId } from "../lib/router";
+import type { ConsoleTab } from "../views/ConsoleView";
 import {
+  IconActivity,
   IconFailover,
   IconFolder,
   IconGlobe,
@@ -30,6 +32,7 @@ export function CommandPalette({
   open,
   onClose,
   onNavigate,
+  onOpenConsoleTab,
   onCycleTheme,
   onToggleLocale,
   onRefresh,
@@ -37,6 +40,7 @@ export function CommandPalette({
   open: boolean;
   onClose: () => void;
   onNavigate: (r: RouteId) => void;
+  onOpenConsoleTab: (tab: ConsoleTab) => void;
   onCycleTheme: () => void;
   onToggleLocale: () => void;
   onRefresh: () => void;
@@ -52,7 +56,7 @@ export function CommandPalette({
         id: "overview",
         label: t("navOverview"),
         hint: "/admin",
-        keywords: "home status cpu ram kpi lease lock overview tong quan",
+        keywords: "home status cpu ram disk chart kpi lease lock overview tong quan bieu do",
         icon: <IconOverview size={15} />,
         run: () => onNavigate("overview"),
       },
@@ -60,9 +64,17 @@ export function CommandPalette({
         id: "failover",
         label: t("navFailover"),
         hint: "/admin/failover",
-        keywords: "handoff transfer lock gate limbo tunnel proxy standby chuyen giao",
+        keywords: "handoff transfer lock gate limbo tunnel proxy standby chuyen quyen",
         icon: <IconFailover size={15} />,
         run: () => onNavigate("failover"),
+      },
+      {
+        id: "players",
+        label: t("navPlayers"),
+        hint: "/admin/players",
+        keywords: "whitelist ops banned ip cidr kick limbo nguoi choi",
+        icon: <IconUsers size={15} />,
+        run: () => onNavigate("players"),
       },
       {
         id: "snapshots",
@@ -89,12 +101,28 @@ export function CommandPalette({
         run: () => onNavigate("addons"),
       },
       {
-        id: "players",
-        label: t("navPlayers"),
-        hint: "/admin/players",
-        keywords: "whitelist ops banned ip cidr kick limbo nguoi choi",
-        icon: <IconUsers size={15} />,
-        run: () => onNavigate("players"),
+        id: "console",
+        label: t("navConsole"),
+        hint: "/admin/console",
+        keywords: "logs sse command stream terminal console",
+        icon: <IconTerminal size={15} />,
+        run: () => onOpenConsoleTab("console"),
+      },
+      {
+        id: "events",
+        label: t("jumpEvents"),
+        hint: "/admin/console",
+        keywords: "events sync failover su kien dong bo",
+        icon: <IconActivity size={15} />,
+        run: () => onOpenConsoleTab("events"),
+      },
+      {
+        id: "audit",
+        label: t("jumpAudit"),
+        hint: "/admin/console",
+        keywords: "audit log history security nhat ky quan tri",
+        icon: <IconTerminal size={15} />,
+        run: () => onOpenConsoleTab("audit"),
       },
       {
         id: "settings",
@@ -105,17 +133,9 @@ export function CommandPalette({
         run: () => onNavigate("settings"),
       },
       {
-        id: "console",
-        label: t("navConsole"),
-        hint: "/admin/console",
-        keywords: "logs sse command audit stream terminal nhat ky",
-        icon: <IconTerminal size={15} />,
-        run: () => onNavigate("console"),
-      },
-      {
         id: "refresh",
         label: t("refresh"),
-        hint: "Action",
+        hint: t("paletteAction"),
         keywords: "reload sync fetch lam moi",
         icon: <IconRefresh size={15} />,
         run: onRefresh,
@@ -123,7 +143,7 @@ export function CommandPalette({
       {
         id: "theme",
         label: `${t("themeLight")} / ${t("themeDark")} / ${t("themeSystem")}`,
-        hint: "Theme",
+        hint: t("paletteTheme"),
         keywords: "appearance color dark light mode giao dien",
         icon: <IconSun size={15} />,
         run: onCycleTheme,
@@ -131,13 +151,13 @@ export function CommandPalette({
       {
         id: "lang",
         label: locale === "en" ? "Switch language to Vietnamese" : "Chuyển ngôn ngữ sang tiếng Anh",
-        hint: locale === "en" ? "VI" : "EN",
+        hint: t("paletteLanguage"),
         keywords: "language english vietnamese ngon ngu en vi",
         icon: <IconGlobe size={15} />,
         run: onToggleLocale,
       },
     ],
-    [t, locale, onNavigate, onCycleTheme, onToggleLocale, onRefresh],
+    [t, locale, onNavigate, onOpenConsoleTab, onCycleTheme, onToggleLocale, onRefresh],
   );
 
   const filtered = useMemo(() => {

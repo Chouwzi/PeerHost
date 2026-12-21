@@ -17,7 +17,12 @@ import {
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
 import { parseAnsiLine, sanitizeLogLine, stripAnsi } from "../lib/ansi";
-import { formatClock, formatDateTime } from "../lib/format";
+import {
+  auditResultKey,
+  eventLabelKey,
+  formatClock,
+  formatDateTime,
+} from "../lib/format";
 import { useI18n } from "../lib/i18n";
 import { isValidConsoleCommand } from "../lib/validators";
 
@@ -28,7 +33,7 @@ export interface ConsoleBufferLine {
   line: string;
 }
 
-type ConsoleTab = "console" | "events" | "audit";
+export type ConsoleTab = "console" | "events" | "audit";
 
 const LEVELS: ReadonlyArray<ConsoleLevel> = ["INFO", "WARN", "ERROR", "DEBUG"];
 const AUDIT_PAGE_SIZE = 50;
@@ -38,6 +43,8 @@ export function ConsoleView({
   activeHostId,
   consoleLines,
   events,
+  activeTab,
+  onTabChange,
   onClearConsole,
   onClearEvents,
   onAppendLocalLine,
@@ -47,6 +54,8 @@ export function ConsoleView({
   activeHostId: string | null;
   consoleLines: ConsoleBufferLine[];
   events: AdminEventRecord[];
+  activeTab: ConsoleTab;
+  onTabChange: (tab: ConsoleTab) => void;
   onClearConsole: () => void;
   onClearEvents: () => void;
   onAppendLocalLine: (level: ConsoleLevel, line: string) => void;
@@ -55,7 +64,7 @@ export function ConsoleView({
   const { t } = useI18n();
   const toast = useToast();
 
-  const [tab, setTab] = useState<ConsoleTab>("console");
+  const tab = activeTab;
   const [follow, setFollow] = useState(true);
   const [textFilter, setTextFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState<ConsoleLevel | "ALL">("ALL");
@@ -69,6 +78,7 @@ export function ConsoleView({
   const [auditLoading, setAuditLoading] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [auditAction, setAuditAction] = useState("");
+  const [auditSearch, setAuditSearch] = useState("");
   const [auditOffset, setAuditOffset] = useState(0);
 
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -85,12 +95,30 @@ export function ConsoleView({
   const filteredEvents = useMemo(() => {
     const q = textFilter.trim().toLowerCase();
     if (!q) return events;
-    return events.filter(
-      (ev) =>
+    return events.filter((ev) => {
+      const labelKey = eventLabelKey(ev.event);
+      const labelText = labelKey ? t(labelKey).toLowerCase() : "";
+      return (
         ev.event.toLowerCase().includes(q) ||
-        ev.summary.toLowerCase().includes(q),
+        labelText.includes(q) ||
+        ev.summary.toLowerCase().includes(q)
+      );
+    });
+  }, [events, textFilter, t]);
+
+  const filteredAuditItems = useMemo(() => {
+    const rows = audit?.items ?? [];
+    const q = auditSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter(
+      (r) =>
+        r.actor.toLowerCase().includes(q) ||
+        r.action.toLowerCase().includes(q) ||
+        (r.target ?? "").toLowerCase().includes(q) ||
+        (r.detail ?? "").toLowerCase().includes(q) ||
+        (r.ip ?? "").toLowerCase().includes(q),
     );
-  }, [events, textFilter]);
+  }, [audit, auditSearch]);
 
   useEffect(() => {
     if (!follow || tab !== "console") return;
@@ -257,7 +285,7 @@ export function ConsoleView({
             role="tab"
             aria-selected={tab === "console"}
             class={tab === "console" ? "tab-btn tab-btn-active" : "tab-btn"}
-            onClick={() => setTab("console")}
+            onClick={() => onTabChange("console")}
           >
             {t("tabLiveConsole")}
           </button>
@@ -266,7 +294,7 @@ export function ConsoleView({
             role="tab"
             aria-selected={tab === "events"}
             class={tab === "events" ? "tab-btn tab-btn-active" : "tab-btn"}
-            onClick={() => setTab("events")}
+            onClick={() => onTabChange("events")}
           >
             {t("tabEvents")} ({events.length})
           </button>
@@ -275,7 +303,7 @@ export function ConsoleView({
             role="tab"
             aria-selected={tab === "audit"}
             class={tab === "audit" ? "tab-btn tab-btn-active" : "tab-btn"}
-            onClick={() => setTab("audit")}
+            onClick={() => onTabChange("audit")}
           >
             {t("tabAudit")}
           </button>
@@ -306,7 +334,7 @@ export function ConsoleView({
                     class={levelFilter === lvl ? "chip chip-active" : "chip"}
                     onClick={() => setLevelFilter(lvl)}
                   >
-                    {lvl.charAt(0) + lvl.slice(1).toLowerCase()}
+                    {lvl}
                   </button>
                 ))}
               </div>
@@ -420,37 +448,51 @@ export function ConsoleView({
               </div>
             ) : (
               <div class="event-list">
-                {filteredEvents.map((ev) => (
-                  <div key={ev.id} class="event-row">
-                    <span class="event-time">{formatClock(ev.ts)}</span>
-                    <div class="event-body">
-                      <span class="event-title mono">{ev.event}</span>
-                      <span class="event-detail">{ev.summary}</span>
+                {filteredEvents.map((ev) => {
+                  const labelKey = eventLabelKey(ev.event);
+                  return (
+                    <div key={ev.id} class="event-row">
+                      <span class="event-time">{formatClock(ev.ts)}</span>
+                      <div class="event-body">
+                        <span class="event-title">
+                          {labelKey ? t(labelKey) : ev.event}
+                        </span>
+                        <span class="event-detail">{ev.summary}</span>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>
         ) : (
           <>
             <div class="toolbar">
-              <select
-                class="select select-sm search-input-w"
-                aria-label={t("colAction")}
-                value={auditAction}
-                onChange={(e) => {
-                  setAuditAction((e.target as HTMLSelectElement).value);
-                  setAuditOffset(0);
-                }}
-              >
-                <option value="">{t("allActions")}</option>
-                {(audit?.actions ?? []).map((act) => (
-                  <option key={act} value={act}>
-                    {act}
-                  </option>
-                ))}
-              </select>
+              <div class="toolbar-group">
+                <select
+                  class="select select-sm search-input-w"
+                  aria-label={t("colAction")}
+                  value={auditAction}
+                  onChange={(e) => {
+                    setAuditAction((e.target as HTMLSelectElement).value);
+                    setAuditOffset(0);
+                  }}
+                >
+                  <option value="">{t("allActions")}</option>
+                  {(audit?.actions ?? []).map((act) => (
+                    <option key={act} value={act}>
+                      {act}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="search"
+                  class="input input-sm search-input-w"
+                  placeholder={t("auditSearchPlaceholder")}
+                  value={auditSearch}
+                  onInput={(e) => setAuditSearch((e.target as HTMLInputElement).value)}
+                />
+              </div>
             </div>
 
             {auditError ? (
@@ -462,7 +504,7 @@ export function ConsoleView({
                   </span>
                 </div>
               </div>
-            ) : (audit?.items.length ?? 0) === 0 ? (
+            ) : filteredAuditItems.length === 0 ? (
               <div class="empty-state">
                 <p class="empty-desc">
                   {auditLoading ? t("loading") : t("noAuditRows")}
@@ -483,28 +525,40 @@ export function ConsoleView({
                       </tr>
                     </thead>
                     <tbody>
-                      {audit?.items.map((row) => (
-                        <tr key={row.id}>
-                          <td class="tnum text-muted">{formatDateTime(row.ts)}</td>
-                          <td class="mono">{row.actor}</td>
-                          <td class="mono">{row.action}</td>
-                          <td class="mono text-secondary">{row.target || "-"}</td>
-                          <td class="mono text-muted">{row.ip || "-"}</td>
-                          <td>
-                            <StatusBadge
-                              tone={
-                                row.result === "ok"
-                                  ? "ok"
-                                  : row.result === "denied"
-                                    ? "warn"
-                                    : "danger"
-                              }
-                            >
-                              {row.result}
-                            </StatusBadge>
-                          </td>
-                        </tr>
-                      ))}
+                      {filteredAuditItems.map((row) => {
+                        const resKey = auditResultKey(row.result);
+                        return (
+                          <tr key={row.id}>
+                            <td class="tnum text-muted nowrap">
+                              {formatDateTime(row.ts)}
+                            </td>
+                            <td class="mono">{row.actor}</td>
+                            <td class="mono">{row.action}</td>
+                            <td>
+                              <div class="mono text-secondary">{row.target || "-"}</div>
+                              {row.detail ? (
+                                <div class="audit-detail" title={row.detail}>
+                                  {row.detail}
+                                </div>
+                              ) : null}
+                            </td>
+                            <td class="mono text-muted nowrap">{row.ip || "-"}</td>
+                            <td>
+                              <StatusBadge
+                                tone={
+                                  row.result === "ok"
+                                    ? "ok"
+                                    : row.result === "denied"
+                                      ? "warn"
+                                      : "danger"
+                                }
+                              >
+                                {resKey ? t(resKey) : row.result}
+                              </StatusBadge>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

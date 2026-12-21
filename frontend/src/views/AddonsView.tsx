@@ -64,6 +64,24 @@ export function AddonsView({ refreshTick }: { refreshTick: number }) {
     );
   }, [items, filter]);
 
+  const enabledCount = useMemo(
+    () => items.reduce((acc, it) => acc + (it.enabled ? 1 : 0), 0),
+    [items],
+  );
+  const warningCount = useMemo(
+    () =>
+      items.reduce(
+        (acc, it) =>
+          acc + (it.is_client_only || it.is_proxy_plugin || it.warnings.length > 0 ? 1 : 0),
+        0,
+      ),
+    [items],
+  );
+  const totalBytes = useMemo(
+    () => items.reduce((acc, it) => acc + (it.size_bytes || 0), 0),
+    [items],
+  );
+
   const handleUploadList = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     for (const file of Array.from(files)) {
@@ -212,25 +230,44 @@ export function AddonsView({ refreshTick }: { refreshTick: number }) {
         ) : null}
 
         <div class="toolbar">
-          <div class="segmented" role="tablist" aria-label={t("addonsTitle")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "plugins"}
-              class={kind === "plugins" ? "seg-btn seg-btn-active mono" : "seg-btn mono"}
-              onClick={() => setKind("plugins")}
-            >
-              {t("tabPlugins")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={kind === "mods"}
-              class={kind === "mods" ? "seg-btn seg-btn-active mono" : "seg-btn mono"}
-              onClick={() => setKind("mods")}
-            >
-              {t("tabMods")}
-            </button>
+          <div class="toolbar-group">
+            <div class="segmented" role="tablist" aria-label={t("addonsTitle")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kind === "plugins"}
+                class={kind === "plugins" ? "seg-btn seg-btn-active mono" : "seg-btn mono"}
+                onClick={() => setKind("plugins")}
+              >
+                {t("tabPlugins")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={kind === "mods"}
+                class={kind === "mods" ? "seg-btn seg-btn-active mono" : "seg-btn mono"}
+                onClick={() => setKind("mods")}
+              >
+                {t("tabMods")}
+              </button>
+            </div>
+            {items.length > 0 ? (
+              <>
+                <StatusBadge tone="neutral">
+                  <span class="tnum">
+                    {enabledCount}/{items.length} {t("addonsEnabledSummary")}
+                  </span>
+                </StatusBadge>
+                <span class="field-hint tnum">{formatBytes(totalBytes)}</span>
+                {warningCount > 0 ? (
+                  <StatusBadge tone="warn">
+                    <span class="tnum">
+                      {warningCount} {t("addonsWarningsSummary")}
+                    </span>
+                  </StatusBadge>
+                ) : null}
+              </>
+            ) : null}
           </div>
 
           <input

@@ -90,8 +90,8 @@
 
   /* Layout geometry */
   --sidebar-w: 224px;
-  --topbar-h: 48px;
-  --content-max: 1280px;
+  --content-max: 1640px;
+  --topbar-h: 52px;
   --space-page: 24px;
 
   /* Apple-standard motion tokens */

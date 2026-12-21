@@ -1,4 +1,4 @@
-import { useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import type { SnapshotSummary, TelemetryPoint } from "../api/types";
 import {
   computeSavingsRatio,
@@ -12,6 +12,36 @@ import {
 import { useI18n } from "../lib/i18n";
 
 type ResourceSeriesId = "cpu" | "ram" | "disk";
+
+function useContainerWidth(minWidth: number, fallbackWidth: number) {
+  const [node, setNode] = useState<HTMLDivElement | null>(null);
+  const [width, setWidth] = useState(fallbackWidth);
+
+  useEffect(() => {
+    if (!node) return;
+
+    const update = (next: number) => {
+      const clamped = Math.max(minWidth, Math.round(next));
+      setWidth((prev) => (Math.abs(prev - clamped) >= 4 ? clamped : prev));
+    };
+
+    const rect = node.getBoundingClientRect();
+    if (rect.width > 0) update(rect.width);
+
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.width > 0) {
+          update(entry.contentRect.width);
+        }
+      }
+    });
+    ro.observe(node);
+    return () => ro.disconnect();
+  }, [node, minWidth]);
+
+  return { ref: setNode, width };
+}
 
 function statsOf(nums: number[]): { avg: number; peak: number } {
   if (nums.length === 0) return { avg: 0, peak: 0 };
@@ -30,10 +60,12 @@ function statsOf(nums: number[]): { avg: number; peak: number } {
  * - Fixed 0% / 50% / 100% reference ticks for bounded percentage metrics
  * - Distinct stroke patterns (solid / dashed / dotted) + color swatches
  * - Full-plot-area hover & keyboard ArrowLeft/ArrowRight scrubbing
+ * - 1:1 ResizeObserver viewBox width so text & strokes stay crisp from mobile to 4K
  * - Zero inline style attributes (strict style-src 'self' CSP)
  */
 export function ResourceTrendChart({ history }: { history: TelemetryPoint[] }) {
   const { t } = useI18n();
+  const { ref: canvasRef, width: vbW } = useContainerWidth(520, 960);
   const [visible, setVisible] = useState<Record<ResourceSeriesId, boolean>>({
     cpu: true,
     ram: true,
@@ -67,9 +99,7 @@ export function ResourceTrendChart({ history }: { history: TelemetryPoint[] }) {
     [history],
   );
 
-  // SVG coordinate system (840x188 fills desktop panel cleanly with height: auto)
-  const vbW = 840;
-  const vbH = 188;
+  const vbH = 212;
   const padL = 40;
   const padR = 14;
   const padT = 12;
@@ -103,10 +133,10 @@ export function ResourceTrendChart({ history }: { history: TelemetryPoint[] }) {
     return `${padL},${base} ${line} ${padL + plotW},${base}`;
   };
 
-  const cpuLine = useMemo(() => buildPolyline((p) => p.cpu_percent), [history]);
-  const ramLine = useMemo(() => buildPolyline((p) => p.ram_percent), [history]);
-  const diskLine = useMemo(() => buildPolyline((p) => p.disk_percent), [history]);
-  const cpuArea = useMemo(() => buildArea((p) => p.cpu_percent), [history]);
+  const cpuLine = useMemo(() => buildPolyline((p) => p.cpu_percent), [history, vbW]);
+  const ramLine = useMemo(() => buildPolyline((p) => p.ram_percent), [history, vbW]);
+  const diskLine = useMemo(() => buildPolyline((p) => p.disk_percent), [history, vbW]);
+  const cpuArea = useMemo(() => buildArea((p) => p.cpu_percent), [history, vbW]);
 
   const handlePointer = (e: MouseEvent) => {
     if (count <= 1) return;
@@ -234,6 +264,7 @@ export function ResourceTrendChart({ history }: { history: TelemetryPoint[] }) {
             </div>
 
             <div
+              ref={canvasRef}
               class="chart-canvas"
               tabIndex={0}
               onKeyDown={handleKeyDown}
@@ -382,6 +413,7 @@ export function SnapshotTransferChart({
   snapshots: SnapshotSummary[];
 }) {
   const { t } = useI18n();
+  const { ref: canvasRef, width: vbW } = useContainerWidth(520, 960);
   const series = useMemo(() => [...snapshots].slice(0, 20).reverse(), [snapshots]);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
 
@@ -400,8 +432,7 @@ export function SnapshotTransferChart({
     ),
   );
 
-  const vbW = 840;
-  const vbH = 160;
+  const vbH = 168;
   const padL = 62;
   const padR = 14;
   const padT = 12;
@@ -409,7 +440,7 @@ export function SnapshotTransferChart({
   const plotW = vbW - padL - padR;
   const plotH = vbH - padT - padB;
   const slotW = plotW / series.length;
-  const barW = Math.max(8, Math.min(30, slotW * 0.64));
+  const barW = Math.max(8, Math.min(40, slotW * 0.62));
 
   const activeRaw = activeSnap.raw_bytes_equivalent || activeSnap.total_raw_bytes;
   const activeRatio = computeSavingsRatio(activeSnap.uploaded_bytes, activeRaw);
@@ -474,6 +505,7 @@ export function SnapshotTransferChart({
         </div>
 
         <div
+          ref={canvasRef}
           class="chart-canvas"
           tabIndex={0}
           onKeyDown={handleKeyDown}

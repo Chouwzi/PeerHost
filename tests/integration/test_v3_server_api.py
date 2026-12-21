@@ -1741,11 +1741,10 @@ class TestV3AdminDashboardApis:
                 headers=hdr,
             )
             assert comp.status_code == 200
-            assert comp.json() == {
-                "path": "world/uploaded.bin",
-                "size_bytes": len(payload),
-                "rev": None,
-            }
+            comp_body = comp.json()
+            assert comp_body["path"] == "world/uploaded.bin"
+            assert comp_body["size_bytes"] == len(payload)
+            assert isinstance(comp_body["rev"], int) and comp_body["rev"] >= 1
 
             manifest = await client.get(ROUTE_WORLD_MANIFEST, headers=api_hdr)
             assert any(f["path"] == "world/uploaded.bin" for f in manifest.json()["files"])
@@ -3040,7 +3039,8 @@ class TestDifferentialReviewServerApiRegressions:
             )
             assert entry_x.last_synced_rev == 0
 
-            # DRS-05: locked over-quota rollback returns 507 and leaves head_rev unchanged at 1!
+            # BUG-V3-04 + DRS-05: rollback is blocked with 409 SESSION_LOCKED while Host holds
+            # the lock; once released, over-quota rollback returns 507 leaving head_rev at 1!
             csrf = (await _admin_login(client))["csrf_token"]
             assert (
                 await client.patch(
@@ -3049,6 +3049,19 @@ class TestDifferentialReviewServerApiRegressions:
                     headers=_origin_headers(csrf=csrf),
                 )
             ).status_code == 200
+            rb_locked = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                json={"confirm_rev": 1},
+                headers=_origin_headers(csrf=csrf),
+            )
+            assert rb_locked.status_code == 409
+            assert rb_locked.json()["code"] == "SESSION_LOCKED"
+            assert await app_on.state.snapshot_store.head_rev() == 1
+            assert app_on.state.head_rev == 1
+
+            assert (
+                await client.delete(ROUTE_WORLD_SESSION, headers=hdr)
+            ).status_code == 204
             rb = await client.post(
                 f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
                 json={"confirm_rev": 1},
@@ -3340,4 +3353,219 @@ class TestDifferentialReviewServerApiRegressions:
                     assert cmd_resp.status_code == 200, cmd_resp.text
                     assert cmd_resp.json()["host_id"] == "host-b"
                     assert cmd_resp.json()["output"] == "2 players online"
+
+    async def test_bug_v3_04_admin_split_state_locked_rollback_and_auto_snapshot_commit(
+        self, tmp_path: Path
+    ) -> None:
+        """BUG-V3-04: Block locked rollback/writes (409 SESSION_LOCKED) & auto-commit mutations."""
+        settings = _make_settings(tmp_path)
+        app = create_app(settings)
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+
+        async with _open_client(app) as client:
+            csrf = (await _admin_login(client))["csrf_token"]
+            hdr = _origin_headers(csrf=csrf)
+
+            # 1. Host claims lock & commits V3 snapshot rev 1 with world/data/snap_only.txt.
+            claim = await client.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "host-live"}, headers=api_hdr
+            )
+            assert claim.status_code == 201
+            tok = claim.json()["token"]
+            host_hdr = {
+                "Authorization": f"Bearer {tok}",
+                EPOCH_HEADER: str(claim.json()["host_epoch"]),
+            }
+
+            snap_bytes = b"from-v3-snapshot-rev-1\n"
+            snap_b3 = blake3_bytes(snap_bytes)
+            wire = encode_blob_batch([(snap_b3, snap_bytes, False)])
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=wire,
+                    headers={**host_hdr, "Content-Type": "application/octet-stream"},
+                )
+            ).status_code == 201
+            commit1 = await client.post(
+                ROUTE_WORLD_SNAPSHOTS,
+                json={
+                    "expected_epoch": 1,
+                    "base_rev": 0,
+                    "files": [
+                        SnapshotFileSpec(
+                            path="world/data/snap_only.txt",
+                            mode="whole",
+                            size_bytes=len(snap_bytes),
+                            mtime_ns=1_700_000_000_000_000_000,
+                            blake3_hex=snap_b3,
+                            blob_hash=snap_b3,
+                            chunks=[],
+                        ).model_dump()
+                    ],
+                    "deleted": [],
+                },
+                headers=host_hdr,
+            )
+            assert commit1.status_code == 201
+            assert commit1.json()["rev"] == 1
+
+            # 2. Admin Files immediately reads V3 snapshot file (HTTP 200, not 404).
+            ls_resp = await client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/files", params={"path": "world/data"}
+            )
+            assert ls_resp.status_code == 200
+            assert any(e["name"] == "snap_only.txt" for e in ls_resp.json()["entries"])
+
+            read_resp = await client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                params={"path": "world/data/snap_only.txt"},
+            )
+            assert read_resp.status_code == 200
+            assert read_resp.json()["content"] == "from-v3-snapshot-rev-1\n"
+
+            # 3. While active Host holds lock, Admin rollback is blocked with 409 SESSION_LOCKED
+            #    so head_rev stays at 1 and Host's next commit (base_rev=1) succeeds!
+            locked_rb = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                json={"confirm_rev": 1},
+                headers=hdr,
+            )
+            assert locked_rb.status_code == 409, locked_rb.text
+            assert locked_rb.json()["code"] == "SESSION_LOCKED"
+            assert await app.state.snapshot_store.head_rev() == 1
+
+            # Locked Admin text edit (without force) is also cleanly fenced with 409 SESSION_LOCKED.
+            locked_write = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                json={"path": "server.properties", "content": "motd=LockedEdit\n"},
+                headers=hdr,
+            )
+            assert locked_write.status_code == 409, locked_write.text
+            assert locked_write.json()["code"] == "SESSION_LOCKED"
+
+            # Host's next snapshot commit at base_rev=1 succeeds (no silent BASE_REV_MISMATCH)!
+            snap2_bytes = b"from-v3-snapshot-rev-2\n"
+            snap2_b3 = blake3_bytes(snap2_bytes)
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch([(snap2_b3, snap2_bytes, False)]),
+                    headers={**host_hdr, "Content-Type": "application/octet-stream"},
+                )
+            ).status_code == 201
+            commit2 = await client.post(
+                ROUTE_WORLD_SNAPSHOTS,
+                json={
+                    "expected_epoch": 1,
+                    "base_rev": 1,
+                    "files": [
+                        SnapshotFileSpec(
+                            path="world/data/snap_only.txt",
+                            mode="whole",
+                            size_bytes=len(snap2_bytes),
+                            mtime_ns=1_700_000_000_000_000_001,
+                            blake3_hex=snap2_b3,
+                            blob_hash=snap2_b3,
+                            chunks=[],
+                        ).model_dump()
+                    ],
+                    "deleted": [],
+                },
+                headers=host_hdr,
+            )
+            assert commit2.status_code == 201
+            assert commit2.json()["rev"] == 2
+
+            # 4. Release Host lock -> Admin mutations now auto-commit snapshots & emit SSE!
+            assert (
+                await client.delete(ROUTE_WORLD_SESSION, headers=host_hdr)
+            ).status_code == 204
+
+            app.state.recent_events.clear()
+            save_props = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                json={"path": "server.properties", "content": "motd=UnifiedV3\n"},
+                headers=hdr,
+            )
+            assert save_props.status_code == 200, save_props.text
+            rev_after_props = save_props.json()["rev"]
+            assert isinstance(rev_after_props, int) and rev_after_props == 3
+            events_props = [ev["event"] for ev in app.state.recent_events]
+            assert "snapshot_committed" in events_props
+            assert "resync_required" in events_props
+
+            # Latest snapshot includes BOTH server.properties & preserved world/data/snap_only.txt!
+            snap3, _ = await app.state.snapshot_store.get_snapshot(rev_after_props)
+            snap3_paths = {f.path for f in snap3.files}
+            assert "world/data/snap_only.txt" in snap3_paths
+            assert "server.properties" in snap3_paths
+
+            # Chunked upload auto-commits rev 4.
+            up_data = b"uploaded-admin-asset"
+            init_r = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/init",
+                json={
+                    "path": "world/admin_note.bin",
+                    "total_bytes": len(up_data),
+                    "chunk_size": 64,
+                },
+                headers=hdr,
+            )
+            assert init_r.status_code == 201
+            uid = init_r.json()["upload_id"]
+            assert (
+                await client.post(
+                    f"{ROUTE_ADMIN_API_PREFIX}/files/upload/chunk",
+                    content=up_data,
+                    headers={
+                        **hdr,
+                        "Content-Type": "application/octet-stream",
+                        "X-Upload-Id": uid,
+                        "X-Chunk-Index": "0",
+                    },
+                )
+            ).status_code == 200
+            comp_r = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete",
+                json={"upload_id": uid, "blake3_hex": blake3_bytes(up_data)},
+                headers=hdr,
+            )
+            assert comp_r.status_code == 200
+            assert comp_r.json()["rev"] == 4
+
+            # Addon upload + toggle + delete each auto-commit snapshots.
+            jar_bytes = _build_plugin_jar(name="UnifiedPlugin", version="1.0.0")
+            addon_up = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/addons/plugins/upload",
+                content=jar_bytes,
+                headers={
+                    **hdr,
+                    "Content-Type": "application/octet-stream",
+                    "X-Filename": "UnifiedPlugin-1.0.0.jar",
+                },
+            )
+            assert addon_up.status_code == 201
+            assert addon_up.json()["rev"] == 5
+
+            # Player list mutation auto-commits snapshot rev 6.
+            wl_resp = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/players/whitelist",
+                json={"name": "Notch"},
+                headers=hdr,
+            )
+            assert wl_resp.status_code == 200
+            assert await app.state.snapshot_store.head_rev() == 6
+
+            # 5. Unlocked rollback to rev 1 succeeds, commits rev 7, and materializes world_data!
+            rb_ok = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                json={"confirm_rev": 1},
+                headers=hdr,
+            )
+            assert rb_ok.status_code == 200, rb_ok.text
+            assert rb_ok.json()["new_rev"] == 7
+            assert (
+                settings.resolved_world_dir / "world" / "data" / "snap_only.txt"
+            ).read_bytes() == snap_bytes
 

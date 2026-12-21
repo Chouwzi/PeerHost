@@ -1104,6 +1104,8 @@ def _publish_resync_required(
 
 def _iter_world_snapshot_candidates(
     world_store: WorldStore,
+    *,
+    include_admin_managed: bool = True,
 ) -> list[tuple[str, Path, os.stat_result]]:
     """Collect sorted policy-allowed regular files under ``world_dir`` without reading content."""
     world_dir = world_store.world_dir
@@ -1137,7 +1139,13 @@ def _iter_world_snapshot_candidates(
                 continue
             if has_symlink_component(resolved_root, rel_path):
                 continue
-            allowed, _ = policy.can_upload(rel_path)
+            if include_admin_managed:
+                allowed = (
+                    policy.should_include_in_manifest(rel_path)
+                    and policy.can_admin_access(rel_path)[0]
+                )
+            else:
+                allowed = policy.can_upload(rel_path)[0]
             if not allowed:
                 continue
             found.append((rel_path, candidate, st))
@@ -1705,6 +1713,7 @@ async def _commit_admin_world_snapshot(
     event_bus: EventBus,
     ws_hub: WsHub,
     note: str,
+    explicit_deleted: Sequence[str] = (),
 ) -> SnapshotSummary:
     """Stream files from ``world_dir`` into CAS blobs and commit an atomic admin snapshot.
 
@@ -1802,6 +1811,17 @@ async def _commit_admin_world_snapshot(
                 ]
                 deleted_paths = sorted(set(missing_admin) | set(missing_uploadable))
 
+        if explicit_deleted:
+            prev_paths = {f.path for f in prev_detail.files} if head > 0 else set()
+            valid_explicit = [
+                p
+                for p in explicit_deleted
+                if p in prev_paths and world_store.policy.can_admin_access(p)[0]
+            ]
+            deleted_paths = sorted(set(deleted_paths) | set(valid_explicit))
+        has_admin_managed_spec = any(
+            not world_store.policy.can_upload(spec.path)[0] for spec in specs
+        )
         epoch = max(await session_store.get_epoch(), await snapshot_store.max_epoch())
         clean_note = sanitize_terminal_text(note, allow_newlines=False).strip()[:512]
         detail = await snapshot_store.commit_snapshot(
@@ -1816,7 +1836,7 @@ async def _commit_admin_world_snapshot(
             raw_bytes_equivalent=total_raw,
             uploaded_bytes=uploaded_bytes,
             include_files=False,
-            bypass_host_policy=bool(deleted_paths),
+            bypass_host_policy=bool(deleted_paths) or has_admin_managed_spec,
         )
     except BlobTooLargeError as exc:
         raise AdminApiError(
@@ -1853,6 +1873,72 @@ async def _commit_admin_world_snapshot(
         request.app.state, event_id=event_id, event="snapshot_committed", data=event_payload
     )
     return summary
+
+
+async def _ensure_admin_mutation_session_unlocked(
+    *,
+    session_store: SessionStore,
+    audit_log: AuditLogStore,
+    action: str,
+    target: str,
+    client_ip: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Fence Admin world/snapshot mutations while an active Host holds the lease (BUG-V3-04)."""
+    detail = await session_store.get_active_session_detail()
+    if detail["is_locked"] and not force:
+        active_host = detail.get("host_id") or "unknown"
+        await _audit(
+            audit_log,
+            action=action,
+            target=target,
+            client_ip=client_ip,
+            result="denied",
+            detail=f"session_locked host={active_host}",
+        )
+        raise AdminApiError(
+            status.HTTP_409_CONFLICT,
+            f"Cannot perform {action} while active Host {active_host!r} holds the session lock. "
+            "Release or hand off the active session first.",
+            code="SESSION_LOCKED",
+        )
+    return detail
+
+
+def _is_live_region_target(path: str) -> bool:
+    try:
+        norm = normalize_rel_path(path).casefold()
+    except PathTraversalError:
+        return False
+    return norm.endswith(".mca") or norm.endswith(".mcc")
+
+
+async def _commit_admin_mutation_if_enabled(
+    *,
+    request: Request,
+    world_store: WorldStore,
+    snapshot_store: SnapshotStore,
+    session_store: SessionStore,
+    event_bus: EventBus,
+    note: str,
+    session_locked: bool,
+    explicit_deleted: Sequence[str] = (),
+) -> int | None:
+    """Auto-commit a V3 admin snapshot after unlocked disk mutations (BUG-V3-04)."""
+    if session_locked:
+        return None
+    ws_hub: WsHub = request.app.state.ws_hub
+    summary = await _commit_admin_world_snapshot(
+        request=request,
+        world_store=world_store,
+        snapshot_store=snapshot_store,
+        session_store=session_store,
+        event_bus=event_bus,
+        ws_hub=ws_hub,
+        note=note,
+        explicit_deleted=explicit_deleted,
+    )
+    return summary.rev
 
 
 async def _resolve_online_player_uuid(
@@ -2669,7 +2755,14 @@ async def admin_rollback_snapshot(
         )
 
     async with session_store.maintenance_lock("admin_rollback"):
-        session_detail = await session_store.get_active_session_detail()
+        session_detail = await _ensure_admin_mutation_session_unlocked(
+            session_store=session_store,
+            audit_log=audit_log,
+            action="snapshot.rollback",
+            target=f"rev:{rev}",
+            client_ip=client_ip,
+            force=False,
+        )
         current_epoch = int(session_detail["host_epoch"])
         try:
             detail = await snapshot_store.rollback_snapshot(
@@ -2958,6 +3051,8 @@ async def admin_save_file_content(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -2965,27 +3060,51 @@ async def admin_save_file_content(
 ) -> dict[str, Any]:
     """Validate and atomically save an inline UTF-8 text file (blocks ``rcon.password``)."""
     payload = await parse_json_model(request, AdminSaveFileContentRequest)
-    try:
-        res = await anyio.to_thread.run_sync(
-            lambda: admin_files.write_text_file(
-                payload.path,
-                payload.content,
-                expected_mtime_ns=payload.expected_mtime_ns,
-                force=payload.force,
+    async with session_store.maintenance_lock("admin_file_write"):
+        session_detail = await session_store.get_active_session_detail()
+        if (
+            session_detail["is_locked"]
+            and not payload.force
+            and not _is_live_region_target(payload.path)
+        ):
+            await _ensure_admin_mutation_session_unlocked(
+                session_store=session_store,
+                audit_log=audit_log,
+                action="file.write",
+                target=payload.path,
+                client_ip=client_ip,
+                force=False,
             )
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
-            action="file.write",
-            target=payload.path,
-            client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
-        )
-        _raise_from_admin_file_error(exc)
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: admin_files.write_text_file(
+                    payload.path,
+                    payload.content,
+                    expected_mtime_ns=payload.expected_mtime_ns,
+                    force=payload.force,
+                )
+            )
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="file.write",
+                target=payload.path,
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        committed_rev = await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin file write: {res.path}",
+            session_locked=bool(session_detail["is_locked"]),
+        )
     _publish_resync_required(request, event_bus, reason="admin_file_write", target=res.path)
     await _audit(
         audit_log,
@@ -3000,7 +3119,7 @@ async def admin_save_file_content(
         "size_bytes": res.size_bytes,
         "mtime_ns": res.mtime_ns,
         "mtime_ns_str": str(res.mtime_ns),
-        "rev": None,
+        "rev": committed_rev,
     }
 
 
@@ -3046,6 +3165,8 @@ async def admin_rename_file(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3053,24 +3174,50 @@ async def admin_rename_file(
 ) -> dict[str, str]:
     """Rename a file or directory enforcing hard-deny & executable policy on both ends."""
     payload = await parse_json_model(request, AdminRenameOrMoveRequest)
-    try:
-        src, dst = await anyio.to_thread.run_sync(
-            lambda: admin_files.rename_path(
-                payload.source, payload.destination, force=payload.force
+    async with session_store.maintenance_lock("admin_file_rename"):
+        session_detail = await session_store.get_active_session_detail()
+        if (
+            session_detail["is_locked"]
+            and not payload.force
+            and not _is_live_region_target(payload.source)
+            and not _is_live_region_target(payload.destination)
+        ):
+            await _ensure_admin_mutation_session_unlocked(
+                session_store=session_store,
+                audit_log=audit_log,
+                action="file.rename",
+                target=payload.source,
+                client_ip=client_ip,
+                force=False,
             )
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
-            action="file.rename",
-            target=payload.source,
-            client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
-        )
-        _raise_from_admin_file_error(exc)
+        try:
+            src, dst = await anyio.to_thread.run_sync(
+                lambda: admin_files.rename_path(
+                    payload.source, payload.destination, force=payload.force
+                )
+            )
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="file.rename",
+                target=payload.source,
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin file rename: {src} -> {dst}",
+            session_locked=bool(session_detail["is_locked"]),
+            explicit_deleted=(src,),
+        )
     _publish_resync_required(request, event_bus, reason="admin_file_rename", target=dst)
     await _audit(
         audit_log,
@@ -3088,6 +3235,8 @@ async def admin_move_file(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3095,24 +3244,50 @@ async def admin_move_file(
 ) -> dict[str, str]:
     """Move a file or directory enforcing hard-deny & executable policy on both ends."""
     payload = await parse_json_model(request, AdminRenameOrMoveRequest)
-    try:
-        src, dst = await anyio.to_thread.run_sync(
-            lambda: admin_files.move_path(
-                payload.source, payload.destination, force=payload.force
+    async with session_store.maintenance_lock("admin_file_move"):
+        session_detail = await session_store.get_active_session_detail()
+        if (
+            session_detail["is_locked"]
+            and not payload.force
+            and not _is_live_region_target(payload.source)
+            and not _is_live_region_target(payload.destination)
+        ):
+            await _ensure_admin_mutation_session_unlocked(
+                session_store=session_store,
+                audit_log=audit_log,
+                action="file.move",
+                target=payload.source,
+                client_ip=client_ip,
+                force=False,
             )
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
-            action="file.move",
-            target=payload.source,
-            client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
-        )
-        _raise_from_admin_file_error(exc)
+        try:
+            src, dst = await anyio.to_thread.run_sync(
+                lambda: admin_files.move_path(
+                    payload.source, payload.destination, force=payload.force
+                )
+            )
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="file.move",
+                target=payload.source,
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin file move: {src} -> {dst}",
+            session_locked=bool(session_detail["is_locked"]),
+            explicit_deleted=(src,),
+        )
     _publish_resync_required(request, event_bus, reason="admin_file_move", target=dst)
     await _audit(
         audit_log,
@@ -3131,6 +3306,8 @@ async def admin_delete_file(
     path: Annotated[str, Query()],
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3139,22 +3316,47 @@ async def admin_delete_file(
     force: Annotated[bool, Query()] = False,
 ) -> dict[str, Any]:
     """Safely delete a file or pre-walked directory subtree (never deletes world root)."""
-    try:
-        res = await anyio.to_thread.run_sync(
-            lambda: admin_files.delete_path(path, recursive=recursive, force=force)
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
-            action="file.delete",
-            target=path,
-            client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
-        )
-        _raise_from_admin_file_error(exc)
+    async with session_store.maintenance_lock("admin_file_delete"):
+        session_detail = await session_store.get_active_session_detail()
+        if (
+            session_detail["is_locked"]
+            and not force
+            and not _is_live_region_target(path)
+        ):
+            await _ensure_admin_mutation_session_unlocked(
+                session_store=session_store,
+                audit_log=audit_log,
+                action="file.delete",
+                target=path,
+                client_ip=client_ip,
+                force=False,
+            )
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: admin_files.delete_path(path, recursive=recursive, force=force)
+            )
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="file.delete",
+                target=path,
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin file delete: {res.deleted}",
+            session_locked=bool(session_detail["is_locked"]),
+            explicit_deleted=(res.deleted,) if not recursive else (),
+        )
     _publish_resync_required(request, event_bus, reason="admin_file_delete", target=res.deleted)
     await _audit(
         audit_log,
@@ -3320,11 +3522,26 @@ async def admin_upload_init(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
     """Initialize a chunked ``application/octet-stream`` upload session."""
     payload = await parse_json_model(request, AdminUploadInitRequest)
+    session_detail = await session_store.get_active_session_detail()
+    if (
+        session_detail["is_locked"]
+        and not payload.force
+        and not _is_live_region_target(payload.path)
+    ):
+        await _ensure_admin_mutation_session_unlocked(
+            session_store=session_store,
+            audit_log=audit_log,
+            action="file.upload_init",
+            target=payload.path,
+            client_ip=client_ip,
+            force=False,
+        )
     try:
         res = await anyio.to_thread.run_sync(
             lambda: admin_files.init_upload(
@@ -3435,6 +3652,8 @@ async def admin_upload_complete(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3442,25 +3661,36 @@ async def admin_upload_complete(
 ) -> dict[str, Any]:
     """Assemble and atomically commit a pending chunked upload session."""
     payload = await parse_json_model(request, AdminUploadCompleteRequest)
-    try:
-        res = await anyio.to_thread.run_sync(
-            lambda: admin_files.complete_upload(
-                payload.upload_id,
-                blake3_hex=payload.blake3_hex,
+    async with session_store.maintenance_lock("admin_file_upload"):
+        session_detail = await session_store.get_active_session_detail()
+        try:
+            res = await anyio.to_thread.run_sync(
+                lambda: admin_files.complete_upload(
+                    payload.upload_id,
+                    blake3_hex=payload.blake3_hex,
+                )
             )
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
-            action="file.upload_complete",
-            target=payload.upload_id,
-            client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
-        )
-        _raise_from_admin_file_error(exc)
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="file.upload_complete",
+                target=payload.upload_id,
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        committed_rev = await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin file upload: {res.path}",
+            session_locked=bool(session_detail["is_locked"]),
+        )
     _publish_resync_required(request, event_bus, reason="admin_file_upload", target=res.path)
     await _audit(
         audit_log,
@@ -3473,7 +3703,7 @@ async def admin_upload_complete(
     return {
         "path": res.path,
         "size_bytes": res.size_bytes,
-        "rev": None,
+        "rev": committed_rev,
     }
 
 
@@ -3525,6 +3755,8 @@ async def admin_upload_addon(
     _session: Annotated[AdminSession, Depends(_require_binary_mutation)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3594,7 +3826,26 @@ async def admin_upload_addon(
             with staged_path.open("rb") as src:
                 return admin_files.save_addon(valid_kind, decoded_name, src)
 
-        item = await anyio.to_thread.run_sync(_commit_jar)
+        async with session_store.maintenance_lock("admin_addon_upload"):
+            session_detail = await _ensure_admin_mutation_session_unlocked(
+                session_store=session_store,
+                audit_log=audit_log,
+                action="addon.upload",
+                target=f"{valid_kind}/{decoded_name}",
+                client_ip=client_ip,
+                force=False,
+            )
+            item = await anyio.to_thread.run_sync(_commit_jar)
+            world_store.invalidate_manifest_cache()
+            committed_rev = await _commit_admin_mutation_if_enabled(
+                request=request,
+                world_store=world_store,
+                snapshot_store=snapshot_store,
+                session_store=session_store,
+                event_bus=event_bus,
+                note=f"Admin addon upload: {valid_kind}/{item.filename}",
+                session_locked=bool(session_detail["is_locked"]),
+            )
     except AdminFileError as exc:
         await _audit(
             audit_log,
@@ -3610,7 +3861,6 @@ async def admin_upload_addon(
             with anyio.CancelScope(shield=True):
                 await anyio.to_thread.run_sync(unlink_quietly, tmp_path)
 
-    world_store.invalidate_manifest_cache()
     _publish_resync_required(
         request, event_bus, reason="admin_addon_upload", target=f"{valid_kind}/{item.filename}"
     )
@@ -3622,7 +3872,7 @@ async def admin_upload_addon(
         result="ok",
         detail=f"loader={item.metadata.loader} bytes={item.size_bytes}",
     )
-    return {"item": item.to_dict(), "rev": None}
+    return {"item": item.to_dict(), "rev": committed_rev}
 
 
 @router.patch(
@@ -3635,6 +3885,8 @@ async def admin_toggle_addon(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3644,22 +3896,40 @@ async def admin_toggle_addon(
     payload = await parse_optional_json_model(request, AdminToggleAddonRequest)
     valid_kind = _parse_addon_kind(kind)
     desired = payload.enabled if payload is not None else None
-    try:
-        item = await anyio.to_thread.run_sync(
-            lambda: admin_files.toggle_addon(valid_kind, name, enabled=desired)
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
+    async with session_store.maintenance_lock("admin_addon_toggle"):
+        session_detail = await _ensure_admin_mutation_session_unlocked(
+            session_store=session_store,
+            audit_log=audit_log,
             action="addon.toggle",
             target=f"{valid_kind}/{name}",
             client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
+            force=False,
         )
-        _raise_from_admin_file_error(exc)
+        try:
+            item = await anyio.to_thread.run_sync(
+                lambda: admin_files.toggle_addon(valid_kind, name, enabled=desired)
+            )
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="addon.toggle",
+                target=f"{valid_kind}/{name}",
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        committed_rev = await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin addon toggle: {valid_kind}/{item.filename}",
+            session_locked=bool(session_detail["is_locked"]),
+        )
     _publish_resync_required(
         request, event_bus, reason="admin_addon_toggle", target=f"{valid_kind}/{item.filename}"
     )
@@ -3671,7 +3941,7 @@ async def admin_toggle_addon(
         result="ok",
         detail=f"enabled={item.enabled}",
     )
-    return {"item": item.to_dict(), "rev": None}
+    return {"item": item.to_dict(), "rev": committed_rev}
 
 
 @router.delete(f"{ROUTE_ADMIN_API_PREFIX}/addons/{{kind}}/{{name}}", status_code=status.HTTP_200_OK)
@@ -3681,6 +3951,8 @@ async def admin_delete_addon(
     request: Request,
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3688,20 +3960,38 @@ async def admin_delete_addon(
 ) -> dict[str, Any]:
     """Delete a direct ``.jar`` or ``.jar.disabled`` addon file."""
     valid_kind = _parse_addon_kind(kind)
-    try:
-        deleted = await anyio.to_thread.run_sync(admin_files.delete_addon, valid_kind, name)
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
+    async with session_store.maintenance_lock("admin_addon_delete"):
+        session_detail = await _ensure_admin_mutation_session_unlocked(
+            session_store=session_store,
+            audit_log=audit_log,
             action="addon.delete",
             target=f"{valid_kind}/{name}",
             client_ip=client_ip,
-            result="denied" if exc.status_code == 403 else "error",
-            detail=exc.code,
+            force=False,
         )
-        _raise_from_admin_file_error(exc)
+        try:
+            deleted = await anyio.to_thread.run_sync(admin_files.delete_addon, valid_kind, name)
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="addon.delete",
+                target=f"{valid_kind}/{name}",
+                client_ip=client_ip,
+                result="denied" if exc.status_code == 403 else "error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        committed_rev = await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin addon delete: {valid_kind}/{deleted}",
+            session_locked=bool(session_detail["is_locked"]),
+        )
     _publish_resync_required(
         request, event_bus, reason="admin_addon_delete", target=f"{valid_kind}/{deleted}"
     )
@@ -3712,7 +4002,7 @@ async def admin_delete_addon(
         client_ip=client_ip,
         result="ok",
     )
-    return {"deleted": deleted, "rev": None}
+    return {"deleted": deleted, "rev": committed_rev}
 
 
 # ---------------------------------------------------------------------------
@@ -3912,6 +4202,8 @@ async def admin_add_player_list_entry(
     settings: Annotated[ServerSettings, Depends(get_settings)],
     proxy: Annotated[ProxyPort, Depends(get_proxy)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -3956,37 +4248,48 @@ async def admin_add_player_list_entry(
             entry_dict["uuid"] = resolved_uuid
 
     allow_offline_uuid = (not settings.proxy_enabled) or allow_offline_flag
-    try:
-        updated = await anyio.to_thread.run_sync(
-            lambda: admin_files.add_player_list_entry(
-                typed_name,
-                entry_dict,
-                allow_offline_uuid=allow_offline_uuid,
+    async with session_store.maintenance_lock("admin_player_list_add"):
+        session_detail = await session_store.get_active_session_detail()
+        try:
+            updated = await anyio.to_thread.run_sync(
+                lambda: admin_files.add_player_list_entry(
+                    typed_name,
+                    entry_dict,
+                    allow_offline_uuid=allow_offline_uuid,
+                )
             )
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
-            action="player_list.add",
-            target=f"{typed_name}:{target_label}",
-            client_ip=client_ip,
-            result="error",
-            detail=exc.code,
-        )
-        if exc.code == "UUID_REQUIRED":
-            raise AdminApiError(
-                status.HTTP_400_BAD_REQUEST,
-                (
-                    "Player is currently offline on the Game Proxy; supply the verified "
-                    "Mojang UUID explicitly (Host-writable usercache.json is not trusted "
-                    "for ops, whitelist, or banned-players), or set allow_offline_uuid=true "
-                    "for offline-mode servers."
-                ),
-                code="UUID_REQUIRED",
-            ) from exc
-        _raise_from_admin_file_error(exc)
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="player_list.add",
+                target=f"{typed_name}:{target_label}",
+                client_ip=client_ip,
+                result="error",
+                detail=exc.code,
+            )
+            if exc.code == "UUID_REQUIRED":
+                raise AdminApiError(
+                    status.HTTP_400_BAD_REQUEST,
+                    (
+                        "Player is currently offline on the Game Proxy; supply the verified "
+                        "Mojang UUID explicitly (Host-writable usercache.json is not trusted "
+                        "for ops, whitelist, or banned-players), or set allow_offline_uuid=true "
+                        "for offline-mode servers."
+                    ),
+                    code="UUID_REQUIRED",
+                ) from exc
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin player list add: {typed_name}:{target_label}",
+            session_locked=bool(session_detail["is_locked"]),
+        )
     _publish_resync_required(
         request, event_bus, reason="admin_player_list_add", target=f"{typed_name}:{target_label}"
     )
@@ -4007,6 +4310,8 @@ async def admin_delete_player_list_entry(
     target: Annotated[str, Query(min_length=1, max_length=128)],
     _session: Annotated[AdminSession, Depends(_require_empty_or_json_mutation)],
     admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
+    session_store: Annotated[SessionStore, Depends(get_session_store)],
+    snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
@@ -4014,22 +4319,33 @@ async def admin_delete_player_list_entry(
 ) -> dict[str, Any]:
     """Delete a player list entry via ``?target=`` so CIDR slashes (``10.0.0.0/8``) stay safe."""
     typed_name = _parse_player_list_name(list_name)
-    try:
-        updated = await anyio.to_thread.run_sync(
-            admin_files.remove_player_list_entry, typed_name, target
-        )
-    except AdminFileError as exc:
-        await _audit(
-            audit_log,
-            action="player_list.remove",
-            target=f"{typed_name}:{target}",
-            client_ip=client_ip,
-            result="error",
-            detail=exc.code,
-        )
-        _raise_from_admin_file_error(exc)
+    async with session_store.maintenance_lock("admin_player_list_remove"):
+        session_detail = await session_store.get_active_session_detail()
+        try:
+            updated = await anyio.to_thread.run_sync(
+                admin_files.remove_player_list_entry, typed_name, target
+            )
+        except AdminFileError as exc:
+            await _audit(
+                audit_log,
+                action="player_list.remove",
+                target=f"{typed_name}:{target}",
+                client_ip=client_ip,
+                result="error",
+                detail=exc.code,
+            )
+            _raise_from_admin_file_error(exc)
 
-    world_store.invalidate_manifest_cache()
+        world_store.invalidate_manifest_cache()
+        await _commit_admin_mutation_if_enabled(
+            request=request,
+            world_store=world_store,
+            snapshot_store=snapshot_store,
+            session_store=session_store,
+            event_bus=event_bus,
+            note=f"Admin player list remove: {typed_name}:{target}",
+            session_locked=bool(session_detail["is_locked"]),
+        )
     _publish_resync_required(
         request, event_bus, reason="admin_player_list_remove", target=f"{typed_name}:{target}"
     )

@@ -1,5 +1,5 @@
 import { Fragment } from "preact";
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { ApiError, api } from "../api/client";
 import type {
   GcResponse,
@@ -19,14 +19,18 @@ import {
 } from "../components/Icons";
 import { Modal } from "../components/Modal";
 import { StatusBadge } from "../components/StatusBadge";
+import { SnapshotTransferChart } from "../components/TelemetryChart";
 import { useToast } from "../components/Toast";
 import {
   computeSavingsRatio,
   formatBytes,
   formatDateTime,
   formatRatio,
+  snapshotKindKey,
 } from "../lib/format";
 import { useI18n } from "../lib/i18n";
+
+const SNAPSHOT_KINDS = ["auto", "manual", "handoff", "rollback", "admin"] as const;
 
 export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
   const { t } = useI18n();
@@ -36,6 +40,9 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [triggerBusy, setTriggerBusy] = useState(false);
+
+  const [kindFilter, setKindFilter] = useState<string>("ALL");
+  const [searchFilter, setSearchFilter] = useState("");
 
   const [expandedRev, setExpandedRev] = useState<number | null>(null);
   const [diffs, setDiffs] = useState<Record<number, SnapshotDiffResponse>>({});
@@ -160,6 +167,22 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
 
   const stats = data?.stats;
   const snapshots = data?.snapshots ?? [];
+
+  const filteredSnapshots = useMemo(() => {
+    const q = searchFilter.trim().toLowerCase();
+    return snapshots.filter((snap) => {
+      if (kindFilter !== "ALL" && snap.kind !== kindFilter) return false;
+      if (!q) return true;
+      return (
+        String(snap.rev).includes(q) ||
+        `rev ${snap.rev}`.includes(q) ||
+        (snap.host_id ?? "").toLowerCase().includes(q) ||
+        (snap.actor ?? "").toLowerCase().includes(q) ||
+        (snap.note ?? "").toLowerCase().includes(q)
+      );
+    });
+  }, [snapshots, kindFilter, searchFilter]);
+
   const restoreMatches =
     restoreTarget !== null && restoreInput.trim() === String(restoreTarget.rev);
 
@@ -247,13 +270,56 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
         </div>
       </section>
 
+      {/* Interactive snapshot upload vs raw world size chart */}
+      <SnapshotTransferChart snapshots={snapshots} />
+
       <section class="panel">
-        {snapshots.length === 0 ? (
+        {snapshots.length > 0 ? (
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <button
+                type="button"
+                class={kindFilter === "ALL" ? "chip chip-active" : "chip"}
+                onClick={() => setKindFilter("ALL")}
+              >
+                {t("allKinds")}
+              </button>
+              {SNAPSHOT_KINDS.map((k) => {
+                const key = snapshotKindKey(k);
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    class={kindFilter === k ? "chip chip-active" : "chip"}
+                    onClick={() => setKindFilter(k)}
+                  >
+                    {key ? t(key) : k}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              type="search"
+              class="input input-sm search-input-w"
+              placeholder={t("search")}
+              value={searchFilter}
+              onInput={(e) => setSearchFilter((e.target as HTMLInputElement).value)}
+            />
+          </div>
+        ) : null}
+
+        {filteredSnapshots.length === 0 ? (
           <div class="empty-state">
             <div class="empty-title">
-              {loading ? t("loading") : t("noSnapshotsTitle")}
+              {loading
+                ? t("loading")
+                : snapshots.length > 0
+                  ? t("noResults")
+                  : t("noSnapshotsTitle")}
             </div>
-            {!loading ? <p class="empty-desc">{t("noSnapshotsDesc")}</p> : null}
+            {!loading && snapshots.length === 0 ? (
+              <p class="empty-desc">{t("noSnapshotsDesc")}</p>
+            ) : null}
           </div>
         ) : (
           <div class="table-wrap">
@@ -263,7 +329,6 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                   <th>{t("colRevision")}</th>
                   <th>{t("colTime")}</th>
                   <th>{t("colHost")}</th>
-                  <th class="col-num">{t("colEpoch")}</th>
                   <th>{t("colKind")}</th>
                   <th class="col-num">{t("colChanges")}</th>
                   <th class="col-num">{t("colUploaded")}</th>
@@ -272,13 +337,22 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                 </tr>
               </thead>
               <tbody>
-                {snapshots.map((snap) => {
+                {filteredSnapshots.map((snap) => {
                   const isExpanded = expandedRev === snap.rev;
                   const diff = diffs[snap.rev];
+                  const kindKey = snapshotKindKey(snap.kind);
                   const ratio = computeSavingsRatio(
                     snap.uploaded_bytes,
                     snap.raw_bytes_equivalent || snap.total_raw_bytes,
                   );
+                  const changeParts = [`${snap.changed_files} ${t("filesShort")}`];
+                  if (snap.changed_chunks !== undefined && snap.changed_chunks > 0) {
+                    changeParts.push(`${snap.changed_chunks} ${t("chunksShort")}`);
+                  }
+                  if (snap.deleted_files > 0) {
+                    changeParts.push(`-${snap.deleted_files} ${t("deletedShort")}`);
+                  }
+
                   return (
                     <Fragment key={snap.rev}>
                       <tr class={isExpanded ? "row-selected" : undefined}>
@@ -293,8 +367,12 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                         <td class="tnum text-secondary nowrap">
                           {formatDateTime(snap.created_at)}
                         </td>
-                        <td class="mono nowrap">{snap.host_id || snap.actor || "-"}</td>
-                        <td class="col-num tnum nowrap">e{snap.host_epoch}</td>
+                        <td
+                          class="mono nowrap"
+                          title={`${t("epoch")} #${snap.host_epoch}`}
+                        >
+                          {snap.host_id || snap.actor || "-"}
+                        </td>
                         <td class="nowrap">
                           <StatusBadge
                             tone={
@@ -307,16 +385,10 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                                     : "neutral"
                             }
                           >
-                            {snap.kind}
+                            {kindKey ? t(kindKey) : snap.kind}
                           </StatusBadge>
                         </td>
-                        <td class="col-num tnum nowrap">
-                          {snap.changed_files}f
-                          {snap.changed_chunks !== undefined
-                            ? ` / ${snap.changed_chunks}c`
-                            : ""}
-                          {snap.deleted_files > 0 ? ` (-${snap.deleted_files})` : ""}
-                        </td>
+                        <td class="col-num tnum nowrap">{changeParts.join(", ")}</td>
                         <td class="col-num tnum nowrap">
                           {formatBytes(snap.uploaded_bytes)} /{" "}
                           <span class="text-muted">
@@ -341,11 +413,12 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                             </button>
                             <a
                               href={api.snapshotArchiveUrl(snap.rev)}
-                              class="btn btn-ghost btn-sm"
+                              class="btn btn-ghost btn-icon-sm"
+                              title={t("downloadArchive")}
+                              aria-label={t("downloadArchive")}
                               download
                             >
-                              <IconDownload size={13} />
-                              <span>{t("downloadArchive")}</span>
+                              <IconDownload size={14} />
                             </a>
                             <button
                               type="button"
@@ -365,10 +438,11 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                       </tr>
                       {isExpanded ? (
                         <tr class="row-detail">
-                          <td colSpan={9}>
-                            {snap.note ? (
-                              <p class="field-hint">{snap.note}</p>
-                            ) : null}
+                          <td colSpan={8}>
+                            <p class="field-hint">
+                              {t("epoch")} #{snap.host_epoch}
+                              {snap.note ? ` - ${snap.note}` : ""}
+                            </p>
                             {diffLoading === snap.rev ? (
                               <div class="text-muted">{t("diffLoading")}</div>
                             ) : diffError ? (
@@ -409,7 +483,7 @@ export function SnapshotsView({ refreshTick }: { refreshTick: number }) {
                                         <div key={e.path} class="diff-item text-warn">
                                           ~ {e.path}
                                           {e.changed_chunks
-                                            ? ` (${e.changed_chunks} chunks)`
+                                            ? ` (${e.changed_chunks} ${t("chunksShort")})`
                                             : ""}
                                         </div>
                                       ))

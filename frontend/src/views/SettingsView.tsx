@@ -6,11 +6,11 @@ import {
   type SettingsResponse,
   type TunnelProvider,
 } from "../api/types";
-import { IconAlert, IconCopy, IconRefresh } from "../components/Icons";
+import { IconAlert, IconChevronDown, IconChevronRight, IconCopy, IconRefresh } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
 import { formatBytes } from "../lib/format";
-import { useI18n } from "../lib/i18n";
+import { translateEnvDescription, useI18n } from "../lib/i18n";
 import { parseJvmMemoryMb } from "../lib/validators";
 
 const TUNNEL_OPTIONS: ReadonlyArray<TunnelProvider> = [
@@ -28,7 +28,7 @@ function parseOptionalInt(raw: string): number | null {
 }
 
 export function SettingsView({ refreshTick }: { refreshTick: number }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const toast = useToast();
 
   const [data, setData] = useState<SettingsResponse | null>(null);
@@ -38,6 +38,7 @@ export function SettingsView({ refreshTick }: { refreshTick: number }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [snippetOpen, setSnippetOpen] = useState(false);
   const isDirtyRef = useRef(false);
 
   const hydrate = useCallback((res: SettingsResponse) => {
@@ -478,14 +479,31 @@ export function SettingsView({ refreshTick }: { refreshTick: number }) {
             <p class="panel-subtitle">{t("secEnvSub")}</p>
           </div>
           {data?.env_snippet ? (
-            <button
-              type="button"
-              class="btn btn-secondary btn-sm"
-              onClick={() => void copySnippet()}
-            >
-              <IconCopy size={13} />
-              <span>{t("copySnippet")}</span>
-            </button>
+            <div class="toolbar-group">
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                aria-expanded={snippetOpen}
+                onClick={() => setSnippetOpen((v) => !v)}
+              >
+                {snippetOpen ? (
+                  <IconChevronDown size={13} />
+                ) : (
+                  <IconChevronRight size={13} />
+                )}
+                <span>
+                  {snippetOpen ? t("hideEnvSnippet") : t("showEnvSnippet")}
+                </span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary btn-sm"
+                onClick={() => void copySnippet()}
+              >
+                <IconCopy size={13} />
+                <span>{t("copySnippet")}</span>
+              </button>
+            </div>
           ) : null}
         </div>
         <div class="table-wrap">
@@ -506,13 +524,15 @@ export function SettingsView({ refreshTick }: { refreshTick: number }) {
                       {item.configured ? t("configured") : t("unset")}
                     </StatusBadge>
                   </td>
-                  <td class="text-secondary">{item.description}</td>
+                  <td class="text-secondary">
+                    {translateEnvDescription(locale, item.key, item.description)}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-        {data?.env_snippet ? (
+        {data?.env_snippet && snippetOpen ? (
           <div class="panel-body">
             <div class="field">
               <span class="field-label">{t("envSnippetTitle")}</span>

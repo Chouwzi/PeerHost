@@ -9,7 +9,7 @@ import type {
   TelemetryResponse,
 } from "./api/types";
 import { CommandPalette } from "./components/CommandPalette";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, type NavBadges } from "./components/Sidebar";
 import {
   ToastContext,
   ToastStack,
@@ -34,7 +34,11 @@ import {
   type ThemeMode,
 } from "./lib/theme";
 import { AddonsView } from "./views/AddonsView";
-import { ConsoleView, type ConsoleBufferLine } from "./views/ConsoleView";
+import {
+  ConsoleView,
+  type ConsoleBufferLine,
+  type ConsoleTab,
+} from "./views/ConsoleView";
 import { FailoverView } from "./views/FailoverView";
 import { FilesView } from "./views/FilesView";
 import { LoginView } from "./views/LoginView";
@@ -47,8 +51,9 @@ type AuthPhase = "checking" | "disabled" | "unauthenticated" | "authenticated";
 
 const CONSOLE_RING_MAX = 2000;
 const EVENT_RING_MAX = 500;
-const SPARK_HISTORY_MAX = 30;
+const SPARK_HISTORY_MAX = 60;
 const TELEMETRY_POLL_MS = 5000;
+const ORPHAN_WARN_THRESHOLD_BYTES = 5 * 1024 * 1024;
 const MC_LOG_LEVEL_RE = /\[[^\]\r\n]*\/(WARN(?:ING)?|ERROR|FATAL|SEVERE|DEBUG|TRACE)\]/i;
 
 function normalizeConsoleLevel(raw: string): ConsoleLevel {
@@ -75,12 +80,16 @@ export function App() {
   const { route, navigate } = useAdminRouter();
 
   const [locale, setLocaleState] = useState<Locale>(() => readStoredLocale());
+  const localeRef = useRef<Locale>(locale);
+  localeRef.current = locale;
+
   const [theme, setThemeState] = useState<ThemeMode>(() => readStoredTheme());
   const [authPhase, setAuthPhase] = useState<AuthPhase>("checking");
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [consoleTab, setConsoleTab] = useState<ConsoleTab>("console");
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastSeq = useRef(1);
@@ -137,12 +146,21 @@ export function App() {
   const pushToast = useCallback((tone: ToastTone, message: string) => {
     const id = toastSeq.current++;
     setToasts((prev) => [...prev.slice(-3), { id, tone, message }]);
+    const ttlMs = tone === "danger" || tone === "warn" ? 8000 : 4500;
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 4500);
+    }, ttlMs);
   }, []);
 
   const toastValue = useMemo(() => ({ push: pushToast }), [pushToast]);
+
+  const openConsoleTab = useCallback(
+    (tab: ConsoleTab) => {
+      setConsoleTab(tab);
+      navigate("console");
+    },
+    [navigate],
+  );
 
   const checkSession = useCallback(async (signal?: AbortSignal) => {
     setAuthPhase("checking");
@@ -220,7 +238,6 @@ export function App() {
     setAuditTick((n) => n + 1);
   }, [fetchTelemetry]);
 
-  // Single shared SSE stream + periodic telemetry poll while authenticated
   useEffect(() => {
     if (authPhase !== "authenticated") {
       eventStream.stop();
@@ -262,7 +279,7 @@ export function App() {
         id: evt.id,
         event: evt.event,
         ts: evt.ts,
-        summary: summarizeSseEvent(evt),
+        summary: summarizeSseEvent(evt, localeRef.current),
         data: evt.data,
       };
       setLiveEvents((prev) => [record, ...prev].slice(0, EVENT_RING_MAX));
@@ -312,7 +329,6 @@ export function App() {
     };
   }, [authPhase, fetchTelemetry]);
 
-  // Global Cmd/Ctrl+K quick jump shortcut
   useEffect(() => {
     if (authPhase !== "authenticated") return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -366,6 +382,30 @@ export function App() {
       ? telemetry.session.host_id
       : null;
 
+  const consoleErrorCount = useMemo(
+    () => consoleLines.reduce((acc, l) => acc + (l.level === "ERROR" ? 1 : 0), 0),
+    [consoleLines],
+  );
+
+  const navBadges = useMemo<NavBadges>(() => {
+    const hs = telemetry?.handoff?.state;
+    const handoffAlert =
+      hs === "ABORT"
+        ? "abort"
+        : hs === "DRAINING" ||
+            hs === "FLUSHING" ||
+            hs === "PROMOTING" ||
+            hs === "TRANSFERRING"
+          ? "active"
+          : null;
+    return {
+      onlinePlayers: telemetry?.proxy_enabled ? telemetry.online_players : 0,
+      handoffAlert,
+      orphanWarn: (telemetry?.orphan_blob_bytes ?? 0) >= ORPHAN_WARN_THRESHOLD_BYTES,
+      consoleErrors: consoleErrorCount,
+    };
+  }, [telemetry, consoleErrorCount]);
+
   return (
     <I18nContext.Provider value={i18nValue}>
       <ToastContext.Provider value={toastValue}>
@@ -398,6 +438,7 @@ export function App() {
               onOpenPalette={() => setPaletteOpen(true)}
               sseState={sseState}
               activeHostId={activeHostId}
+              badges={navBadges}
               theme={theme}
               onCycleTheme={cycleTheme}
               onToggleLocale={toggleLocale}
@@ -413,8 +454,13 @@ export function App() {
                     liveEvents={liveEvents}
                     loading={telemetryLoading}
                     error={telemetryError}
-                    onRefresh={() => void fetchTelemetry()}
+                    failoverTick={failoverTick}
+                    onRefresh={() => {
+                      void fetchTelemetry();
+                      setFailoverTick((n) => n + 1);
+                    }}
                     onNavigate={navigate}
+                    onOpenEvents={() => openConsoleTab("events")}
                   />
                 ) : route === "failover" ? (
                   <FailoverView refreshTick={failoverTick} />
@@ -434,6 +480,8 @@ export function App() {
                     activeHostId={activeHostId}
                     consoleLines={consoleLines}
                     events={liveEvents}
+                    activeTab={consoleTab}
+                    onTabChange={setConsoleTab}
                     onClearConsole={() => setConsoleLines([])}
                     onClearEvents={() => setLiveEvents([])}
                     onAppendLocalLine={appendLocalConsoleLine}
@@ -447,6 +495,7 @@ export function App() {
               open={paletteOpen}
               onClose={() => setPaletteOpen(false)}
               onNavigate={navigate}
+              onOpenConsoleTab={openConsoleTab}
               onCycleTheme={cycleTheme}
               onToggleLocale={toggleLocale}
               onRefresh={triggerGlobalRefresh}

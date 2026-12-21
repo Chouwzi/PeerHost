@@ -274,6 +274,7 @@ class WsHub:
         auth_failure_limiter: RateLimiter | None = None,
         revoked_jti_limiter: RateLimiter | None = None,
         get_head_rev: Callable[[], int] | None = None,
+        get_head_world_bytes: Callable[[], int] | None = None,
         limbo_server: str = DEFAULT_LIMBO_SERVER,
         max_connections: int = WS_MAX_CONNECTIONS,
         max_preauth_per_ip: int = WS_MAX_PREAUTH_PER_IP,
@@ -333,6 +334,7 @@ class WsHub:
             revoked_jti_limiter if revoked_jti_limiter is not None else auth_failure_limiter
         )
         self._get_head_rev_cb = get_head_rev
+        self._get_head_world_bytes_cb = get_head_world_bytes
         self._limbo_server = validate_safe_identifier(limbo_server, name="limbo_server")
 
         self._max_connections = max_connections
@@ -480,6 +482,18 @@ class WsHub:
         raw = self._get_head_rev_cb()
         return max(0, int(raw))
 
+    def sync_head_world_bytes(self, total_raw_bytes: int | None = None) -> int:
+        """Propagate latest head snapshot ``total_raw_bytes`` into ``election.set_world_bytes``."""
+        if total_raw_bytes is not None:
+            resolved = max(0, int(total_raw_bytes))
+            self._election.set_world_bytes(resolved)
+            return resolved
+        if self._get_head_world_bytes_cb is not None:
+            resolved = max(0, int(self._get_head_world_bytes_cb()))
+            self._election.set_world_bytes(resolved)
+            return resolved
+        return self._election.world_bytes
+
     def _publish(
         self,
         event: str,
@@ -531,6 +545,7 @@ class WsHub:
         head_rev: int | None = None,
     ) -> list[PeerRankEntry]:
         """Return deterministic peer rankings using current election state."""
+        self.sync_head_world_bytes()
         resolved_head = self._get_head_rev() if head_rev is None else head_rev
         return self._election.rank(active_host_id, resolved_head, now=self._clock())
 
@@ -743,6 +758,7 @@ class WsHub:
         return sent
 
     def _publish_ranking(self, active_host_id: str | None, head_rev: int) -> None:
+        self.sync_head_world_bytes()
         ranked = self._election.rank(active_host_id, head_rev, now=self._clock())
         standby_id = next((item.host_id for item in ranked if item.role == "standby"), None)
         self._publish(
@@ -1757,6 +1773,7 @@ class WsHub:
 
             if is_active_host and elapsed >= self._suspect_seconds and not conn.suspect:
                 conn.suspect = True
+                self.sync_head_world_bytes()
                 standby_id = self._election.designated_standby(conn.host_id, head_rev, now=now)
                 self._publish(
                     "peer_suspect",
@@ -1932,6 +1949,7 @@ class WsHub:
         head_rev: int,
         now: float,
     ) -> str | None:
+        self.sync_head_world_bytes()
         for entry in self._election.rank(exclude_host_id, head_rev, now=now):
             if not entry.eligible or entry.role == "active":
                 continue
@@ -2225,6 +2243,7 @@ class WsHub:
                         f"Target peer {resolved_target!r} does not have 'host' privileges."
                     )
                 # SEC-30: Refuse explicit handoff to a peer with opt_in_host=False.
+                self.sync_head_world_bytes()
                 ranked_entries = self._election.rank(
                     source_host_id, head_rev, now=self._clock()
                 )

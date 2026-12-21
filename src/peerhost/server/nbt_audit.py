@@ -29,10 +29,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from peerhost.shared.anvil import (
+    BLOB_CODEC_CANONICAL_NBT,
     COMPRESSION_GZIP,
     COMPRESSION_UNCOMPRESSED,
     COMPRESSION_ZLIB,
     EXTERNAL_CHUNK_FLAG,
+    FIXED_64K_BLOCK_BYTES,
     FIXED_BLOCK_BYTES,
     HEADER_BYTES,
     SECTOR_BYTES,
@@ -1102,7 +1104,7 @@ def _read_spec_bytes_bounded(
         if not spec.blob_hash:
             return b"" if spec.size_bytes == 0 else None
         return snapshot_store.read_blob_bytes_bounded_sync(spec.blob_hash, max_bytes=max_bytes)
-    if spec.mode == "fixed_4k":
+    if spec.mode in ("fixed_4k", "fixed_64k"):
         out = bytearray()
         for chunk in sorted(spec.chunks, key=lambda c: c.slot_idx):
             remaining = max_bytes - len(out)
@@ -1190,7 +1192,7 @@ def _make_fixed_4k_range_reader(
     snapshot_store: SnapshotStore,
     spec: SnapshotFileSpec,
 ) -> tuple[int, Callable[[int, int], bytes], list[tuple[int, int, str]]]:
-    """Build a bounded byte-range reader over sorted ``fixed_4k`` CAS chunk blobs."""
+    """Build a bounded byte-range reader over sorted ``fixed_4k``/``fixed_64k`` CAS blobs."""
     sorted_chunks = sorted(spec.chunks, key=lambda c: c.slot_idx)
     spans: list[tuple[int, int, str]] = []
     starts: list[int] = []
@@ -1201,15 +1203,16 @@ def _make_fixed_4k_range_reader(
         starts.append(pos)
         pos = end
 
+    block_cap = FIXED_64K_BLOCK_BYTES if spec.mode == "fixed_64k" else FIXED_BLOCK_BYTES
     cache: dict[str, bytes] = {}
     cache_order: list[str] = []
-    max_cache_entries = 32
+    max_cache_entries = 16 if spec.mode == "fixed_64k" else 32
 
     def _read_block(blob_hash: str) -> bytes:
         cached = cache.get(blob_hash)
         if cached is not None:
             return cached
-        data = snapshot_store.read_blob_bytes_bounded_sync(blob_hash, max_bytes=FIXED_BLOCK_BYTES)
+        data = snapshot_store.read_blob_bytes_bounded_sync(blob_hash, max_bytes=block_cap)
         if len(cache) >= max_cache_entries:
             oldest = cache_order.pop(0)
             cache.pop(oldest, None)
@@ -1221,7 +1224,7 @@ def _make_fixed_4k_range_reader(
         if length <= 0:
             return b""
         if offset < 0 or offset + length > pos:
-            raise AnvilFormatError("Chunk read extends past end of fixed_4k .mca file.")
+            raise AnvilFormatError(f"Chunk read extends past end of {spec.mode} .mca file.")
         out = bytearray()
         idx = max(0, bisect.bisect_right(starts, offset) - 1)
         need_start = offset
@@ -1236,7 +1239,7 @@ def _make_fixed_4k_range_reader(
             block_bytes = _read_block(blob_hash)
             if len(block_bytes) != (span_end - span_start):
                 raise AnvilFormatError(
-                    f"fixed_4k block size mismatch for {spec.path!r} at offset {span_start}."
+                    f"{spec.mode} block size mismatch for {spec.path!r} at offset {span_start}."
                 )
             take_start = max(need_start, span_start) - span_start
             take_end = min(need_end, span_end) - span_start
@@ -1502,10 +1505,11 @@ def scan_mca_chunks_for_threats_sync(
         parent_spec = parent_files.get(spec.path) if parent_files is not None else None
 
         if spec.mode == "anvil_mca":
-            parent_slots: dict[int, tuple[str, int]] | None = None
+            parent_slots: dict[int, tuple[str, int, int]] | None = None
             if parent_spec is not None and parent_spec.mode == "anvil_mca":
                 parent_slots = {
-                    c.slot_idx: (c.blob_hash, c.compression_type) for c in parent_spec.chunks
+                    c.slot_idx: (c.blob_hash, c.compression_type, c.codec)
+                    for c in parent_spec.chunks
                 }
 
             for chunk in spec.chunks:
@@ -1549,9 +1553,16 @@ def scan_mca_chunks_for_threats_sync(
                             exc,
                         )
                         return []
+                    # Canonical NBT blobs (codec=1) store raw uncompressed NBT bytes in CAS
+                    # even when the on-disk Anvil chunk header uses compression_type=ZLIB.
+                    effective_comp = (
+                        COMPRESSION_UNCOMPRESSED
+                        if _chunk.codec == BLOB_CODEC_CANONICAL_NBT
+                        else _chunk.compression_type
+                    )
                     return audit_mca_chunk_nbt(
                         raw_payload,
-                        compression_type=_chunk.compression_type,
+                        compression_type=effective_comp,
                         path=_spec_path,
                         slot_idx=_chunk.slot_idx,
                     )
@@ -1559,6 +1570,7 @@ def scan_mca_chunks_for_threats_sync(
                 is_unchanged = parent_slots is not None and parent_slots.get(chunk.slot_idx) == (
                     chunk.blob_hash,
                     chunk.compression_type,
+                    chunk.codec,
                 )
                 if is_unchanged:
                     unchanged_ops.append(_scan_anvil_chunk)
@@ -1688,18 +1700,22 @@ def scan_mca_chunks_for_threats_sync(
                     )
                 )
 
-        elif spec.mode == "fixed_4k":
+        elif spec.mode in ("fixed_4k", "fixed_64k"):
             if spec.size_bytes == 0 and not spec.chunks:
                 continue
             total_size, read_range, spans = _make_fixed_4k_range_reader(snapshot_store, spec)
             file_unchanged = (
                 parent_spec is not None
-                and parent_spec.mode == "fixed_4k"
+                and parent_spec.mode == spec.mode
                 and parent_spec.blake3_hex == spec.blake3_hex
                 and parent_spec.size_bytes == spec.size_bytes
             )
             parent_span_map: dict[tuple[int, int], str] | None = None
-            if not file_unchanged and parent_spec is not None and parent_spec.mode == "fixed_4k":
+            if (
+                not file_unchanged
+                and parent_spec is not None
+                and parent_spec.mode == spec.mode
+            ):
                 p_pos = 0
                 parent_span_map = {}
                 for pchunk in sorted(parent_spec.chunks, key=lambda c: c.slot_idx):

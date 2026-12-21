@@ -48,6 +48,7 @@ DEFAULT_BIND_HOST: str = "0.0.0.0"  # noqa: S104  # nosec B104
 
 DEFAULT_RETAIN_SNAPSHOTS: int = 30
 DEFAULT_MAX_ORPHAN_BLOB_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+DEFAULT_ORPHAN_STAGING_GRACE_SECONDS: float = 600.0
 DEFAULT_MAX_BATCH_WIRE_BYTES: int = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_MAX_BATCH_RAW_BYTES: int = 128 * 1024 * 1024  # 128 MiB
 DEFAULT_SNAPSHOT_INTERVAL_SECONDS: int = 60
@@ -58,6 +59,12 @@ DEFAULT_SLOT_PORT_COUNT: int = 32
 DEFAULT_ADMIN_SESSION_TTL_SECONDS: int = 28_800  # 8 hours
 DEFAULT_ADMIN_AUDIT_MAX_ROWS: int = 10_000
 DEFAULT_LIMBO_SERVER: str = "limbo"
+DEFAULT_AUTO_GC_INTERVAL_SECONDS: float = 300.0
+DEFAULT_PACK_TARGET_BYTES: int = 16 * 1024 * 1024  # 16 MiB
+DEFAULT_MAX_SNAPSHOT_COMMIT_RAW_BYTES: int = 64 * 1024 * 1024  # 64 MiB
+DEFAULT_PACK_S3_REGION: str = "auto"
+DEFAULT_PACK_S3_PREFIX: str = "peerhost/packs/"
+DEFAULT_STANDBY_MAX_SYNC_PEERS: int = 2
 
 ADMIN_SETTINGS_FILENAME: str = "admin_settings.json"
 ADMIN_MUTABLE_SETTING_KEYS: tuple[str, ...] = (
@@ -81,6 +88,7 @@ _CONTROL_CHAR_RE: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 ProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 TunnelProvider = Literal["cloudflared", "rathole", "frp", "none"]
+PackBackendKind = Literal["loose", "local", "s3"]
 
 _PLACEHOLDER_SECRET_MARKERS: tuple[str, ...] = (
     "change_this_to_a_secure_key",
@@ -229,6 +237,12 @@ class ServerSettings(BaseSettings):
     retain_snapshots: int = Field(default=DEFAULT_RETAIN_SNAPSHOTS, ge=1)
     max_commits_per_minute: int = Field(default=12, ge=1)
     max_orphan_blob_bytes: int = Field(default=DEFAULT_MAX_ORPHAN_BLOB_BYTES, ge=0)
+    max_staging_blob_bytes: int | None = Field(default=None, ge=1)
+    orphan_staging_grace_seconds: float = Field(
+        default=DEFAULT_ORPHAN_STAGING_GRACE_SECONDS,
+        ge=0.0,
+        allow_inf_nan=False,
+    )
     orphan_gc_interval_seconds: float = Field(default=300.0, ge=0.0, allow_inf_nan=False)
     orphan_gc_grace_seconds: float = Field(default=600.0, ge=0.0, allow_inf_nan=False)
     max_batch_wire_bytes: int = Field(default=DEFAULT_MAX_BATCH_WIRE_BYTES, ge=8)
@@ -251,6 +265,27 @@ class ServerSettings(BaseSettings):
     limbo_server: str = Field(default=DEFAULT_LIMBO_SERVER)
     slot_port_start: int = Field(default=DEFAULT_SLOT_PORT_START, ge=1024, le=65535)
     slot_port_count: int = Field(default=DEFAULT_SLOT_PORT_COUNT, ge=1, le=1024)
+
+    # --- v3.1 World Scaling, Packfiles, Auto-GC & Top-K Standby ---
+    auto_gc_interval_seconds: float = Field(
+        default=DEFAULT_AUTO_GC_INTERVAL_SECONDS,
+        ge=0.0,
+        allow_inf_nan=False,
+    )
+    pack_backend: PackBackendKind = Field(default="local")
+    pack_target_bytes: int = Field(default=DEFAULT_PACK_TARGET_BYTES, ge=1)
+    max_snapshot_commit_raw_bytes: int = Field(
+        default=DEFAULT_MAX_SNAPSHOT_COMMIT_RAW_BYTES,
+        ge=1,
+    )
+    pack_s3_endpoint: str = Field(default="")
+    pack_s3_bucket: str = Field(default="")
+    pack_s3_region: str = Field(default=DEFAULT_PACK_S3_REGION)
+    pack_s3_prefix: str = Field(default=DEFAULT_PACK_S3_PREFIX)
+    pack_s3_access_key_id: str = Field(default="", repr=False)
+    pack_s3_secret_access_key: str = Field(default="", repr=False)
+    pack_s3_allow_insecure_http: bool = Field(default=False)
+    standby_max_sync_peers: int = Field(default=DEFAULT_STANDBY_MAX_SYNC_PEERS, ge=1, le=16)
 
     # --- World Launch & Sync Metadata ---
     start_command: str | None = Field(default=None)
@@ -290,7 +325,16 @@ class ServerSettings(BaseSettings):
     )
     trust_cf_connecting_ip: bool = Field(default=False)
 
-    @field_validator("secret_key", "api_key")
+    @field_validator(
+        "secret_key",
+        "api_key",
+        "pack_s3_endpoint",
+        "pack_s3_bucket",
+        "pack_s3_region",
+        "pack_s3_prefix",
+        "pack_s3_access_key_id",
+        "pack_s3_secret_access_key",
+    )
     @classmethod
     def _strip_secrets(cls, value: str) -> str:
         return value.strip()
@@ -498,6 +542,11 @@ class ServerSettings(BaseSettings):
         return self.blobs_dir if self.blobs_dir is not None else self.storage_dir / "blobs"
 
     @property
+    def resolved_packs_dir(self) -> Path:
+        """Concrete path to the local ``.phpack`` packfile directory (lazily created)."""
+        return self.resolved_blobs_dir / "packs"
+
+    @property
     def resolved_tunnel_dir(self) -> Path:
         """Concrete path to the server-side API tunnel configuration directory."""
         if self.tunnel_dir is not None:
@@ -562,6 +611,26 @@ class ServerSettings(BaseSettings):
             raise ValueError(
                 "PEERHOST_GATE_API_URL is required when PEERHOST_PROXY_ENABLED is true."
             )
+
+        if self.pack_backend == "s3":
+            if not self.pack_s3_endpoint:
+                raise ValueError(
+                    "PEERHOST_PACK_S3_ENDPOINT is required when PEERHOST_PACK_BACKEND is 's3'."
+                )
+            if not self.pack_s3_bucket:
+                raise ValueError(
+                    "PEERHOST_PACK_S3_BUCKET is required when PEERHOST_PACK_BACKEND is 's3'."
+                )
+            if not self.pack_s3_access_key_id:
+                raise ValueError(
+                    "PEERHOST_PACK_S3_ACCESS_KEY_ID is required when "
+                    "PEERHOST_PACK_BACKEND is 's3'."
+                )
+            if not self.pack_s3_secret_access_key:
+                raise ValueError(
+                    "PEERHOST_PACK_S3_SECRET_ACCESS_KEY is required when "
+                    "PEERHOST_PACK_BACKEND is 's3'."
+                )
 
         if not self.require_api_key:
             logger.warning(
@@ -725,6 +794,7 @@ __all__ = [
     "ADMIN_SETTINGS_FILENAME",
     "DEFAULT_ADMIN_AUDIT_MAX_ROWS",
     "DEFAULT_ADMIN_SESSION_TTL_SECONDS",
+    "DEFAULT_AUTO_GC_INTERVAL_SECONDS",
     "DEFAULT_BIND_HOST",
     "DEFAULT_LIMBO_SERVER",
     "DEFAULT_MAX_BATCH_RAW_BYTES",
@@ -732,11 +802,17 @@ __all__ = [
     "DEFAULT_MAX_CONCURRENT_CONNECTIONS",
     "DEFAULT_MAX_CONCURRENT_UPLOADS",
     "DEFAULT_MAX_ORPHAN_BLOB_BYTES",
+    "DEFAULT_MAX_SNAPSHOT_COMMIT_RAW_BYTES",
     "DEFAULT_MAX_UPLOAD_BYTES",
+    "DEFAULT_ORPHAN_STAGING_GRACE_SECONDS",
+    "DEFAULT_PACK_S3_PREFIX",
+    "DEFAULT_PACK_S3_REGION",
+    "DEFAULT_PACK_TARGET_BYTES",
     "DEFAULT_RETAIN_SNAPSHOTS",
     "DEFAULT_SLOT_PORT_COUNT",
     "DEFAULT_SLOT_PORT_START",
     "DEFAULT_SNAPSHOT_INTERVAL_SECONDS",
+    "DEFAULT_STANDBY_MAX_SYNC_PEERS",
     "DEFAULT_TOKEN_TTL_SECONDS",
     "DEFAULT_TRUSTED_PROXY_IPS",
     "DEFAULT_UPLOAD_CHUNK_TIMEOUT_SECONDS",
@@ -744,6 +820,7 @@ __all__ = [
     "DEFAULT_WS_LEASE_TIMEOUT",
     "MIN_API_KEY_LENGTH",
     "MIN_SECRET_KEY_LENGTH",
+    "PackBackendKind",
     "ProxyNetwork",
     "ServerSettings",
     "TunnelProvider",

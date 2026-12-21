@@ -20,12 +20,16 @@ import inspect
 import json
 import logging
 import math
+import os
 import shutil
+import threading
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine
 from pathlib import Path
 from typing import Any, Literal, Protocol
+
+import anyio
 
 from peerhost.client.config import StandbyMode
 from peerhost.shared.paths import (
@@ -35,6 +39,7 @@ from peerhost.shared.paths import (
     validate_server_url,
 )
 from peerhost.shared.protocol import (
+    MAX_PEER_DISK_MB,
     MAX_SQLITE_INT64,
     ROUTE_WORLD_WS_CONTROL,
     HandoffPhase,
@@ -56,16 +61,26 @@ except ImportError:  # pragma: no cover - optional fallback
 
 _default_logger = logging.getLogger(__name__)
 
+
+class _UnsetType:
+    """Sentinel type distinguishing omitted keyword arguments from explicit ``None``."""
+
+
+_UNSET = _UnsetType()
+
 MAX_WS_FRAME_BYTES: int = 65_536  # 64 KiB
 MAX_CONSOLE_OUTPUT_CHARS: int = 65_536
 MAX_CONSOLE_LOG_CHARS: int = 4_096
 DEFAULT_LOCAL_LEASE_TIMEOUT: float = 4.0
 DEFAULT_METRICS_INTERVAL: float = 10.0
 DEFAULT_CONSOLE_TIMEOUT: float = 10.0
+DEFAULT_WORLD_SIZE_CACHE_TTL: float = 60.0
 UNSUPPORTED_WS_STATUS_CODES: frozenset[int] = frozenset({404, 405, 426, 501})
 _OUTBOUND_QUEUE_MAX: int = 64
 _MAX_CONCURRENT_CALLBACK_TASKS: int = 8
 _MAX_CONCURRENT_FENCING_TASKS: int = 8
+_WORLD_SIZE_CACHE: dict[Path, tuple[float, int]] = {}
+_WORLD_SIZE_CACHE_LOCK = threading.Lock()
 
 
 class WsSocketLike(Protocol):
@@ -98,6 +113,62 @@ def build_ws_control_url(server_url: str, *, allow_insecure_http: bool = False) 
     return rebuilt
 
 
+def clear_local_world_size_cache() -> None:
+    """Clear the cached ``watch_dir`` size table used by :func:`collect_local_metrics`."""
+    with _WORLD_SIZE_CACHE_LOCK:
+        _WORLD_SIZE_CACHE.clear()
+
+
+def _measure_dir_bytes(path: Path) -> int:
+    """Recursively sum regular non-symlink file sizes under ``path`` using ``os.scandir``."""
+    total = 0
+    stack: list[Path] = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _cached_local_world_mb(
+    watch_dir: Path | None,
+    *,
+    ttl_seconds: float = DEFAULT_WORLD_SIZE_CACHE_TTL,
+    clock: Callable[[], float] | None = None,
+) -> int:
+    """Return cached ``watch_dir`` size in MiB (refreshed at most once per ``ttl_seconds``)."""
+    if watch_dir is None:
+        return 0
+    try:
+        resolved = watch_dir.expanduser().resolve()
+    except OSError:
+        return 0
+    if not resolved.is_dir():
+        return 0
+    now = (clock or time.monotonic)()
+    safe_ttl = max(0.0, float(ttl_seconds))
+    with _WORLD_SIZE_CACHE_LOCK:
+        cached = _WORLD_SIZE_CACHE.get(resolved)
+        if cached is not None and safe_ttl > 0.0 and 0.0 <= (now - cached[0]) < safe_ttl:
+            return cached[1]
+    size_mb = min(MAX_PEER_DISK_MB, max(0, int(_measure_dir_bytes(resolved) // (1024 * 1024))))
+    with _WORLD_SIZE_CACHE_LOCK:
+        _WORLD_SIZE_CACHE[resolved] = (now, size_mb)
+    return size_mb
+
+
 def _read_linux_meminfo_mb() -> tuple[int, int]:
     """Read ``(free_mb, total_mb)`` from ``/proc/meminfo`` when ``psutil`` is absent."""
     meminfo = Path("/proc/meminfo")
@@ -126,7 +197,7 @@ def _disk_free_mb(path: Path | None) -> int:
         usage = shutil.disk_usage(probe)
     except OSError:
         return 0
-    return max(0, int(usage.free // (1024 * 1024)))
+    return min(MAX_PEER_DISK_MB, max(0, int(usage.free // (1024 * 1024))))
 
 
 def collect_local_metrics(
@@ -138,6 +209,9 @@ def collect_local_metrics(
     uptime_seconds: float = 0.0,
     crash_count_recent: int = 0,
     standby_mode: StandbyMode | None = None,
+    local_world_mb: int | None = None,
+    world_size_cache_ttl: float = DEFAULT_WORLD_SIZE_CACHE_TTL,
+    clock: Callable[[], float] | None = None,
 ) -> PeerMetricsReport:
     """Build a validated :class:`PeerMetricsReport` from local host telemetry."""
     ram_free_mb = 0
@@ -156,12 +230,22 @@ def collect_local_metrics(
     safe_uptime = (
         float(uptime_seconds) if math.isfinite(uptime_seconds) and uptime_seconds >= 0 else 0.0
     )
+    resolved_world_mb = (
+        min(MAX_PEER_DISK_MB, max(0, int(local_world_mb)))
+        if local_world_mb is not None and not isinstance(local_world_mb, bool)
+        else _cached_local_world_mb(
+            watch_dir,
+            ttl_seconds=world_size_cache_ttl,
+            clock=clock,
+        )
+    )
     return PeerMetricsReport(
         opt_in_host=bool(opt_in_host),
         java_ready=bool(java_ready),
         ram_free_mb=ram_free_mb,
         ram_total_mb=ram_total_mb,
         disk_free_mb=_disk_free_mb(watch_dir),
+        local_world_mb=resolved_world_mb,
         upload_mbps=safe_upload,
         uptime_seconds=safe_uptime,
         crash_count_recent=max(0, int(crash_count_recent)),
@@ -339,6 +423,7 @@ class WsControlClient:
         self._last_server_activity_mono = self._started_mono
         self._lease_lost_fired = False
         self._crash_count_recent = 0
+        self._local_world_mb: int | None = None
 
         self._ws_unsupported = False
         self._connected = False
@@ -431,6 +516,8 @@ class WsControlClient:
             uptime_seconds=max(0.0, self._clock() - self._started_mono),
             crash_count_recent=self._crash_count_recent,
             standby_mode=self._standby_mode,
+            local_world_mb=self._local_world_mb,
+            clock=self._clock,
         )
 
     def update_state(
@@ -445,6 +532,7 @@ class WsControlClient:
         java_ready: bool | None = None,
         standby_mode: StandbyMode | None = None,
         crash_count_recent: int | None = None,
+        local_world_mb: int | None | _UnsetType = _UNSET,
     ) -> None:
         """Update live peer state; resets the local lease timer when entering Host/new epoch."""
         became_host = role == "host" and self._role != "host"
@@ -480,6 +568,17 @@ class WsControlClient:
             self._standby_mode = standby_mode
         if crash_count_recent is not None:
             self._crash_count_recent = max(0, int(crash_count_recent))
+        if not isinstance(local_world_mb, _UnsetType):
+            if local_world_mb is None:
+                self._local_world_mb = None
+            else:
+                if (
+                    isinstance(local_world_mb, bool)
+                    or not isinstance(local_world_mb, int)
+                    or local_world_mb < 0
+                ):
+                    raise ValueError("local_world_mb must be a non-negative integer.")
+                self._local_world_mb = min(MAX_PEER_DISK_MB, local_world_mb)
 
         if became_host or (self._role == "host" and epoch_changed):
             self._last_server_activity_mono = self._clock()
@@ -510,8 +609,9 @@ class WsControlClient:
                 return False
 
     async def send_metrics(self) -> bool:
-        """Queue a :class:`WsMetricsMessage` telemetry update."""
-        msg = WsMetricsMessage(metrics=self.build_metrics_report())
+        """Queue a :class:`WsMetricsMessage` telemetry update without blocking the event loop."""
+        metrics = await anyio.to_thread.run_sync(self.build_metrics_report)
+        msg = WsMetricsMessage(metrics=metrics)
         return self._enqueue_frame(msg.model_dump_json())
 
     def send_console_log(
@@ -1215,6 +1315,7 @@ __all__ = [
     "DEFAULT_CONSOLE_TIMEOUT",
     "DEFAULT_LOCAL_LEASE_TIMEOUT",
     "DEFAULT_METRICS_INTERVAL",
+    "DEFAULT_WORLD_SIZE_CACHE_TTL",
     "MAX_CONSOLE_LOG_CHARS",
     "MAX_CONSOLE_OUTPUT_CHARS",
     "MAX_WS_FRAME_BYTES",
@@ -1227,5 +1328,6 @@ __all__ = [
     "WsControlClient",
     "WsSocketLike",
     "build_ws_control_url",
+    "clear_local_world_size_cache",
     "collect_local_metrics",
 ]

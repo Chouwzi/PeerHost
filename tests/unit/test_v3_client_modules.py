@@ -2984,4 +2984,47 @@ class TestDifferentialReviewClientModuleFixes:
         assert res2.committed is True
         assert rcon_standalone.connect_calls == 1
 
+    async def test_iter_bounded_sse_lines_yields_live_event_before_stream_eof(self) -> None:
+        from collections.abc import AsyncIterator
+
+        from peerhost.client.api_client import _iter_bounded_sse_lines
+
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+        class _QueueStream(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                while True:
+                    chunk = await queue.get()
+                    if chunk is None:
+                        return
+                    yield chunk
+
+            async def aclose(self) -> None:
+                pass
+
+        response = httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=_QueueStream(),
+        )
+        # Push a single live SSE event (< 64 KiB) WITHOUT closing the stream (no EOF)!
+        await queue.put(b"event: snapshot_committed\ndata: {\"rev\":7}\n\n")
+
+        line_iter = _iter_bounded_sse_lines(
+            response, max_line_bytes=4096, action="Stream events"
+        ).__aiter__()
+        got_lines: list[str] = []
+        for _ in range(3):
+            got_lines.append(await asyncio.wait_for(line_iter.__anext__(), timeout=1.0))
+
+        assert got_lines == [
+            "event: snapshot_committed",
+            'data: {"rev":7}',
+            "",
+        ]
+        # Stream is still open (no EOF sent yet); close cleanly.
+        await queue.put(None)
+        await response.aclose()
+
+
 

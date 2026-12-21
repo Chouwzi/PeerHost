@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hmac
 import json
 import logging
@@ -220,6 +221,10 @@ class SessionStore:
         self._loop_locks_guard = threading.Lock()
         self._op_lock = threading.Lock()
         self._timer_lock = threading.Lock()
+        self._cache_lock = threading.RLock()
+        self._cached_stat_sig: tuple[int, int, int, int] | None = None
+        self._cached_record: dict[str, Any] | None = None
+        self._cache_valid = False
         self._maintenance_lock = threading.Lock()
         self._maintenance_count: int = 0
         self._maintenance_reason: str = ""
@@ -332,7 +337,37 @@ class SessionStore:
                 self._lock_file_chmod_done = True
                 return fn()
 
-    def _read_record_locked(self) -> dict[str, Any] | None:
+    def _stat_session_file(self) -> tuple[int, int, int, int] | None:
+        try:
+            st = self._session_file.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+    def _read_cached_record_fast(self) -> dict[str, Any] | None:
+        """Read ``session.json`` without ``_async_lock`` or ``flock``, detecting external edits."""
+        with self._cache_lock:
+            sig = self._stat_session_file()
+            if sig is None:
+                self._cached_stat_sig = None
+                self._cached_record = None
+                self._cache_valid = True
+                return None
+            if self._cache_valid and self._cached_stat_sig == sig:
+                return self._cached_record
+            rec = self._read_record_raw()
+            sig_after = self._stat_session_file()
+            if sig_after == sig:
+                self._cached_stat_sig = sig
+                self._cached_record = copy.deepcopy(rec) if rec is not None else None
+                self._cache_valid = True
+            else:
+                self._cached_stat_sig = None
+                self._cached_record = None
+                self._cache_valid = False
+            return rec
+
+    def _read_record_raw(self) -> dict[str, Any] | None:
         try:
             raw = read_json(self._session_file, default=None)
         except json.JSONDecodeError:
@@ -345,8 +380,31 @@ class SessionStore:
             return None
         return raw
 
+    def _read_record_locked(self) -> dict[str, Any] | None:
+        sig_before = self._stat_session_file()
+        rec = self._read_record_raw()
+        sig_after = self._stat_session_file()
+        with self._cache_lock:
+            if sig_before == sig_after:
+                self._cached_stat_sig = sig_after
+                self._cached_record = copy.deepcopy(rec) if rec is not None else None
+                self._cache_valid = True
+            else:
+                self._cached_stat_sig = None
+                self._cached_record = None
+                self._cache_valid = False
+        return rec
+
     def _write_record_locked(self, record: dict[str, Any]) -> None:
-        atomic_write_json(self._session_file, record, mode=_SESSION_FILE_MODE)
+        try:
+            atomic_write_json(self._session_file, record, mode=_SESSION_FILE_MODE)
+        finally:
+            # Always invalidate instead of post-statting so a concurrent external
+            # replace cannot pair the new file's stat signature with our stale record.
+            with self._cache_lock:
+                self._cached_stat_sig = None
+                self._cached_record = None
+                self._cache_valid = False
 
     def _reset_if_expired_locked(
         self,
@@ -721,6 +779,39 @@ class SessionStore:
         )
         return active_claims.subject
 
+    async def verify_active_host_epoch_fast(
+        self,
+        token: str,
+        *,
+        expected_epoch: int | None = None,
+        verified: VerifiedToken | None = None,
+    ) -> int:
+        """Phase-1 lock-free check of active Host ownership, lease expiry, and ``host_epoch``.
+
+        Never acquires ``_async_lock`` or ``.session.lock`` so heavy Phase-1 storage I/O
+        cannot stall 1-second WS heartbeats. Uses ``_cache_lock`` (``RLock``) plus
+        ``session.json`` ``stat`` metadata to detect external edits, rejects expired
+        sessions via ``self._clock()``, and returns the active ``host_epoch``. Must be
+        paired with Phase-2 :meth:`run_if_active_host` around the atomic metadata commit.
+        """
+        if expected_epoch is not None:
+            _validate_non_negative_epoch(expected_epoch, name="expected_epoch")
+        claims = self._resolve_claims(token, verified)
+
+        def _check() -> int:
+            now = self._clock().astimezone(UTC)
+            record = self._read_cached_record_fast()
+            expired = record is not None and _is_record_expired(record, now)
+            return self._verify_active_and_epoch_locked(
+                record,
+                token,
+                claims,
+                expired=expired,
+                expected_epoch=expected_epoch,
+            )
+
+        return await anyio.to_thread.run_sync(_check)
+
     async def run_if_active_host(
         self,
         token: str,
@@ -1004,14 +1095,18 @@ class SessionStore:
 
         return await self._run_locked(_op)
 
-    async def get_active_session_detail(self) -> dict[str, Any]:
-        """Return sanitized session metadata (never exposing raw tokens, hashes, or JTIs)."""
-        if not self._meta_dir.exists():
-            hb_interval, lock_timeout = self._get_timers()
+    @staticmethod
+    def _format_session_detail(
+        record: dict[str, Any] | None,
+        hb_interval: int,
+        lock_timeout: int,
+    ) -> dict[str, Any]:
+        epoch = _extract_record_epoch(record)
+        if record is None or not record.get("is_locked"):
             return {
                 "is_locked": False,
                 "host_id": None,
-                "host_epoch": 0,
+                "host_epoch": epoch,
                 "ip_address": None,
                 "started_at": None,
                 "last_heartbeat": None,
@@ -1019,47 +1114,57 @@ class SessionStore:
                 "heartbeat_interval": hb_interval,
                 "lock_timeout": lock_timeout,
             }
+        raw_host = record.get("host")
+        host: dict[str, Any] = raw_host if isinstance(raw_host, dict) else {}
+        raw_timestamps = record.get("timestamps")
+        timestamps: dict[str, Any] = raw_timestamps if isinstance(raw_timestamps, dict) else {}
+        host_id = host.get("host_id")
+        ip_address = host.get("ip_address")
+        started_at = timestamps.get("started_at")
+        last_heartbeat = timestamps.get("last_heartbeat")
+        expires_at = timestamps.get("expires_at")
+        return {
+            "is_locked": True,
+            "host_id": host_id if isinstance(host_id, str) else None,
+            "host_epoch": epoch,
+            "ip_address": ip_address if isinstance(ip_address, str) else None,
+            "started_at": started_at if isinstance(started_at, str) else None,
+            "last_heartbeat": last_heartbeat if isinstance(last_heartbeat, str) else None,
+            "expires_at": expires_at if isinstance(expires_at, str) else None,
+            "heartbeat_interval": hb_interval,
+            "lock_timeout": lock_timeout,
+        }
+
+    async def get_active_session_detail(self) -> dict[str, Any]:
+        """Return sanitized session metadata (never exposing raw tokens, hashes, or JTIs).
+
+        Serves unexpired and unlocked reads directly from the ``RLock``-guarded,
+        ``stat``-validated cache without acquiring ``_async_lock`` or ``.session.lock``
+        so 1-second WS heartbeats never stall behind concurrent commits. Falls back to
+        the locked path only when an active lease has expired and needs on-disk cleanup.
+        """
+        if not self._meta_dir.exists():
+            hb_interval, lock_timeout = self._get_timers()
+            return self._format_session_detail(None, hb_interval, lock_timeout)
+
+        def _fast_read() -> dict[str, Any] | None:
+            now = self._clock().astimezone(UTC)
+            record = self._read_cached_record_fast()
+            if record is not None and _is_record_expired(record, now):
+                return None
+            hb_interval, lock_timeout = self._get_timers()
+            return self._format_session_detail(record, hb_interval, lock_timeout)
+
+        fast_detail = await anyio.to_thread.run_sync(_fast_read)
+        if fast_detail is not None:
+            return fast_detail
 
         def _op() -> dict[str, Any]:
             now = self._clock().astimezone(UTC)
             hb_interval, lock_timeout = self._get_timers()
             record = self._read_record_locked()
             record, _ = self._reset_if_expired_locked(record, now)
-            epoch = _extract_record_epoch(record)
-            if record is None or not record.get("is_locked"):
-                return {
-                    "is_locked": False,
-                    "host_id": None,
-                    "host_epoch": epoch,
-                    "ip_address": None,
-                    "started_at": None,
-                    "last_heartbeat": None,
-                    "expires_at": None,
-                    "heartbeat_interval": hb_interval,
-                    "lock_timeout": lock_timeout,
-                }
-            raw_host = record.get("host")
-            host: dict[str, Any] = raw_host if isinstance(raw_host, dict) else {}
-            raw_timestamps = record.get("timestamps")
-            timestamps: dict[str, Any] = (
-                raw_timestamps if isinstance(raw_timestamps, dict) else {}
-            )
-            host_id = host.get("host_id")
-            ip_address = host.get("ip_address")
-            started_at = timestamps.get("started_at")
-            last_heartbeat = timestamps.get("last_heartbeat")
-            expires_at = timestamps.get("expires_at")
-            return {
-                "is_locked": True,
-                "host_id": host_id if isinstance(host_id, str) else None,
-                "host_epoch": epoch,
-                "ip_address": ip_address if isinstance(ip_address, str) else None,
-                "started_at": started_at if isinstance(started_at, str) else None,
-                "last_heartbeat": last_heartbeat if isinstance(last_heartbeat, str) else None,
-                "expires_at": expires_at if isinstance(expires_at, str) else None,
-                "heartbeat_interval": hb_interval,
-                "lock_timeout": lock_timeout,
-            }
+            return self._format_session_detail(record, hb_interval, lock_timeout)
 
         return await self._run_locked(_op)
 

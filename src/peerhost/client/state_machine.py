@@ -229,6 +229,18 @@ class StateMachine:
             return bool(claim_fn())
         return True
 
+    def _should_sync_in_participant(self) -> bool:
+        sync_fn: Any = getattr(self._context, "should_sync_in_participant", None)
+        if callable(sync_fn):
+            return bool(sync_fn())
+        return True
+
+    def _should_suppress_participant_poll(self) -> bool:
+        suppress_fn: Any = getattr(self._context, "should_suppress_participant_poll", None)
+        if callable(suppress_fn):
+            return bool(suppress_fn())
+        return False
+
     async def _notify_transition(self, previous: ClientState, current: ClientState) -> None:
         hook: Any
         if isinstance(self._context, FailoverClientContext):
@@ -465,13 +477,16 @@ class StateMachine:
             self._failover_wakeup_pending = False
             return ClientState.PRE_HOST_SYNC
 
-        self._log.debug("[Participant] Syncing World for updates...")
-        report = await self._context.sync_world()
-        if not report.success:
-            self._log.warning(
-                "[Participant] Sync completed with %d failed file(s).",
-                len(report.failed),
-            )
+        if self._should_sync_in_participant():
+            self._log.debug("[Participant] Syncing World for updates...")
+            report = await self._context.sync_world()
+            if not report.success:
+                self._log.warning(
+                    "[Participant] Sync completed with %d failed file(s).",
+                    len(report.failed),
+                )
+        else:
+            self._log.debug("[Participant] Skipping periodic sync (sync_lease=False).")
 
         stopped, wake_reason = await self._wait_for_wakeup_or_stop(
             self._context.participant_poll_interval
@@ -505,6 +520,12 @@ class StateMachine:
             )
             self._failover_wakeup_pending = True
             return ClientState.DISCOVERY
+
+        if (
+            wake_reason in (None, "standby_ranked")
+            and self._should_suppress_participant_poll()
+        ):
+            return ClientState.PARTICIPANT
 
         status = await self._context.check_session_status()
         if status is None:

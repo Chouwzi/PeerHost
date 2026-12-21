@@ -56,6 +56,7 @@ MAX_UPLOAD_CHUNKS: int = 4096
 MAX_CONCURRENT_UPLOAD_SESSIONS: int = 16
 MAX_PENDING_UPLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 UPLOAD_SESSION_TTL_SECONDS: float = 3600.0  # 1 hour
+WORLD_USAGE_CACHE_TTL_SECONDS: float = 5.0
 DEFAULT_MAX_UPLOAD_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 MAX_ADDON_JAR_BYTES: int = 256 * 1024 * 1024  # 256 MiB
 MAX_JAR_ENTRIES: int = 20_000  # amendment #16
@@ -1374,6 +1375,7 @@ class AdminFileStore:
         max_concurrent_uploads: int = MAX_CONCURRENT_UPLOAD_SESSIONS,
         max_pending_upload_bytes: int = MAX_PENDING_UPLOAD_BYTES,
         upload_ttl_seconds: float = UPLOAD_SESSION_TTL_SECONDS,
+        usage_cache_ttl_seconds: float = WORLD_USAGE_CACHE_TTL_SECONDS,
         is_host_locked: Callable[[], bool] | None = None,
         on_mutated: Callable[[str], None] | None = None,
         clock: Callable[[], float] | None = None,
@@ -1386,6 +1388,12 @@ class AdminFileStore:
             raise ValueError("max_pending_upload_bytes must be at least 1.")
         if isinstance(upload_ttl_seconds, bool) or upload_ttl_seconds <= 0:
             raise ValueError("upload_ttl_seconds must be positive.")
+        if (
+            isinstance(usage_cache_ttl_seconds, bool)
+            or not isinstance(usage_cache_ttl_seconds, (int, float))
+            or usage_cache_ttl_seconds < 0.0
+        ):
+            raise ValueError("usage_cache_ttl_seconds must be non-negative.")
 
         self._world_dir = world_dir
         self._meta_dir = meta_dir
@@ -1398,10 +1406,14 @@ class AdminFileStore:
         self._max_concurrent_uploads = int(max_concurrent_uploads)
         self._max_pending_upload_bytes = int(max_pending_upload_bytes)
         self._upload_ttl_seconds = float(upload_ttl_seconds)
+        self._usage_cache_ttl_seconds = float(usage_cache_ttl_seconds)
         self._is_host_locked = is_host_locked
         self._on_mutated = on_mutated
         self._clock = clock if clock is not None else time.time
         self._upload_lock = threading.Lock()
+        self._usage_cache_lock = threading.Lock()
+        self._usage_cache: tuple[float, int, int] | None = None
+        self._usage_cache_gen: int = 0
 
     @property
     def world_dir(self) -> Path:
@@ -1451,7 +1463,14 @@ class AdminFileStore:
     def _host_active(self) -> bool:
         return bool(self._is_host_locked()) if self._is_host_locked is not None else False
 
+    def invalidate_usage_cache(self) -> None:
+        """Discard any cached :meth:`compute_world_usage` totals."""
+        with self._usage_cache_lock:
+            self._usage_cache = None
+            self._usage_cache_gen += 1
+
     def _notify_mutated(self, rel_path: str) -> None:
+        self.invalidate_usage_cache()
         if self._on_mutated is not None:
             self._on_mutated(rel_path)
 
@@ -1511,42 +1530,61 @@ class AdminFileStore:
                 raise AdminFileNotFoundError(f"File not found: '{normalized}'.") from exc
             return None
 
-    def compute_world_usage(self) -> tuple[int, int]:
-        """Return ``(total_bytes, file_count)`` for regular non-symlink files in ``world_dir``."""
+    def compute_world_usage(self, use_cache: bool = True) -> tuple[int, int]:
+        """Return ``(total_bytes, file_count)`` for regular non-symlink files in ``world_dir``.
+
+        When ``use_cache=True`` (used by directory listings and telemetry), caches totals
+        for ``usage_cache_ttl_seconds`` (default 5s) until invalidated by mutations.
+        Quota enforcement passes ``use_cache=False`` to read live on-disk totals.
+        """
+        now = float(self._clock())
+        with self._usage_cache_lock:
+            if use_cache and self._usage_cache_ttl_seconds > 0.0 and self._usage_cache is not None:
+                cached_at, cached_bytes, cached_files = self._usage_cache
+                if 0.0 <= (now - cached_at) < self._usage_cache_ttl_seconds:
+                    return cached_bytes, cached_files
+            gen_before = self._usage_cache_gen
+
         resolved_world = self._resolved_world()
         if not resolved_world.exists():
-            return 0, 0
-        total_bytes = 0
-        file_count = 0
-        for root, dirs, files in os.walk(resolved_world, topdown=True, followlinks=False):
-            root_path = Path(root)
-            kept_dirs: list[str] = []
-            for dname in dirs:
-                dpath = root_path / dname
-                try:
-                    dst = os.lstat(dpath)
-                except OSError:
-                    continue
-                if stat.S_ISDIR(dst.st_mode) and not stat.S_ISLNK(dst.st_mode):
-                    kept_dirs.append(dname)
-            dirs[:] = kept_dirs
-            for fname in files:
-                if _is_temp_name(fname):
-                    continue
-                fpath = root_path / fname
-                try:
-                    fst = os.lstat(fpath)
-                except OSError:
-                    continue
-                if stat.S_ISREG(fst.st_mode) and not stat.S_ISLNK(fst.st_mode):
-                    total_bytes += fst.st_size
-                    file_count += 1
+            total_bytes = 0
+            file_count = 0
+        else:
+            total_bytes = 0
+            file_count = 0
+            for root, dirs, files in os.walk(resolved_world, topdown=True, followlinks=False):
+                root_path = Path(root)
+                kept_dirs: list[str] = []
+                for dname in dirs:
+                    dpath = root_path / dname
+                    try:
+                        dst = os.lstat(dpath)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(dst.st_mode) and not stat.S_ISLNK(dst.st_mode):
+                        kept_dirs.append(dname)
+                dirs[:] = kept_dirs
+                for fname in files:
+                    if _is_temp_name(fname):
+                        continue
+                    fpath = root_path / fname
+                    try:
+                        fst = os.lstat(fpath)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(fst.st_mode) and not stat.S_ISLNK(fst.st_mode):
+                        total_bytes += fst.st_size
+                        file_count += 1
+
+        with self._usage_cache_lock:
+            if self._usage_cache_gen == gen_before:
+                self._usage_cache = (float(self._clock()), total_bytes, file_count)
         return total_bytes, file_count
 
     def _check_world_quota(self, *, delta_bytes: int, delta_files: int) -> None:
         if self._max_world_bytes is None and self._max_world_files is None:
             return
-        cur_bytes, cur_files = self.compute_world_usage()
+        cur_bytes, cur_files = self.compute_world_usage(use_cache=False)
         if self._max_world_bytes is not None and cur_bytes + delta_bytes > self._max_world_bytes:
             raise AdminQuotaExceededError(
                 f"Operation exceeds max_world_bytes quota ({self._max_world_bytes} bytes)."
@@ -3003,6 +3041,7 @@ __all__ = [
     "PLAYER_LIST_FILES",
     "UPLOAD_ID_RE",
     "UPLOAD_SESSION_TTL_SECONDS",
+    "WORLD_USAGE_CACHE_TTL_SECONDS",
     "ZIP_LOCAL_HEADER_MAGIC",
     "AddonItem",
     "AddonKind",

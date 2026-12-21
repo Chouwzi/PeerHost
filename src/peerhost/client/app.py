@@ -44,13 +44,18 @@ from peerhost.client.api_client import (
     UnauthorizedError,
     validate_sse_event_id,
 )
-from peerhost.client.config import ClientSettings
+from peerhost.client.config import ClientSettings, default_client_base_dir
 from peerhost.client.diagnostics import ClientDiagnostics
 from peerhost.client.game_server import (
     CommandValidationError,
     GameServerManager,
     parse_java_properties_file,
     resolve_java_executable,
+)
+from peerhost.client.pruner import (
+    PruneOptions,
+    PrunerSafetyError,
+    prune_world_offline,
 )
 from peerhost.client.snapshot import SnapshotError, SnapshotManager, SnapshotResult
 from peerhost.client.standby import StandbyError, StandbyManager
@@ -67,6 +72,7 @@ from peerhost.shared.paths import (
 )
 from peerhost.shared.process import ProcessTracker
 from peerhost.shared.protocol import (
+    MAX_PEER_DISK_MB,
     ClientLogBatchRequest,
     ClientLogBatchResponse,
     PeerRankRole,
@@ -203,6 +209,8 @@ class ClientApp:
                 allow_world_cloudflared=settings.allow_world_cloudflared,
                 max_download_bytes=settings.max_download_bytes,
                 max_manifest_entries=settings.max_manifest_entries,
+                max_cold_archive_bytes=settings.max_cold_archive_bytes,
+                sync_ram_budget_bytes=settings.sync_ram_budget_bytes,
                 epoch_provider=self._get_active_epoch,
                 on_epoch_stale=self._on_sync_epoch_stale,
                 logger=self._ui.get_logger("peerhost.client.sync"),
@@ -231,8 +239,10 @@ class ClientApp:
         self._last_synced_rev: int = 0
         self._last_sse_event_id: str | None = None
         self._failover_rank: PeerRankRole | int | None = None
+        self._sync_lease: bool = True
         self._snapshots_unsupported: bool = False
         self._sse_unsupported: bool = False
+        self._sse_connected: bool = False
         self._handoff_cooldown_until: float = 0.0
         self._handoff_flushed: bool = False
         self._handoff_promoted_active: bool = False
@@ -356,6 +366,8 @@ class ClientApp:
             rcon_password=self._settings.rcon_password,
             snapshot_disk_margin_mb=self._settings.snapshot_disk_margin_mb,
             upload_batch_target_bytes=self._settings.upload_batch_target_bytes,
+            canonical_nbt_compression=self._settings.canonical_nbt_compression,
+            snapshot_meta_provider=self._sync_engine.get_snapshot_meta,
             base_rev=self._last_synced_rev,
             logger=self._ui.get_logger("peerhost.client.snapshot"),
         )
@@ -634,6 +646,11 @@ class ClientApp:
         """Whether a working Java runtime was detected during environment initialization."""
         return self._java_ready
 
+    @property
+    def sync_lease(self) -> bool:
+        """Whether Coordinator granted this standby peer a periodic background sync lease."""
+        return self._sync_lease
+
     def should_claim_host(self) -> bool:
         """Return ``True`` when opted in and not yielding after a coordinated handoff."""
         if not self._settings.opt_in_host:
@@ -641,6 +658,20 @@ class ClientApp:
         if self._pending_promote_payload is not None:
             return True
         return time.monotonic() >= self._handoff_cooldown_until
+
+    def should_sync_in_participant(self) -> bool:
+        """Return ``True`` when this Participant should run periodic background sync."""
+        return self._sync_lease
+
+    def should_suppress_participant_poll(self) -> bool:
+        """Suppress 2s HTTP session-status polls when ``sync_lease=False`` and WS+SSE healthy."""
+        return (
+            not self._sync_lease
+            and self._ws_client is not None
+            and self._ws_client.is_connected
+            and self._sse_connected
+            and not self._sse_unsupported
+        )
 
     async def on_state_transition(
         self,
@@ -758,7 +789,7 @@ class ClientApp:
             return None
 
     async def sync_world(self) -> SyncReport:
-        """Download World updates using v3 delta snapshots plus protected policy manifest."""
+        """Download World updates using v3 delta snapshots plus protected/static policy manifest."""
         async with self._sync_lock:
             config = await self._refresh_world_config(force=False)
             mirror = bool(config.mirror_sync) if config is not None else False
@@ -769,8 +800,22 @@ class ClientApp:
                         mirror=mirror,
                         cache_dir=self._settings.cache_dir,
                     )
+                    used_v2_fallback = bool(
+                        getattr(self._sync_engine, "last_sync_used_v2_fallback", False)
+                    )
                     detail = self._sync_engine.last_snapshot_detail
-                    if report.success and self._sync_engine.last_snapshot_rev > 0:
+                    if used_v2_fallback:
+                        if self._ws_client is not None and _supports_kwarg(
+                            self._ws_client.update_state, "local_world_mb"
+                        ):
+                            self._ws_client.update_state(local_world_mb=None)
+                        if not self._hosting_started and (
+                            report.downloaded > 0 or report.deleted > 0
+                        ):
+                            await self._recycle_prewarmed_standby_jvm(
+                                reason="world_policy_updated"
+                            )
+                    elif report.success and self._sync_engine.last_snapshot_rev > 0:
                         self._last_synced_rev = max(
                             self._last_synced_rev,
                             self._sync_engine.last_snapshot_rev,
@@ -778,36 +823,60 @@ class ClientApp:
                         if detail is not None and self._snapshot_manager is not None:
                             self._snapshot_manager.seed_from_snapshot(detail)
                         if self._ws_client is not None:
-                            self._ws_client.update_state(last_synced_rev=self._last_synced_rev)
+                            ws_updates: dict[str, Any] = {
+                                "last_synced_rev": self._last_synced_rev,
+                            }
+                            if detail is not None and _supports_kwarg(
+                                self._ws_client.update_state, "local_world_mb"
+                            ):
+                                total_raw = getattr(detail.summary, "total_raw_bytes", None)
+                                if (
+                                    isinstance(total_raw, int)
+                                    and not isinstance(total_raw, bool)
+                                    and total_raw >= 0
+                                ):
+                                    ws_updates["local_world_mb"] = min(
+                                        MAX_PEER_DISK_MB, total_raw // (1024 * 1024)
+                                    )
+                            self._ws_client.update_state(**ws_updates)
                     # F-02: v3 snapshots exclude restricted/readonly files; reconcile them
-                    # against the server manifest so Admin bans/OPs/configs always propagate
+                    # against the server manifest so Admin bans/OPs/configs/jars always propagate
                     # and locally tampered protected files never survive PRE_HOST_SYNC.
-                    if self._sync_engine.last_snapshot_rev > 0:
-                        protected = await self._sync_engine.sync_protected_from_server(
-                            config=config,
-                            mirror=mirror,
+                    if not used_v2_fallback and self._sync_engine.last_snapshot_rev > 0:
+                        protected_fn = getattr(
+                            self._sync_engine, "sync_protected_from_server", None
                         )
-                        if not self._hosting_started and (
-                            protected.downloaded > 0 or protected.deleted > 0
-                        ):
-                            await self._recycle_prewarmed_standby_jvm(
-                                reason="protected_policy_updated"
+                        static_fn = getattr(
+                            self._sync_engine, "sync_static_files_from_server", None
+                        )
+                        protected: SyncReport | None = None
+                        if callable(protected_fn):
+                            protected = await protected_fn(config=config, mirror=mirror)
+                        elif callable(static_fn):
+                            protected = await static_fn(config=config)
+                        if protected is not None:
+                            if not self._hosting_started and (
+                                protected.downloaded > 0 or protected.deleted > 0
+                            ):
+                                await self._recycle_prewarmed_standby_jvm(
+                                    reason="protected_policy_updated"
+                                )
+                            merged_hashes = dict(report.manifest_hashes)
+                            merged_hashes.update(protected.manifest_hashes)
+                            report = SyncReport(
+                                success=report.success and protected.success,
+                                downloaded=report.downloaded + protected.downloaded,
+                                uploaded=report.uploaded + protected.uploaded,
+                                skipped=report.skipped + protected.skipped,
+                                deleted=report.deleted + protected.deleted,
+                                reverted=report.reverted + protected.reverted,
+                                failed=[*report.failed, *protected.failed],
+                                manifest_hashes=merged_hashes,
+                                bytes_transferred=report.bytes_transferred
+                                + protected.bytes_transferred,
+                                total_candidates=report.total_candidates
+                                + protected.total_candidates,
                             )
-                        merged_hashes = dict(report.manifest_hashes)
-                        merged_hashes.update(protected.manifest_hashes)
-                        report = SyncReport(
-                            success=report.success and protected.success,
-                            downloaded=report.downloaded + protected.downloaded,
-                            uploaded=report.uploaded + protected.uploaded,
-                            skipped=report.skipped + protected.skipped,
-                            deleted=report.deleted + protected.deleted,
-                            reverted=report.reverted + protected.reverted,
-                            failed=[*report.failed, *protected.failed],
-                            manifest_hashes=merged_hashes,
-                            bytes_transferred=report.bytes_transferred
-                            + protected.bytes_transferred,
-                            total_candidates=report.total_candidates + protected.total_candidates,
-                        )
                     return report
                 v2_report = await self._sync_engine.sync_from_server(config, mirror=mirror)
                 if not self._hosting_started and (
@@ -1103,7 +1172,20 @@ class ClientApp:
             if result.committed and result.summary is not None:
                 self._last_synced_rev = max(self._last_synced_rev, result.summary.rev)
                 if self._ws_client is not None:
-                    self._ws_client.update_state(last_synced_rev=self._last_synced_rev)
+                    ws_updates: dict[str, Any] = {
+                        "last_synced_rev": self._last_synced_rev,
+                    }
+                    if _supports_kwarg(self._ws_client.update_state, "local_world_mb"):
+                        total_raw = getattr(result.summary, "total_raw_bytes", None)
+                        if (
+                            isinstance(total_raw, int)
+                            and not isinstance(total_raw, bool)
+                            and total_raw >= 0
+                        ):
+                            ws_updates["local_world_mb"] = min(
+                                MAX_PEER_DISK_MB, total_raw // (1024 * 1024)
+                            )
+                    self._ws_client.update_state(**ws_updates)
             return result
 
     async def _run_snapshot_loop(self, token: str, interval_seconds: float) -> None:
@@ -1267,6 +1349,7 @@ class ClientApp:
     async def stop_sse_listener(self) -> None:
         """Stop the background SSE event listener cleanly."""
         self._sse_stop_event.set()
+        self._sse_connected = False
         task = self._sse_task
         self._sse_task = None
         if task is not None and task is not asyncio.current_task():
@@ -1330,7 +1413,11 @@ class ClientApp:
                 if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) and raw_rev >= 0
                 else None
             )
-            if not self._hosting_started and (rev_val is None or rev_val > self._last_synced_rev):
+            if (
+                not self._hosting_started
+                and self._sync_lease
+                and (rev_val is None or rev_val > self._last_synced_rev)
+            ):
                 self.trigger_wakeup("snapshot_committed")
             return
 
@@ -1357,6 +1444,8 @@ class ClientApp:
                         self._failover_rank = role
                     elif isinstance(rank, int) and not isinstance(rank, bool) and rank >= 1:
                         self._failover_rank = rank
+                    raw_lease = entry.get("sync_lease")
+                    self._sync_lease = raw_lease if isinstance(raw_lease, bool) else True
                     break
             self._sync_ws_state()
             if self._failover_rank in ("standby", 2) and not self._hosting_started:
@@ -1384,6 +1473,7 @@ class ClientApp:
                         last_event_id=self._last_sse_event_id,
                         token=self._active_token,
                     ):
+                        self._sse_connected = True
                         delay = self._sse_reconnect_base
                         if self._stop_requested.is_set() or self._sse_stop_event.is_set():
                             return
@@ -1416,6 +1506,8 @@ class ClientApp:
                         type(exc).__name__,
                         delay,
                     )
+                finally:
+                    self._sse_connected = False
 
                 if self._stop_requested.is_set() or self._sse_stop_event.is_set():
                     return
@@ -1426,6 +1518,8 @@ class ClientApp:
                     delay = min(self._sse_reconnect_max, delay * 2.0)
         except asyncio.CancelledError:
             raise
+        finally:
+            self._sse_connected = False
 
     # --- WebSocket control callbacks & graceful handoff FSM ---
 
@@ -1478,6 +1572,7 @@ class ClientApp:
     async def _on_ws_prepare_standby(self, payload: dict[str, Any]) -> None:
         del payload
         self._failover_rank = "standby"
+        self._sync_lease = True
         self._sync_ws_state()
         if not self._hosting_started:
             self.trigger_wakeup("snapshot_committed")
@@ -1628,6 +1723,7 @@ class ClientApp:
             return
 
         self._failover_rank = "standby"
+        self._sync_lease = True
         self._handoff_cooldown_until = 0.0
         self._pending_promote_payload = dict(payload)
         raw_slot_port = payload.get("slot_port")
@@ -1871,40 +1967,47 @@ class ClientApp:
             self._log.error("[Client] Cannot start hosting services without world config.")
             return False
 
-        try:
-            scan_report = await self._sync_engine.scan_and_upload(
-                token,
-                known_hashes=known_server_hashes,
-                expected_epoch=self._get_active_epoch(),
-                phase_name="Initial Upload",
-            )
-            if not scan_report.success:
-                self._log.warning(
-                    "[Sync] Initial upload finished with %d failed file(s).",
-                    len(scan_report.failed),
+        if not self._should_use_delta_snapshots():
+            try:
+                scan_report = await self._sync_engine.scan_and_upload(
+                    token,
+                    known_hashes=known_server_hashes,
+                    expected_epoch=self._get_active_epoch(),
+                    phase_name="Initial Upload",
                 )
-        except UnauthorizedError:
-            self._signal_hosting_lost(
-                "initial upload unauthorized (401)",
+                if not scan_report.success:
+                    self._log.warning(
+                        "[Sync] Initial upload finished with %d failed file(s).",
+                        len(scan_report.failed),
+                    )
+            except UnauthorizedError:
+                self._signal_hosting_lost(
+                    "initial upload unauthorized (401)",
+                    offline_mode=True,
+                    skip_session_release=True,
+                )
+                return False
+            except EpochStaleError as exc:
+                self._on_sync_epoch_stale(exc)
+                return False
+
+        watch_kwargs: dict[str, Any] = {
+            "on_session_lost": lambda: self._signal_hosting_lost(
+                "watcher upload unauthorized (401)",
                 offline_mode=True,
                 skip_session_release=True,
-            )
-            return False
-        except EpochStaleError as exc:
-            self._on_sync_epoch_stale(exc)
-            return False
+            ),
+            "on_epoch_stale": self._on_sync_epoch_stale,
+        }
+        if _supports_kwarg(self._sync_engine.watch_and_sync, "revert_only"):
+            watch_kwargs["revert_only"] = self._should_use_delta_snapshots
 
         self._watch_stop_event = asyncio.Event()
         self._watch_task = asyncio.create_task(
             self._sync_engine.watch_and_sync(
                 token,
                 self._watch_stop_event,
-                on_session_lost=lambda: self._signal_hosting_lost(
-                    "watcher upload unauthorized (401)",
-                    offline_mode=True,
-                    skip_session_release=True,
-                ),
-                on_epoch_stale=self._on_sync_epoch_stale,
+                **watch_kwargs,
             ),
             name="peerhost-sync-watch",
         )
@@ -2652,9 +2755,183 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_prune_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="peerhost-client prune-world",
+        description=(
+            "Offline safe Anvil chunk pruner and lossless .mca compactor "
+            "(dry-run by default; pass --apply to write changes)."
+        ),
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--world-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Path to the offline Minecraft world directory "
+            "(default: PEERHOST_WATCH_DIR or client/world)."
+        ),
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("safe", "aggressive"),
+        default="safe",
+        help=(
+            "Pruning mode: 'safe' (InhabitedTime == 0) or "
+            "'aggressive' (protected <= max seconds)."
+        ),
+    )
+    parser.add_argument(
+        "--max-inhabited-seconds",
+        type=int,
+        default=None,
+        help=(
+            "Maximum InhabitedTime in seconds eligible for pruning "
+            "(default: 0 in safe mode, 60 in aggressive mode)."
+        ),
+    )
+    parser.add_argument(
+        "--buffer-radius",
+        type=int,
+        default=1,
+        help="Cross-region Chebyshev neighbor buffer radius in chunks (default: 1).",
+    )
+    parser.add_argument(
+        "--spawn-protect-radius",
+        type=int,
+        default=16,
+        help="Spawn chunk protection radius in chunks (default: 16; 0 disables).",
+    )
+    parser.add_argument(
+        "--max-delete-ratio",
+        type=float,
+        default=0.90,
+        help="Abort before mutating any file if deletion ratio exceeds this limit (default: 0.90).",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="Apply planned deletions and .mca compactions to disk (default is read-only dry-run).",
+    )
+    mode_group.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Run in read-only dry-run mode without modifying any files (default).",
+    )
+    parser.add_argument(
+        "--allow-high-delete",
+        action="store_true",
+        default=False,
+        help="Override the max-delete-ratio safety abort limit.",
+    )
+    parser.add_argument(
+        "--ignore-stale-lock",
+        action="store_true",
+        default=False,
+        help=(
+            "Proceed if an unlocked stale session.lock file exists "
+            "(still refuses actively locked session.lock or running Java server)."
+        ),
+    )
+    return parser
+
+
+def _run_prune_world_cli(argv: Sequence[str]) -> None:
+    """Execute the ``peerhost-client prune-world`` offline maintenance subcommand."""
+    args = _build_prune_arg_parser().parse_args(argv)
+    if args.world_dir is not None:
+        world_dir: Path = args.world_dir
+    else:
+        env_watch = os.environ.get("PEERHOST_WATCH_DIR", "").strip()
+        world_dir = Path(env_watch) if env_watch else default_client_base_dir() / "world"
+
+    max_seconds = args.max_inhabited_seconds
+    if max_seconds is None:
+        max_seconds = 60 if args.mode == "aggressive" else 0
+    if max_seconds < 0:
+        print(
+            "[Pruner] Invalid --max-inhabited-seconds: must be a non-negative integer.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    try:
+        options = PruneOptions(
+            mode=args.mode,
+            max_inhabited_ticks=max_seconds * 20,
+            buffer_radius=args.buffer_radius,
+            spawn_protect_radius=args.spawn_protect_radius,
+            max_delete_ratio=args.max_delete_ratio,
+            allow_high_delete=bool(args.allow_high_delete),
+            dry_run=not bool(args.apply),
+            ignore_stale_session_lock=bool(args.ignore_stale_lock),
+        )
+    except ValueError as exc:
+        print(f"[Pruner] Invalid options: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
+    try:
+        report = prune_world_offline(world_dir, options)
+    except PrunerSafetyError as exc:
+        safe_msg = sanitize_terminal_text(str(exc), allow_newlines=False)
+        print(f"[Pruner] Safety error: {safe_msg}", file=sys.stderr)
+        raise SystemExit(1) from exc
+    except (ValueError, OSError) as exc:
+        safe_msg = sanitize_terminal_text(str(exc), allow_newlines=False)
+        print(f"[Pruner] Error: {safe_msg}", file=sys.stderr)
+        raise SystemExit(1) from exc
+
+    mode_banner = "DRY-RUN" if report.dry_run else "APPLY"
+    safe_world = sanitize_terminal_text(str(report.world_dir), allow_newlines=False)
+    print(f"PeerHost Offline Anvil Chunk Pruner [{mode_banner}]")
+    print(f"World: {safe_world}")
+    print(
+        f"Mode: {report.mode} (max_inhabited_ticks={options.max_inhabited_ticks}, "
+        f"buffer_radius={options.buffer_radius}, "
+        f"spawn_protect_radius={options.spawn_protect_radius})"
+    )
+    for dim in report.dimensions:
+        safe_name = sanitize_terminal_text(dim.name, allow_newlines=False)
+        print(
+            f"Dimension {safe_name}: regions_scanned={dim.regions_scanned}, "
+            f"chunks={dim.chunks_total} (kept={dim.chunks_kept}, "
+            f"buffered={dim.chunks_buffered}, deleted={dim.chunks_deleted}), "
+            f"compacted={dim.regions_compacted}, deleted_regions={dim.regions_deleted}, "
+            f"corrupt_regions={dim.regions_corrupt}, mcc_deleted={dim.mcc_deleted}, "
+            f"bytes_saved={dim.bytes_saved}"
+        )
+    print(
+        f"Summary: dimensions={len(report.dimensions)}, chunks={report.chunks_total}, "
+        f"kept={report.chunks_kept}, buffered={report.chunks_buffered}, "
+        f"deleted={report.chunks_deleted} ({report.delete_ratio * 100.0:.1f}%), "
+        f"regions_compacted={report.regions_compacted}, "
+        f"regions_deleted={report.regions_deleted}, "
+        f"regions_corrupt={report.regions_corrupt}, mcc_deleted={report.mcc_deleted}, "
+        f"bytes_before={report.bytes_before}, bytes_after={report.bytes_after}, "
+        f"bytes_saved={report.bytes_saved}"
+    )
+    if report.dry_run and report.exceeds_max_delete_ratio:
+        print(
+            f"Warning: planned deletion ratio ({report.delete_ratio * 100.0:.1f}%) "
+            f"exceeds max_delete_ratio ({options.max_delete_ratio * 100.0:.1f}%); "
+            "--apply will abort unless --allow-high-delete is specified."
+        )
+    if report.dry_run:
+        print("Dry-run only: no files were modified. Re-run with --apply to write changes.")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Console script entrypoint for ``peerhost-client`` and ``client/client.py``."""
-    args = _build_arg_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "prune-world":
+        _run_prune_world_cli(raw_argv[1:])
+        return
+
+    args = _build_arg_parser().parse_args(raw_argv)
     overrides: dict[str, Any] = {}
     if args.server_url is not None:
         overrides["server_url"] = args.server_url

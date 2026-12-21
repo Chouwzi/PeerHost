@@ -25,14 +25,14 @@
 
 **PeerHost** lets a group of players share hosting duty for a single Minecraft **World** without paying for an always-on, high-RAM game server VPS. A lightweight FastAPI **Coordinator Server** handles authentication, lease locking, atomic **Snapshot** storage, **Standby** election, and an optional web **Admin Console** (`/admin`), while the active **Host** runs Minecraft locally and publishes gameplay through a pluggable outbound **Tunnel** — with optional Minekube Gate + PicoLimbo **Game Proxy** integration so players stay connected during failover or **Handoff**.
 
-Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decisions are documented in [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md)), and release history is tracked in [CHANGELOG.md](CHANGELOG.md).
+Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decisions are documented in [`docs/adr/`](docs/adr/) ([ADR 0001](docs/adr/0001-src-deep-module-architecture.md), [ADR 0002](docs/adr/0002-v3-anvil-delta-failover-admin.md), [ADR 0003](docs/adr/0003-world-scaling-packfile-pruner.md)), and release history is tracked in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
 ## What Is New in v3
 
 1. **Real-Time Anvil Delta Sync & Atomic Snapshots (Phase 1)**
-   - Lossless Minecraft Anvil `.mca` chunk-slot chunking (`BLAKE3` 64-hex digests, 4 KiB sector boundaries, no NBT decompression) plus fixed 4 KiB blocks for large non-`.mca` files.
+   - Lossless Minecraft Anvil `.mca` chunk-slot chunking (`BLAKE3` 64-hex digests, 4 KiB sector boundaries, no NBT decompression) plus fixed 4 KiB / 64 KiB blocks (`fixed_64k`) for large non-`.mca` files.
    - `PHB1` batched blob transfers with selective `zstd` compression (only uncompressed type `3`, LZ4 type `4`, and compressible text/JSON; never recompresses already-compressed GZIP/ZLIB chunks or `.dat` files).
    - Immutable, monotonic **Snapshot** revisions (`rev`) committed atomically in SQLite WAL (`snapshots.db`), sharded CAS **Blob** storage (`app/storage/blobs/`), and optional local Source RCON quiescing (`save-off` / `save-all flush` / `save-on`).
    - Streaming Server-Sent Events (`GET /world/events`, `Last-Event-ID` resume) via FastAPI native `EventSourceResponse` plus optional HTTP/2 client multiplexing (`h2`).
@@ -51,6 +51,12 @@ Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decis
    - Prebuilt Preact 10 + TypeScript + Vite SPA (~52.4 KiB gzipped JS+CSS, committed under `src/peerhost/server/static/` — zero Node.js required on the VPS).
    - 8 bilingual (**EN / VI**) views (`Overview`, `Failover`, `Snapshots`, `Files`, `Addons`, `Players`, `Console`, `Settings`) plus `Ctrl/Cmd+K` jump palette, Light/Dark/System flat WCAG 2.1 AA/AAA palette, strict CSP (zero inline `style=` or `<script>`), and zero emojis.
    - Completely hidden (**HTTP 404** on all `/admin` and `/admin/api/*` routes) whenever `PEERHOST_ADMIN_KEY` is unset.
+5. **Multi-GB World Scaling, Immutable `.phpack` Packfiles & Offline World Pruner (v3.1)**
+   - **Immutable `.phpack` Packfiles & Scheduled Auto-GC:** Packs blobs into immutable `16 MiB` `PHPK` v1 containers under `app/storage/blobs/packs/` (`PEERHOST_PACK_BACKEND=local`, zero external accounts required by `./setup.sh`), paired with automatic background orphan reclamation and pack compaction (`PEERHOST_AUTO_GC_INTERVAL_SECONDS=300`) to eliminate ext4 inode exhaustion on small VPS disks.
+   - **Optional S3 / R2 / B2 / Garage Offload (`PEERHOST_PACK_BACKEND=s3`):** Zero-`boto3` synchronous `httpx` SigV4 object storage backend with presigned HTTP `206` `Range` downloads (`POST /world/blobs/presign`) fetched directly by Standby clients over an unauthenticated, SSRF-hardened client with BLAKE3 verification.
+   - **Multi-GB & Multi-Player Unblocking:** SQLite Schema v2 deduplicated `file_versions`, 2-phase lock decoupling (heavy pack/commit I/O outside `SessionStore._async_lock`), delta & streaming `manifest.zst` endpoints, `zstd`-compressed snapshot commits (up to `64 MiB`), `O(1)` unchanged file skip & `64 MiB` bounded-RAM streaming sync waves, `64 GiB` cold-clone ceiling, static restricted/read-only file sync (`server.jar`, `ops.json`), Top-K Standby **Sync Lease** (`PEERHOST_STANDBY_MAX_SYNC_PEERS=2`, reserve peers perform 0 background blob downloads), and parallel Gate player transfers.
+   - **Opt-In Canonical NBT Compression (`codec=1`):** Setting `PEERHOST_CANONICAL_NBT_COMPRESSION=true` decodes chunks client-side, stores raw NBT with Zstd (~40–52% smaller packs, zero server-side decompression), restores standard ZLIB type `2` on disk, and achieves **0 chunk blob re-uploads** after failover across different ZLIB compression levels.
+   - **Mod Bloat Exclusions & Offline Safe World Pruner:** Automatically excludes `DistantHorizons.sqlite*`, BlueMap/Dynmap/Squaremap/Pl3xMap tiles, CoreProtect DBs, `.hprof` dumps, WAL/SHM journals, and backup plugins via `SyncPolicy`, and ships `peerhost-client prune-world` (read-only `--dry-run` default) to safely prune dead exploration chunks and compact `.mca` files offline.
 
 ---
 
@@ -276,6 +282,24 @@ npm ci
 npm run check  # tsc --noEmit && vite build && node scripts/verify-design.mjs
 ```
 
+### 6. World Scaling, Optional S3/R2 Offload & Offline World Pruner
+
+By default, `./setup.sh` configures `PEERHOST_PACK_BACKEND=local` and `PEERHOST_AUTO_GC_INTERVAL_SECONDS=300` — requiring zero external cloud accounts while packing blobs into `16 MiB` `.phpack` files and automatically reclaiming orphans and compacting fragmented packs.
+
+- **Optional S3 / Cloudflare R2 / Backblaze B2 / Garage Offload:** To move `.phpack` storage off a small VPS disk, set `PEERHOST_PACK_BACKEND=s3` and populate `PEERHOST_PACK_S3_ENDPOINT`, `PEERHOST_PACK_S3_BUCKET`, `PEERHOST_PACK_S3_REGION`, `PEERHOST_PACK_S3_ACCESS_KEY_ID`, and `PEERHOST_PACK_S3_SECRET_ACCESS_KEY` in `.env` (or `deploy/.env` when using `./setup.sh`; keep `PEERHOST_PACK_S3_ALLOW_INSECURE_HTTP=false`). Standbys fetch ranges directly via presigned HTTPS `Range` GETs with zero PeerHost credentials leaked to object storage.
+- **Offline Safe World Pruner (`peerhost-client prune-world`):** Stop the Minecraft server before pruning. The command defaults to read-only `--dry-run`, rejects active `session.lock` files or running Java processes, protects spawn chunks, `/forceload` tickets, 1-chunk cross-region neighbor buffers, negative `InhabitedTime` (`MC-304719`), external `.mcc` chunks, and aborts if deletion exceeds `90%` (`--max-delete-ratio`):
+
+```bash
+# 1. Inspect planned pruning & compaction without modifying disk (default dry-run)
+peerhost-client prune-world --world-dir ./client/world --mode safe
+
+# 2. Apply safe pruning (InhabitedTime == 0 only) and compact .mca files atomically
+peerhost-client prune-world --world-dir ./client/world --mode safe --apply
+
+# 3. Optional aggressive mode (<= 60s inhabited, protecting TileEntities/modded blocks/named entities)
+peerhost-client prune-world --world-dir ./client/world --mode aggressive --max-inhabited-seconds 60 --dry-run
+```
+
 ---
 
 ## API & Protocol Overview
@@ -299,11 +323,14 @@ npm run check  # tsc --noEmit && vite build && node scripts/verify-design.mjs
 | `POST /world/blobs/missing` | `Bearer <jwt>` | Query missing `BLAKE3` blob digests before uploading |
 | `POST /world/blobs/batch` | `Bearer <jwt>` | Upload `PHB1` blob batch (selective `zstd`, `run_if_active_host`) |
 | `POST /world/blobs/fetch` | `X-API-Key` / `Bearer` | Fetch `PHB1` blob batch for snapshot delta sync |
+| `POST /world/blobs/presign` | `X-API-Key` / `Bearer` | Issue presigned S3/R2 HTTP `Range` URLs for packed blobs (`no-store`) |
 | `GET /world/blobs/{hash}` | `X-API-Key` / `Bearer` | Fetch immutable single blob (`Cache-Control: immutable`, `304`) |
 | `GET /world/snapshots` | `X-API-Key` / `Bearer` | List committed **Snapshot** revisions |
-| `POST /world/snapshots` | `Bearer <jwt>` | Commit atomic **Snapshot** (`expected_epoch` fenced, returns `201`) |
+| `POST /world/snapshots` | `Bearer <jwt>` | Commit atomic **Snapshot** (optional `Content-Encoding: zstd`, `expected_epoch` fenced, returns `201`) |
 | `GET /world/snapshots/latest` | `X-API-Key` / `Bearer` | Fetch latest **Snapshot** detail (`ETag` / `304`) |
 | `GET /world/snapshots/{rev}` | `X-API-Key` / `Bearer` | Fetch specific **Snapshot** revision |
+| `GET /world/snapshots/{rev\|latest}/manifest.zst` | `X-API-Key` / `Bearer` | Stream `zstd`-compressed full **Snapshot** manifest for large worlds |
+| `GET /world/snapshots/{base}/delta/{target\|latest}` | `X-API-Key` / `Bearer` | Fetch incremental file/chunk delta manifest between revisions |
 | `GET /world/snapshots/{a}/diff/{b}` | `X-API-Key` / `Bearer` | Compute file/blob diff between two revisions |
 | `GET /world/snapshots/{rev\|latest}/archive` | `X-API-Key` / `Bearer` | Stream single-frame `application/zstd` tar cold-clone archive |
 | `GET /world/events` | `X-API-Key` / `Bearer` | Native SSE event stream (`Last-Event-ID` resumable) |
@@ -332,7 +359,13 @@ All settings use the `PEERHOST_` prefix and override JSON templates. See [`.env.
 | `PEERHOST_SECRET_KEY` | Server | **Required.** JWT HS256 signing secret (min 32 chars). | *(blank)* |
 | `PEERHOST_API_KEY` | Server / Client / Launcher | Shared peer API key (`X-API-Key`, min 24 chars when enabled). | *(blank)* |
 | `PEERHOST_ADMIN_KEY` | Server | Optional Admin Console key (min 24 chars, distinct from above). Blank = `/admin` returns `404`. | *(blank)* |
-| `PEERHOST_BLOBS_DIR` | Server | Disjoint sharded `BLAKE3` CAS blob storage directory. | `app/storage/blobs` |
+| `PEERHOST_BLOBS_DIR` | Server | Disjoint sharded `BLAKE3` CAS blob &amp; `.phpack` directory. | `app/storage/blobs` |
+| `PEERHOST_PACK_BACKEND` | Server | Packfile storage backend (`local` \| `s3` \| `loose`). | `local` |
+| `PEERHOST_PACK_TARGET_BYTES` | Server | Target size per immutable `.phpack` container (bytes). | `16777216` (16 MiB) |
+| `PEERHOST_AUTO_GC_INTERVAL_SECONDS` | Server | Background orphan GC &amp; pack compaction interval (`0` disables). | `300` |
+| `PEERHOST_MAX_SNAPSHOT_COMMIT_RAW_BYTES` | Server | Max decompressed JSON size for `POST /world/snapshots` (bytes). | `67108864` (64 MiB) |
+| `PEERHOST_STANDBY_MAX_SYNC_PEERS` | Server | Top-K eligible Standbys granted a `sync_lease` (1..16). | `2` |
+| `PEERHOST_PACK_S3_ENDPOINT` / `_BUCKET` / `_REGION` | Server | Optional S3/R2/B2/Garage endpoint, bucket &amp; region (`pack_backend=s3`). | *(blank)* / `auto` |
 | `PEERHOST_RETAIN_SNAPSHOTS` | Server | Number of recent snapshots preserved by garbage collection. | `5` |
 | `PEERHOST_SNAPSHOT_INTERVAL_SECONDS` | Server / Client | Seconds between periodic quiesced Host snapshots. | `60` |
 | `PEERHOST_WS_HEARTBEAT_INTERVAL` | Server / Client | WebSocket control heartbeat interval (seconds). | `1.0` |
@@ -343,6 +376,9 @@ All settings use the `PEERHOST_` prefix and override JSON templates. See [`.env.
 | `PEERHOST_TUNNEL_PROVIDER` | Server / Client | Outbound reverse tunnel (`frp` \| `rathole` \| `none` \| `cloudflared`). | `frp` |
 | `PEERHOST_SLOT_PORT_START` / `_COUNT` | Server | Loopback backend port pool registered with Gate. | `25600` / `32` |
 | `PEERHOST_DELTA_SYNC_ENABLED` | Client | Enable v3 Anvil chunk-slot CAS delta sync. | `true` |
+| `PEERHOST_CANONICAL_NBT_COMPRESSION` | Client | Opt-in client-side canonical NBT (`codec=1`) Zstd upload compression. | `false` |
+| `PEERHOST_MAX_COLD_ARCHIVE_BYTES` | Client | Maximum cold-clone archive size before bounded blob sync fallback. | `68719476736` (64 GiB) |
+| `PEERHOST_SYNC_RAM_BUDGET_BYTES` | Client | Per-wave RAM budget for bounded streaming snapshot sync. | `67108864` (64 MiB) |
 | `PEERHOST_USE_HTTP2` | Client | Enable HTTP/2 multiplexing when `h2` is installed. | `true` |
 | `PEERHOST_RCON_ENABLED` / `_PORT` / `_PASSWORD` | Client | Local loopback Source RCON quiescing before snapshots. | `false` / `25575` / *(blank)* |
 | `PEERHOST_OPT_IN_HOST` / `PEERHOST_REPORTED_UPLOAD_MBPS` | Client | Failover election opt-in and upload Mbps (capped at 100 server-side). | `true` / `20.0` |
@@ -362,28 +398,30 @@ PeerHost/
 ├── src/peerhost/
 │   ├── __init__.py                   # Package metadata (__version__ = "3.0.0")
 │   ├── shared/                       # Reusable cross-cutting deep modules
-│   │   ├── anvil.py                  # Lossless Anvil .mca chunk-slot & fixed 4 KiB chunker
+│   │   ├── anvil.py                  # Lossless Anvil .mca chunk-slot & fixed 4 KiB / 64 KiB chunker
 │   │   ├── files.py                  # Streaming SHA-256 / BLAKE3, StatCache, atomic writes
+│   │   ├── nbt_codec.py              # Client-side bounded NBT codec, ZLIB restore & prune metadata reader
 │   │   ├── paths.py                  # Safe path resolution, loopback/hostname/command validators
 │   │   ├── phb1.py                   # PHB1 batched blob framing & selective zstd codec
-│   │   ├── policy.py                 # SyncPolicy & DistributionPolicy (credential isolation)
+│   │   ├── policy.py                 # SyncPolicy & DistributionPolicy (credential & bloat isolation)
 │   │   ├── process.py                # Process-tree termination, stream draining, ProcessTracker
 │   │   ├── protocol.py               # Route/header constants & Pydantic v2 schemas
 │   │   └── rcon.py                   # Minimal loopback Source RCON client for save quiescing
 │   ├── server/                       # Coordinator Server
 │   │   ├── admin_auth.py             # Fail-closed Admin key check, cookie & CSRF token service
 │   │   ├── admin_files.py            # Sandboxed file manager, chunked uploads & addon YAML check
-│   │   ├── app.py                    # create_app() factory, lifespan, CSP & peerhost-server CLI
+│   │   ├── app.py                    # create_app() factory, lifespan, Auto-GC, CSP & peerhost-server CLI
 │   │   ├── audit_log.py              # Append-only SQLite WAL admin audit log
 │   │   ├── auth.py                   # PyJWT TokenService (HS256, exp/iat/jti, SHA-256 digests)
 │   │   ├── config.py                 # ServerSettings + allowlisted admin_settings.json overrides
 │   │   ├── distribution.py           # ClientDistributionStore
-│   │   ├── election.py               # Weighted anti-spoof Standby election engine
+│   │   ├── election.py               # Weighted anti-spoof Standby election & Top-K sync_lease engine
 │   │   ├── event_bus.py              # Bounded SSE pub/sub broker (world & admin topics)
-│   │   ├── proxy.py                  # ProxyPort & Minekube Gate ConnectRPC adapter
+│   │   ├── pack_store.py             # Immutable .phpack engine, LocalPackBackend & SigV4 S3PackBackend
+│   │   ├── proxy.py                  # ProxyPort & parallel Minekube Gate ConnectRPC adapter
 │   │   ├── rate_limit.py             # Bounded sliding-window rate limiter
-│   │   ├── session_store.py          # Atomic lease lock & monotonic host_epoch store
-│   │   ├── snapshot_store.py         # Sharded BLAKE3 CAS blob store, SQLite WAL snapshots & GC
+│   │   ├── session_store.py          # Atomic lease lock, fast stat-cache & monotonic host_epoch store
+│   │   ├── snapshot_store.py         # Schema v2 file_versions, pack integration, compaction & GC
 │   │   ├── telemetry.py              # System CPU/RAM/disk/RSS collector (optional psutil)
 │   │   ├── tunnel.py                 # Server API tunnel manager
 │   │   ├── world_store.py            # Policy-enforced streaming upload/download & manifest cache
@@ -391,14 +429,15 @@ PeerHost/
 │   │   ├── api/                      # FastAPI routers (admin, deps, distribution, session, world)
 │   │   └── static/                   # Committed prebuilt Preact Admin SPA (shipped in wheels)
 │   ├── client/                       # Client runtime
-│   │   ├── api_client.py             # CoordinatorPort / DeltaCoordinatorPort & httpx adapter
-│   │   ├── app.py                    # ClientApp lifecycle, SSE/WS/Standby wiring & CLI commands
-│   │   ├── config.py                 # ClientSettings (HTTPS enforcement, v3 sync/failover/standby)
+│   │   ├── api_client.py             # CoordinatorPort / ScalingCoordinatorPort & httpx adapter
+│   │   ├── app.py                    # ClientApp lifecycle, SSE/WS/Standby/prune-world CLI wiring
+│   │   ├── config.py                 # ClientSettings (HTTPS enforcement, v3/v3.1 sync/failover/standby)
 │   │   ├── game_server.py            # Structured JVM launch, dual-stream drain & save flushing
-│   │   ├── snapshot.py               # Quiesced Host snapshot manager
+│   │   ├── pruner.py                 # Strictly offline safe Anvil chunk pruner & .mca compactor
+│   │   ├── snapshot.py               # Quiesced Host snapshot manager (fixed_64k, canonical NBT codec=1)
 │   │   ├── standby.py                # Tier 3a warm / Tier 3b hot_paper standby manager
-│   │   ├── state_machine.py          # ClientState FSM, FailoverClientContext & claim jitter
-│   │   ├── sync.py                   # SyncEngine (Anvil delta, PHB1, zstd archive, v2 fallback)
+│   │   ├── state_machine.py          # ClientState FSM, FailoverClientContext & sync_lease gating
+│   │   ├── sync.py                   # SyncEngine (O(1) skip, bounded RAM, presigned Range, static sync)
 │   │   ├── tunnel.py                 # Pluggable ClientTunnelManager (cloudflared/rathole/frp)
 │   │   ├── ui.py                     # Rich logger (markup-escaped) & progress sink
 │   │   └── ws_control.py             # Async WS control client & asymmetric T_local watchdog
@@ -412,7 +451,7 @@ PeerHost/
 ├── client/                           # Backward-compatible client shim, requirements.txt & template
 ├── client_launcher/                  # Standalone bootstrapper, launcher.py & PyInstaller script
 ├── tests/                            # Unit & integration test suite (pytest + pytest-asyncio)
-├── docs/adr/                         # Architecture Decision Records (0001, 0002)
+├── docs/adr/                         # Architecture Decision Records (0001, 0002, 0003)
 ├── .agents/                          # Environment spec & 23 vendored agent skills + SOURCES.md
 ├── .github/workflows/ci.yml          # CI: Python, Node 22 frontend, Java 21 standby self-test
 ├── pyproject.toml                    # PEP 621 metadata, extras, wheel artifacts & QA configs

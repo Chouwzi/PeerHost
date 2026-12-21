@@ -128,6 +128,8 @@ def build_env_map(plan: SetupPlan, secrets: GeneratedSecrets) -> dict[str, str]:
         "PEERHOST_PORT": str(plan.coordinator_port),
         "PEERHOST_TRUSTED_PROXY_HEADERS": "true" if plan.trusted_proxy_headers else "false",
         "PEERHOST_TRUSTED_PROXY_IPS": "127.0.0.1/32,::1/128",
+        "PEERHOST_PACK_BACKEND": "local",
+        "PEERHOST_AUTO_GC_INTERVAL_SECONDS": "300",
         "PEERHOST_PROXY_ENABLED": "true" if plan.anti_kick else "false",
         "PEERHOST_GATE_API_URL": (
             f"http://127.0.0.1:{DEFAULT_GATE_API_PORT}" if plan.anti_kick else ""

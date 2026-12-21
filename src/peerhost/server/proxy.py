@@ -9,6 +9,7 @@ Provides two concrete implementations of :class:`ProxyPort`:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -34,6 +35,7 @@ DEFAULT_SLOT_POOL_SIZE: int = 32
 DEFAULT_LIMBO_SERVER: str = "limbo"
 DEFAULT_CONNECT_TIMEOUT_SECONDS: float = 2.0
 DEFAULT_READ_TIMEOUT_SECONDS: float = 5.0
+DEFAULT_MOVE_CONCURRENCY: int = 20
 MAX_GATE_RESPONSE_BYTES: int = 1024 * 1024
 MAX_DISCONNECT_REASON_CHARS: int = 256
 
@@ -533,24 +535,31 @@ class GateConnectRpcAdapter:
         return players
 
     async def move_all_to_server(self, server_name: str) -> int:
-        """Move every live player not already on ``server_name``; skip per-player failures."""
+        """Move every live player not already on ``server_name`` concurrently (max 20 in flight)."""
         safe_server = validate_safe_identifier(server_name, name="server_name")
         players = await self.list_players()
-        moved = 0
-        for player in players:
-            if player.server == safe_server:
-                continue
-            try:
-                await self.connect_player(player.id, safe_server)
-                moved += 1
-            except (ProxyError, ValueError) as exc:
-                logger.warning(
-                    "Failed to move player %r to server %r: %s",
-                    player.id,
-                    safe_server,
-                    exc,
-                )
-        return moved
+        targets = [player for player in players if player.server != safe_server]
+        if not targets:
+            return 0
+
+        semaphore = asyncio.Semaphore(DEFAULT_MOVE_CONCURRENCY)
+
+        async def _move_one(player: ProxyPlayer) -> int:
+            async with semaphore:
+                try:
+                    await self.connect_player(player.id, safe_server)
+                    return 1
+                except (ProxyError, ValueError) as exc:
+                    logger.warning(
+                        "Failed to move player %r to server %r: %s",
+                        player.id,
+                        safe_server,
+                        exc,
+                    )
+                    return 0
+
+        results = await asyncio.gather(*(_move_one(player) for player in targets))
+        return sum(results)
 
     async def status(self) -> ProxyStatus:
         """Probe Gate API health and return current topology metrics."""
@@ -629,6 +638,7 @@ __all__ = [
     "AllocatedSlot",
     "DEFAULT_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_LIMBO_SERVER",
+    "DEFAULT_MOVE_CONCURRENCY",
     "DEFAULT_READ_TIMEOUT_SECONDS",
     "DEFAULT_SLOT_BASE_PORT",
     "DEFAULT_SLOT_POOL_SIZE",

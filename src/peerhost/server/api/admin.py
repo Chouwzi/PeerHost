@@ -177,11 +177,20 @@ from peerhost.shared.anvil import (
     FIXED_BLOCK_BYTES,
     FIXED_CHUNK_THRESHOLD_BYTES,
     AnvilFormatError,
+    assemble_fixed_blocks,
     is_mca_path,
     split_fixed_blocks,
     split_mca_chunks,
 )
-from peerhost.shared.files import EMPTY_BLAKE3, blake3_bytes, sha256_bytes, unlink_quietly
+from peerhost.shared.files import (
+    EMPTY_BLAKE3,
+    blake3_bytes,
+    blake3_file,
+    sha256_bytes,
+    sha256_file,
+    unlink_quietly,
+    verify_blake3,
+)
 from peerhost.shared.paths import (
     PathTraversalError,
     has_symlink_component,
@@ -192,6 +201,7 @@ from peerhost.shared.paths import (
     validate_safe_identifier,
 )
 from peerhost.shared.protocol import (
+    MAX_BLOBS_MISSING_REQUEST,
     MAX_SQLITE_INT64,
     ROUTE_ADMIN_API_PREFIX,
     ROUTE_ADMIN_PREFIX,
@@ -1373,6 +1383,315 @@ def _build_single_file_snapshot_spec(
     )
 
 
+def _is_region_file_path(rel_path: str) -> bool:
+    """Return True if ``rel_path`` is an Anvil region or external chunk file."""
+    if is_mca_path(rel_path):
+        return True
+    lowered = rel_path.casefold()
+    return lowered.endswith(".mca") or lowered.endswith(".mcc")
+
+
+def _world_dir_has_mca_files(world_dir: Path) -> bool:
+    """Return True if ``world_dir`` currently contains at least one regular ``.mca`` file."""
+    if not world_dir.is_dir() or world_dir.is_symlink():
+        return False
+    resolved_root = world_dir.resolve()
+    for current_dir, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        current_path = Path(current_dir)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d.casefold() != "meta" and not (current_path / d).is_symlink()
+        ]
+        for filename in filenames:
+            if filename.startswith(_TEMP_UPLOAD_PREFIX) and filename.endswith(_TEMP_UPLOAD_SUFFIX):
+                continue
+            if not filename.casefold().endswith(".mca"):
+                continue
+            candidate = current_path / filename
+            try:
+                st = candidate.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+                return True
+    return False
+
+
+def _ensure_dir_no_symlinks_admin(resolved_root: Path, dir_parts: list[str]) -> None:
+    current = resolved_root
+    for part in dir_parts:
+        current = current / part
+        if current.is_symlink():
+            raise PathTraversalError(f"Symlink directory rejected: {current}")
+        if current.exists():
+            if not current.is_dir():
+                raise SnapshotValidationError(
+                    f"Cannot create directory over existing file: {part!r}."
+                )
+        else:
+            current.mkdir(exist_ok=True)
+            if current.is_symlink():
+                raise PathTraversalError(f"Symlink directory rejected: {current}")
+
+
+def _write_verified_temp_file(target: Path, data: bytes) -> Path:
+    fd, raw_tmp = tempfile.mkstemp(
+        prefix=_TEMP_UPLOAD_PREFIX,
+        suffix=_TEMP_UPLOAD_SUFFIX,
+        dir=str(target.parent),
+    )
+    tmp_path = Path(raw_tmp)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        unlink_quietly(tmp_path)
+        raise
+    return tmp_path
+
+
+async def _materialize_static_files_only(
+    snapshot_store: SnapshotStore,
+    rev: int,
+    world_store: WorldStore,
+) -> None:
+    """Materialize non-region snapshot files into ``world_store.world_dir``.
+
+    Preserves the Plane 1/2 split when ``world_data/`` holds static control files
+    only (no existing ``.mca`` files) by skipping ``.mca`` / ``.mcc`` region files
+    while still restoring and pruning policy-allowed static files atomically.
+    Pins ``rev`` for the full duration so concurrent auto-GC/compaction cannot
+    reclaim blobs mid-materialization.
+    """
+    with snapshot_store.pin_rev(rev):
+        await _materialize_static_files_only_pinned(snapshot_store, rev, world_store)
+
+
+async def _materialize_static_files_only_pinned(
+    snapshot_store: SnapshotStore,
+    rev: int,
+    world_store: WorldStore,
+) -> None:
+    detail, _ = await snapshot_store.get_snapshot(rev)
+    if not any(_is_region_file_path(spec.path) for spec in detail.files):
+        await snapshot_store.materialize_to_world_dir(rev, world_store)
+        return
+
+    snap_max_bytes = snapshot_store.max_world_bytes
+    snap_max_files = snapshot_store.max_world_files
+    with world_store.quota_lock:
+        ws_max_bytes = world_store.max_world_bytes
+        ws_max_files = world_store.max_world_files
+
+    eff_max_bytes: int | None
+    if snap_max_bytes is not None and ws_max_bytes is not None:
+        eff_max_bytes = min(snap_max_bytes, ws_max_bytes)
+    else:
+        eff_max_bytes = snap_max_bytes if snap_max_bytes is not None else ws_max_bytes
+
+    eff_max_files: int | None
+    if snap_max_files is not None and ws_max_files is not None:
+        eff_max_files = min(snap_max_files, ws_max_files)
+    else:
+        eff_max_files = snap_max_files if snap_max_files is not None else ws_max_files
+
+    active_policy = world_store.policy
+    eligible: list[tuple[str, SnapshotFileSpec]] = []
+    for spec in detail.files:
+        norm_path = normalize_rel_path(spec.path)
+        if active_policy.is_meta(norm_path) or active_policy.is_host_credential_path(norm_path):
+            continue
+        if _is_region_file_path(norm_path):
+            continue
+        eligible.append((norm_path, spec))
+
+    if eff_max_files is not None and len(eligible) > eff_max_files:
+        raise BlobQuotaExceededError(
+            f"Materializing rev {rev} ({len(eligible)} files) exceeds "
+            f"configured max_world_files quota ({eff_max_files} files)."
+        )
+    declared_total_bytes = sum(spec.size_bytes for _, spec in eligible)
+    if eff_max_bytes is not None and declared_total_bytes > eff_max_bytes:
+        raise BlobQuotaExceededError(
+            f"Materializing rev {rev} ({declared_total_bytes} bytes) exceeds "
+            f"configured max_world_bytes quota ({eff_max_bytes} bytes)."
+        )
+
+    def _prepare_root() -> Path:
+        world_dir = world_store.world_dir
+        if world_dir.is_symlink():
+            raise PathTraversalError(f"Refusing symlinked world_dir: {world_dir}")
+        world_dir.mkdir(parents=True, exist_ok=True)
+        return world_dir.resolve()
+
+    resolved_root = await anyio.to_thread.run_sync(_prepare_root)
+    cumulative_bytes = 0
+    snap_paths: set[str] = set()
+
+    for norm_path, spec in eligible:
+        snap_paths.add(norm_path)
+
+        def _check_unchanged(
+            rel: str = norm_path, file_spec: SnapshotFileSpec = spec
+        ) -> int | None:
+            target = resolve_within(resolved_root, rel, reject_symlinks=True)
+            if not (target.is_file() and not target.is_symlink()):
+                return None
+            try:
+                existing_stat = target.stat()
+            except OSError:
+                return None
+            if existing_stat.st_size != file_spec.size_bytes:
+                return None
+            existing_b3 = blake3_file(target)
+            if not verify_blake3(existing_b3, file_spec.blake3_hex):
+                return None
+            existing_sha256 = sha256_file(target)
+            world_store.stat_cache.set(
+                rel,
+                existing_stat.st_mtime_ns,
+                existing_stat.st_size,
+                existing_sha256,
+            )
+            return existing_stat.st_size
+
+        existing_size = await anyio.to_thread.run_sync(_check_unchanged)
+        if existing_size is not None:
+            cumulative_bytes += existing_size
+            if eff_max_bytes is not None and cumulative_bytes > eff_max_bytes:
+                raise BlobQuotaExceededError(
+                    f"Materializing rev {rev} exceeds configured "
+                    f"max_world_bytes quota ({eff_max_bytes} bytes)."
+                )
+            continue
+
+        if spec.mode == "anvil_empty":
+            data = b""
+        elif spec.mode == "whole":
+            if spec.size_bytes == 0:
+                data = b""
+            else:
+                if spec.blob_hash is None:
+                    raise SnapshotValidationError(
+                        f"Missing blob_hash for whole file {spec.path!r}."
+                    )
+                data = await snapshot_store.read_blob_bytes(spec.blob_hash)
+                if len(data) != spec.size_bytes:
+                    raise BlobHashMismatchError(
+                        f"Blob size mismatch for {spec.path!r}: expected {spec.size_bytes}, "
+                        f"got {len(data)}."
+                    )
+                actual_b3 = blake3_bytes(data)
+                if not verify_blake3(actual_b3, spec.blake3_hex):
+                    raise BlobHashMismatchError(
+                        f"Blob BLAKE3 mismatch for {spec.path!r}: expected {spec.blake3_hex}, "
+                        f"got {actual_b3}."
+                    )
+        elif spec.mode in ("fixed_4k", "fixed_64k"):
+            ordered_hashes = [
+                c.blob_hash for c in sorted(spec.chunks, key=lambda item: item.slot_idx)
+            ]
+            block_map: dict[str, bytes] = {}
+            for bh in ordered_hashes:
+                if bh != EMPTY_BLAKE3 and bh not in block_map:
+                    block_map[bh] = await snapshot_store.read_blob_bytes(bh)
+
+            def _assemble_fixed(
+                hashes: list[str] = ordered_hashes,
+                blocks: dict[str, bytes] = block_map,
+                exp_sz: int = spec.size_bytes,
+            ) -> bytes:
+                return assemble_fixed_blocks(hashes, blocks.__getitem__, expected_size=exp_sz)
+
+            try:
+                data = await anyio.to_thread.run_sync(_assemble_fixed)
+            except AnvilFormatError as exc:
+                raise BlobHashMismatchError(str(exc)) from exc
+            actual_b3 = blake3_bytes(data)
+            if not verify_blake3(actual_b3, spec.blake3_hex):
+                raise BlobHashMismatchError(
+                    f"Fixed-block BLAKE3 mismatch for {spec.path!r}: "
+                    f"expected {spec.blake3_hex}, got {actual_b3}."
+                )
+        else:
+            raise SnapshotValidationError(f"Unsupported snapshot file mode: {spec.mode!r}.")
+
+        cumulative_bytes += len(data)
+        if eff_max_bytes is not None and cumulative_bytes > eff_max_bytes:
+            raise BlobQuotaExceededError(
+                f"Materializing rev {rev} exceeds configured "
+                f"max_world_bytes quota ({eff_max_bytes} bytes)."
+            )
+
+        def _write_one(rel: str = norm_path, payload: bytes = data) -> None:
+            actual_sha256 = sha256_bytes(payload)
+            rel_parts = rel.split("/")
+            _ensure_dir_no_symlinks_admin(resolved_root, rel_parts[:-1])
+            target = resolve_within(resolved_root, rel, reject_symlinks=True)
+            if target.is_dir():
+                raise SnapshotValidationError(
+                    f"Materialize target is an existing directory: {rel!r}."
+                )
+            tmp_path = _write_verified_temp_file(target, payload)
+            replaced = False
+            try:
+                with world_store.quota_lock:
+                    target = resolve_within(resolved_root, rel, reject_symlinks=True)
+                    os.replace(tmp_path, target)
+                    replaced = True
+                    committed_stat = target.stat()
+                    world_store.stat_cache.set(
+                        rel,
+                        committed_stat.st_mtime_ns,
+                        committed_stat.st_size,
+                        actual_sha256,
+                    )
+            finally:
+                if not replaced:
+                    unlink_quietly(tmp_path)
+
+        await anyio.to_thread.run_sync(_write_one)
+
+    def _prune_removed_static() -> None:
+        for current_dir, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+            current_path = Path(current_dir)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d.casefold() != "meta" and not (current_path / d).is_symlink()
+            ]
+            for filename in filenames:
+                if filename.startswith(_TEMP_UPLOAD_PREFIX) and filename.endswith(
+                    _TEMP_UPLOAD_SUFFIX
+                ):
+                    continue
+                candidate = current_path / filename
+                try:
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                    rel = normalize_rel_path(candidate.relative_to(resolved_root).as_posix())
+                except (PathTraversalError, ValueError, OSError):
+                    continue
+                if rel in snap_paths or _is_region_file_path(rel):
+                    continue
+                allowed, _ = active_policy.can_upload(rel)
+                if not allowed:
+                    continue
+                with world_store.quota_lock:
+                    try:
+                        if not candidate.is_symlink() and candidate.is_file():
+                            candidate.unlink()
+                            world_store.stat_cache.invalidate(rel)
+                    except OSError:
+                        continue
+        world_store.invalidate_manifest_cache()
+
+    await anyio.to_thread.run_sync(_prune_removed_static)
+
+
 async def _single_chunk_iter(data: bytes) -> AsyncIterator[bytes]:
     yield data
 
@@ -1384,12 +1703,14 @@ async def _commit_admin_world_snapshot(
     snapshot_store: SnapshotStore,
     session_store: SessionStore,
     event_bus: EventBus,
+    ws_hub: WsHub,
     note: str,
 ) -> SnapshotSummary:
     """Stream files from ``world_dir`` into CAS blobs and commit an atomic admin snapshot.
 
-    F-02 / SRV-09 safeguards:
-    - Streams blobs file-by-file in bounded batches instead of buffering the entire world in RAM.
+    F-02 / SRV-09 / v3.1 safeguards:
+    - Streams blobs file-by-file in bounded batches (slicing ``find_missing_blobs`` at
+      ``MAX_BLOBS_MISSING_REQUEST``) instead of buffering the entire world in RAM.
     - Preserves all uploadable (v3-managed mutable world) entries across 1st, 2nd, and Nth
       consecutive unlocked admin snapshots even when absent from ``world_dir``.
     """
@@ -1434,20 +1755,23 @@ async def _commit_admin_world_snapshot(
                 h for h in file_blobs if h != EMPTY_BLAKE3 and h not in seen_uploaded
             ]
             if unseen:
-                missing = await snapshot_store.find_missing_blobs(unseen)
-                for digest in unseen:
-                    if digest not in missing:
+                for offset in range(0, len(unseen), MAX_BLOBS_MISSING_REQUEST):
+                    slice_hashes = unseen[offset : offset + MAX_BLOBS_MISSING_REQUEST]
+                    missing = await snapshot_store.find_missing_blobs(slice_hashes)
+                    missing_set = set(missing)
+                    for digest in slice_hashes:
+                        if digest not in missing_set:
+                            seen_uploaded.add(digest)
+                    for digest in missing:
+                        raw = file_blobs[digest]
+                        if batch_items and (
+                            len(batch_items) >= _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS
+                            or batch_bytes + len(raw) > _ADMIN_SNAPSHOT_BATCH_MAX_BYTES
+                        ):
+                            await _flush_batch()
+                        batch_items.append((digest, raw, len(raw) >= 512))
+                        batch_bytes += len(raw)
                         seen_uploaded.add(digest)
-                for digest in missing:
-                    raw = file_blobs[digest]
-                    if batch_items and (
-                        len(batch_items) >= _ADMIN_SNAPSHOT_BATCH_MAX_BLOBS
-                        or batch_bytes + len(raw) > _ADMIN_SNAPSHOT_BATCH_MAX_BYTES
-                    ):
-                        await _flush_batch()
-                    batch_items.append((digest, raw, len(raw) >= 512))
-                    batch_bytes += len(raw)
-                    seen_uploaded.add(digest)
         await _flush_batch()
 
         head = await snapshot_store.head_rev()
@@ -1478,7 +1802,7 @@ async def _commit_admin_world_snapshot(
                 ]
                 deleted_paths = sorted(set(missing_admin) | set(missing_uploadable))
 
-        epoch = await session_store.get_epoch()
+        epoch = max(await session_store.get_epoch(), await snapshot_store.max_epoch())
         clean_note = sanitize_terminal_text(note, allow_newlines=False).strip()[:512]
         detail = await snapshot_store.commit_snapshot(
             base_rev=head,
@@ -1491,6 +1815,7 @@ async def _commit_admin_world_snapshot(
             note=clean_note or "Manual admin snapshot",
             raw_bytes_equivalent=total_raw,
             uploaded_bytes=uploaded_bytes,
+            include_files=False,
             bypass_host_policy=bool(deleted_paths),
         )
     except BlobTooLargeError as exc:
@@ -1507,6 +1832,8 @@ async def _commit_admin_world_snapshot(
         ) from exc
     summary = detail.summary
     request.app.state.head_rev = summary.rev
+    request.app.state.head_world_bytes = summary.total_raw_bytes
+    ws_hub.sync_head_world_bytes(summary.total_raw_bytes)
     event_payload = {
         "rev": summary.rev,
         "parent_rev": summary.parent_rev,
@@ -2206,6 +2533,7 @@ async def admin_trigger_snapshot(
             snapshot_store=snapshot_store,
             session_store=session_store,
             event_bus=event_bus,
+            ws_hub=ws_hub,
             note=note,
         )
     await _audit(
@@ -2325,7 +2653,9 @@ async def admin_rollback_snapshot(
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     snapshot_store: Annotated[SnapshotStore, Depends(get_snapshot_store)],
     world_store: Annotated[WorldStore, Depends(get_world_store)],
+    admin_files: Annotated[AdminFileStore, Depends(get_admin_files)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
+    ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
     audit_log: Annotated[AuditLogStore, Depends(get_audit_log)],
     client_ip: Annotated[str, Depends(get_client_ip)],
 ) -> dict[str, Any]:
@@ -2348,6 +2678,7 @@ async def admin_rollback_snapshot(
                 note=payload.note,
                 host_id="admin",
                 host_epoch=current_epoch,
+                include_files=False,
             )
         except SnapshotNotFoundError as exc:
             raise AdminApiError(status.HTTP_404_NOT_FOUND, str(exc), code="NOT_FOUND") from exc
@@ -2370,32 +2701,47 @@ async def admin_rollback_snapshot(
 
         summary = detail.summary
         request.app.state.head_rev = summary.rev
+        request.app.state.head_world_bytes = summary.total_raw_bytes
+        ws_hub.sync_head_world_bytes(summary.total_raw_bytes)
 
         if not session_detail["is_locked"]:
             try:
-                await snapshot_store.materialize_to_world_dir(summary.rev, world_store)
+                has_mca = await anyio.to_thread.run_sync(
+                    _world_dir_has_mca_files, world_store.world_dir
+                )
+                if has_mca:
+                    await snapshot_store.materialize_to_world_dir(summary.rev, world_store)
+                else:
+                    await _materialize_static_files_only(snapshot_store, summary.rev, world_store)
             except BlobQuotaExceededError as exc:
-                world_store.invalidate_manifest_cache()
                 raise AdminApiError(
                     status.HTTP_507_INSUFFICIENT_STORAGE,
                     str(exc),
                     code="STORAGE_QUOTA_EXCEEDED",
                 ) from exc
             except BlobHashMismatchError as exc:
-                world_store.invalidate_manifest_cache()
                 raise AdminApiError(
                     status.HTTP_500_INTERNAL_SERVER_ERROR,
                     "Snapshot blob integrity verification failed.",
                     code="INTEGRITY_ERROR",
                 ) from exc
-            except (PathTraversalError, SnapshotValidationError) as exc:
-                world_store.invalidate_manifest_cache()
+            except (
+                PathTraversalError,
+                SnapshotValidationError,
+                BlobNotFoundError,
+                AnvilFormatError,
+            ) as exc:
                 raise AdminApiError(
                     status.HTTP_400_BAD_REQUEST,
                     str(exc),
                     code="VALIDATION_ERROR",
                 ) from exc
-        world_store.invalidate_manifest_cache()
+            finally:
+                world_store.invalidate_manifest_cache()
+                admin_files.invalidate_usage_cache()
+        else:
+            world_store.invalidate_manifest_cache()
+            admin_files.invalidate_usage_cache()
 
     event_payload = {
         "rev": summary.rev,

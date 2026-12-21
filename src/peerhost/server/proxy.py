@@ -10,6 +10,7 @@ Provides two concrete implementations of :class:`ProxyPort`:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -38,6 +39,7 @@ DEFAULT_READ_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_MOVE_CONCURRENCY: int = 20
 DEFAULT_MOVE_ALL_CONCURRENCY: int = DEFAULT_MOVE_CONCURRENCY
 DEFAULT_SERVER_ENRICH_CONCURRENCY: int = 8
+DEFAULT_TCP_PROBE_TIMEOUT_SECONDS: float = 0.5
 MAX_GATE_RESPONSE_BYTES: int = 1024 * 1024
 MAX_DISCONNECT_REASON_CHARS: int = 256
 
@@ -153,6 +155,31 @@ class ProxyPort(Protocol):
     async def close(self) -> None:
         """Release underlying network client resources."""
         ...
+
+
+async def probe_tcp_backend(
+    address: str,
+    *,
+    timeout: float = DEFAULT_TCP_PROBE_TIMEOUT_SECONDS,
+) -> bool:
+    """Non-blocking loopback TCP readiness probe for a registered Host slot.
+
+    Validates ``address`` via :func:`validate_loopback_address` (enforcing NV-03
+    SSRF loopback boundaries) before attempting a short TCP connect. Returns
+    ``True`` if the loopback backend accepts a TCP connection within ``timeout``
+    seconds, or ``False`` on connection refusal / timeout / OS error.
+    """
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be a positive finite number.")
+    host, port = validate_loopback_address(address)
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+    except (OSError, TimeoutError):
+        return False
+    writer.close()
+    with contextlib.suppress(OSError, TimeoutError):
+        await asyncio.wait_for(writer.wait_closed(), timeout=0.2)
+    return True
 
 
 def format_slot_name(host_id: str, epoch: int) -> str:
@@ -825,6 +852,7 @@ __all__ = [
     "DEFAULT_SERVER_ENRICH_CONCURRENCY",
     "DEFAULT_SLOT_BASE_PORT",
     "DEFAULT_SLOT_POOL_SIZE",
+    "DEFAULT_TCP_PROBE_TIMEOUT_SECONDS",
     "GateConnectRpcAdapter",
     "GateRpcStatusError",
     "MAX_DISCONNECT_REASON_CHARS",
@@ -839,4 +867,5 @@ __all__ = [
     "SlotAllocator",
     "SlotExhaustedError",
     "format_slot_name",
+    "probe_tcp_backend",
 ]

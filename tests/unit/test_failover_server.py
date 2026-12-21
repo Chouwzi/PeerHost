@@ -2639,3 +2639,214 @@ class TestDifferentialReviewFailoverRegressions:
         ]
         assert len(failover_logs) == 1
         assert "TimeoutError" in failover_logs[0]
+
+    async def test_bug_v3_01_probe_tcp_backend_ready_refused_and_ssrf_rejected(self) -> None:
+        """BUG-V3-01: probe_tcp_backend checks loopback TCP readiness and enforces NV-03."""
+        from peerhost.server.proxy import probe_tcp_backend
+
+        async def _noop_client(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.close()
+            await writer.wait_closed()
+
+        srv = await asyncio.start_server(_noop_client, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            assert await probe_tcp_backend(f"127.0.0.1:{port}", timeout=0.5) is True
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+        assert await probe_tcp_backend(f"127.0.0.1:{port}", timeout=0.2) is False
+        with pytest.raises(ValueError, match="loopback"):
+            await probe_tcp_backend("192.168.1.50:25565", timeout=0.2)
+
+    async def test_bug_v3_01_limbo_drain_cold_join_wake_crash_failover_and_handoff_guard(
+        self, tmp_path: Path
+    ) -> None:
+        """BUG-V3-01: Drain limbo -> active Host on cold join, wake, and crash failover."""
+        from peerhost.server.event_bus import EventBus
+        from peerhost.server.proxy import ProxyServer
+        from peerhost.shared.protocol import HandoffStateResponse
+
+        now = [100.0]
+        probe_ready = [True]
+        probe_calls: list[str] = []
+
+        async def _fake_probe(addr: str) -> bool:
+            probe_calls.append(addr)
+            return probe_ready[0]
+
+        class _GateLikeProxy(RecordingProxy):
+            async def list_servers(self) -> list[ProxyServer]:
+                self.calls.append(("list_servers", ()))
+                counts: dict[str, int] = {"limbo": 0}
+                for name in self.servers:
+                    counts[name] = 0
+                for p in self.players:
+                    counts[p.server] = counts.get(p.server, 0) + 1
+                result = [ProxyServer("limbo", "127.0.0.1:25566", counts["limbo"])]
+                for name, addr in self.servers.items():
+                    result.append(ProxyServer(name, addr, counts.get(name, 0)))
+                return result
+
+        proxy = _GateLikeProxy(
+            players=[
+                ProxyPlayer("u-alice", "Alice", "limbo", 10),
+                ProxyPlayer("u-bob", "Bob", "host-host-1-e1", 12),
+            ]
+        )
+        store = SessionStore(tmp_path / "meta", TokenService(_TEST_SECRET))
+        hub = WsHub(
+            store,
+            StandbyElection(),
+            proxy=proxy,
+            event_bus=EventBus(),
+            clock=lambda: now[0],
+            backend_probe=_fake_probe,
+            limbo_drain_interval_seconds=1.0,
+            limbo_drain_max_backoff_seconds=4.0,
+        )
+
+        # (a) Cold join while Host 1 is active and ready.
+        claim1 = await store.claim("host-1", "127.0.0.1")
+        slot1 = await hub.register_host_slot("host-1", claim1.host_epoch)
+        moved = await hub.run_limbo_drain_tick()
+        assert moved == 1
+        assert probe_calls == [slot1.address]
+        assert {p.id: p.server for p in proxy.players} == {
+            "u-alice": slot1.slot_name,
+            "u-bob": slot1.slot_name,
+        }
+
+        # Limbo now empty -> zero probe or move_all calls.
+        now[0] += 2.0
+        probe_calls.clear()
+        proxy.calls.clear()
+        assert await hub.run_limbo_drain_tick() == 0
+        assert probe_calls == []
+        assert not any(fn == "move_all_to_server" for fn, _ in proxy.calls)
+
+        # (b) Standby->wake: backend not ready -> backs off, zero move_all spam, drains once ready.
+        proxy.players.append(ProxyPlayer("u-charlie", "Charlie", "limbo", 20))
+        probe_ready[0] = False
+        assert await hub.run_limbo_drain_tick() == 0
+        assert len(probe_calls) == 1
+        assert not any(fn == "move_all_to_server" for fn, _ in proxy.calls)
+
+        # Immediate tick within 1s backoff is skipped without re-probing.
+        now[0] += 0.5
+        assert await hub.run_limbo_drain_tick() == 0
+        assert len(probe_calls) == 1
+
+        # Advance past backoff; backend comes online -> Charlie routed automatically.
+        now[0] += 1.0
+        probe_ready[0] = True
+        moved_wake = await hub.run_limbo_drain_tick()
+        assert moved_wake == 1
+        assert {p.id: p.server for p in proxy.players}["u-charlie"] == slot1.slot_name
+
+        # (d) Active /handoff guard: NEVER fights DRAINING/FLUSHING moving players to limbo!
+        proxy.players = [ProxyPlayer("u-alice", "Alice", "limbo", 10)]
+        now[0] += 5.0
+        hub._handoff_state = HandoffStateResponse(phase="DRAINING", source_host_id="host-1")
+        probe_calls.clear()
+        proxy.calls.clear()
+        assert await hub.run_limbo_drain_tick() == 0
+        assert probe_calls == []
+        assert not any(fn == "move_all_to_server" for fn, _ in proxy.calls)
+        hub._handoff_state = HandoffStateResponse(phase="IDLE")
+
+        # (c) Crash failover: dead Host 1 rescues players to limbo; Host 2 claims & drains them!
+        proxy.players = [
+            ProxyPlayer("u-alice", "Alice", slot1.slot_name, 10),
+            ProxyPlayer("u-bob", "Bob", slot1.slot_name, 12),
+        ]
+        assert await hub._handle_host_dead("host-1", claim1.host_epoch, reason="ws_timeout") is True
+        assert all(p.server == "limbo" for p in proxy.players)
+        now[0] += 10.0
+        assert await hub.run_limbo_drain_tick() == 0  # No active host slot yet
+
+        claim2 = await store.claim("host-2", "127.0.0.2")
+        slot2 = await hub.register_host_slot("host-2", claim2.host_epoch)
+        moved_failover = await hub.run_limbo_drain_tick()
+        assert moved_failover == 2
+        assert all(p.server == slot2.slot_name for p in proxy.players)
+
+        # (e) Bounce backoff: after limbo drains cleanly, a bouncing player backs off 1s -> 2s.
+        # First confirm limbo is empty so bounce streak starts cleanly at 0.
+        now[0] += 10.0
+        assert await hub.run_limbo_drain_tick() == 0
+
+        async def _bouncing_move(_target: str) -> int:
+            proxy.calls.append(("move_all_to_server", (_target,)))
+            return 1  # Reported moved, but player bounces right back to limbo!
+
+        proxy.players = [ProxyPlayer("u-banned", "Banned", "limbo", 15)]
+        with patch.object(proxy, "move_all_to_server", side_effect=_bouncing_move):
+            assert await hub.run_limbo_drain_tick() == 1  # attempt 1 -> 1s cooldown
+            now[0] += 0.5
+            assert await hub.run_limbo_drain_tick() == 0  # throttled
+            now[0] += 0.6  # t+1.1s -> attempt 2 -> 2s cooldown
+            assert await hub.run_limbo_drain_tick() == 1
+            now[0] += 1.5  # still inside 2s backoff!
+            assert await hub.run_limbo_drain_tick() == 0
+            now[0] += 0.6  # past 2s backoff -> attempt 3
+            assert await hub.run_limbo_drain_tick() == 1
+
+    async def test_bug_v3_01_limbo_drain_background_loop_routes_with_real_tcp_listener(
+        self, tmp_path: Path
+    ) -> None:
+        """BUG-V3-01: Live background loop routes limbo player once loopback TCP binds."""
+        from peerhost.server.event_bus import EventBus
+        from peerhost.server.proxy import ProxyServer
+
+        class _LiveGateProxy(RecordingProxy):
+            async def list_servers(self) -> list[ProxyServer]:
+                counts: dict[str, int] = {"limbo": 0}
+                for name in self.servers:
+                    counts[name] = 0
+                for p in self.players:
+                    counts[p.server] = counts.get(p.server, 0) + 1
+                out = [ProxyServer("limbo", "127.0.0.1:25566", counts["limbo"])]
+                for name, addr in self.servers.items():
+                    out.append(ProxyServer(name, addr, counts.get(name, 0)))
+                return out
+
+        async def _accept_and_close(
+            _reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            writer.close()
+            await writer.wait_closed()
+
+        srv = await asyncio.start_server(_accept_and_close, "127.0.0.1", 0)
+        listen_port = srv.sockets[0].getsockname()[1]
+        proxy = _LiveGateProxy(players=[ProxyPlayer("u-1", "Steve", "limbo", 8)])
+        store = SessionStore(tmp_path / "meta", TokenService(_TEST_SECRET))
+        allocator = SlotAllocator(base_port=listen_port, pool_size=1)
+        hub = WsHub(
+            store,
+            StandbyElection(),
+            proxy=proxy,
+            event_bus=EventBus(),
+            slot_allocator=allocator,
+            limbo_drain_interval_seconds=0.05,
+            limbo_drain_max_backoff_seconds=0.2,
+        )
+        try:
+            await hub.start()
+            claim = await store.claim("host-live", "127.0.0.1")
+            slot = await hub.register_host_slot("host-live", claim.host_epoch)
+            assert slot.port == listen_port
+
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while proxy.players[0].server != slot.slot_name:
+                if asyncio.get_running_loop().time() > deadline:
+                    pytest.fail(f"Player stayed in {proxy.players[0].server!r}")
+                await asyncio.sleep(0.02)
+            assert proxy.players[0].server == slot.slot_name
+        finally:
+            await hub.stop()
+            srv.close()
+            await srv.wait_closed()

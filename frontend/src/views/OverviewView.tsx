@@ -5,6 +5,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import {
   formatBytes,
   formatClock,
+  formatDuration,
   formatMs,
   formatPercent,
   formatRatio,
@@ -144,7 +145,9 @@ export function OverviewView({
           <div class="kpi-head">
             <span class="kpi-label">{t("cpuUsage")}</span>
             <span class="kpi-meta tnum">
-              {telemetry ? `${telemetry.world_files} ${t("filesUnit")}` : ""}
+              {telemetry
+                ? `${t("uptimeLabel")} ${formatDuration(telemetry.uptime_seconds)}`
+                : ""}
             </span>
           </div>
           <div class="kpi-figure tnum">

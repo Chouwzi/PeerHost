@@ -30,7 +30,7 @@ import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 import anyio
@@ -61,6 +61,8 @@ _default_logger = logging.getLogger(__name__)
 
 _WIN_CREATE_NO_WINDOW = 0x08000000
 _WIN_CREATE_NEW_CONSOLE = 0x00000010
+_WINERROR_VIRUS_OR_PUA = 225
+_WINERROR_VIRUS_DELETED = 226
 _STDERR_TAIL_LINES = 20
 _MIN_UNPRIVILEGED_PORT = 1024
 _MAX_PORT = 65535
@@ -84,6 +86,38 @@ _PROVIDER_BINARY_STEMS: dict[str, str] = {
     "frp": "frpc",
 }
 _VALID_PROVIDERS: frozenset[str] = frozenset({"cloudflared", "rathole", "frp", "none"})
+
+
+def _is_windows_os() -> bool:
+    return os.name == "nt"
+
+
+def _is_windows_defender_pua_error(exc: OSError) -> bool:
+    """Return ``True`` when ``exc`` indicates Windows Defender PUA block (WinError 225/226)."""
+    return getattr(exc, "winerror", None) in (_WINERROR_VIRUS_OR_PUA, _WINERROR_VIRUS_DELETED)
+
+
+def _format_defender_pua_guidance(
+    executable: Path,
+    provider: str,
+    *,
+    active_sha256: str | None = None,
+) -> str:
+    """Build actionable, security-first recovery steps for Windows Defender PUA false positives."""
+    pin_hint = (
+        f"confirm PEERHOST_TUNNEL_BIN_SHA256={active_sha256}"
+        if active_sha256
+        else "pin the verified digest via PEERHOST_TUNNEL_BIN_SHA256=<64-hex>"
+    )
+    return (
+        f"Windows Defender frequently flags open-source {provider} tunnel binaries "
+        f"({executable.name}) as PUA. Recovery options: "
+        f"(1) Verify the official release checksum in PowerShell "
+        f"(`Get-FileHash '{executable}' -Algorithm SHA256`) and {pin_hint}; "
+        f"(2) If verified against the official release, allow '{executable}' (or its parent "
+        f"runtime folder) in Windows Security -> Protection history / Exclusions; "
+        f"(3) Or set PEERHOST_TUNNEL_PROVIDER=none when connecting over WireGuard/Tailscale/LAN."
+    )
 
 
 def _is_within(path: Path, root: Path) -> bool:
@@ -385,6 +419,30 @@ def render_rathole_client_toml(
     )
 
 
+def _normalize_trusted_ca_path(trusted_ca_file: str | PurePath) -> str:
+    """Normalize a trusted CA file path for ``frpc`` TOML (converting Windows ``\\`` on NT)."""
+    raw = (
+        trusted_ca_file.as_posix().strip()
+        if isinstance(trusted_ca_file, PurePath)
+        else str(trusted_ca_file).strip()
+    )
+    if not raw:
+        return ""
+    if _CONTROL_CHAR_RE.search(raw) or "\u2028" in raw or "\u2029" in raw:
+        raise ValueError("Invalid trusted_ca_file: contains forbidden control characters.")
+    if any(ch in ('"', "[", "]", "{", "}") for ch in raw):
+        raise ValueError(
+            "Invalid trusted_ca_file: contains forbidden TOML or Go template characters."
+        )
+    if raw.startswith(("\\\\", "//")) or raw.endswith(("\\", "/")):
+        raise ValueError("Invalid trusted_ca_file: must be a regular local file path.")
+    if _is_windows_os() and "\\" in raw:
+        raw = PureWindowsPath(raw).as_posix()
+    if raw.startswith("-") or ".." in PurePosixPath(raw).parts:
+        raise ValueError("Invalid trusted_ca_file: must not contain '..' or start with '-'.")
+    return _validate_frpc_scalar(raw, name="trusted_ca_file")
+
+
 def render_frpc_toml(
     *,
     server_addr: str,
@@ -403,13 +461,8 @@ def render_frpc_toml(
     safe_local_port = _validate_port(local_port, label="local_port")
     tls_ca_line = ""
     if trusted_ca_file is not None:
-        ca_raw = (
-            trusted_ca_file.as_posix().strip()
-            if isinstance(trusted_ca_file, PurePath)
-            else str(trusted_ca_file).strip()
-        )
-        if ca_raw:
-            validated_ca = _validate_frpc_scalar(ca_raw, name="trusted_ca_file")
+        validated_ca = _normalize_trusted_ca_path(trusted_ca_file)
+        if validated_ca:
             tls_ca_line = f'transport.tls.trustedCaFile = "{validated_ca}"\n'
     return (
         f'serverAddr = "{server_host}"\n'
@@ -577,13 +630,8 @@ class ClientTunnelManager:
         self._frp_require_trusted_ca = bool(frp_require_trusted_ca)
         self._trusted_ca_file: Path | None = None
         if trusted_ca_file is not None:
-            ca_str = (
-                trusted_ca_file.as_posix().strip()
-                if isinstance(trusted_ca_file, PurePath)
-                else str(trusted_ca_file).strip()
-            )
+            ca_str = _normalize_trusted_ca_path(trusted_ca_file)
             if ca_str:
-                _validate_frpc_scalar(ca_str, name="trusted_ca_file")
                 self._trusted_ca_file = Path(ca_str)
         self._server_addr = server_addr.strip()
         if _CONTROL_CHAR_RE.search(self._server_addr):
@@ -835,13 +883,28 @@ class ClientTunnelManager:
             try:
                 actual = sha256_file(executable)
             except OSError as exc:
-                self._log.error(
-                    "[%s] Unable to hash %s executable %s: %s",
-                    tag,
-                    self._exe_stem,
-                    executable,
-                    exc,
-                )
+                if _is_windows_defender_pua_error(exc):
+                    winerror = getattr(exc, "winerror", None)
+                    self._log.error(
+                        "[%s] %s blocked by Windows Defender / SmartScreen while hashing "
+                        "(WinError %s): %s",
+                        tag,
+                        self._exe_stem,
+                        winerror,
+                        _format_defender_pua_guidance(
+                            executable,
+                            self._provider,
+                            active_sha256=self._active_sha256,
+                        ),
+                    )
+                else:
+                    self._log.error(
+                        "[%s] Unable to hash %s executable %s: %s",
+                        tag,
+                        self._exe_stem,
+                        executable,
+                        exc,
+                    )
                 return False
             if not verify_sha256(actual, self._active_sha256):
                 self._log.error(
@@ -1060,7 +1123,18 @@ class ClientTunnelManager:
         tag = self._log_tag()
         executable = self.resolve_executable()
         if executable is None:
-            self._log.error("[%s] %s executable not found for Host mode.", tag, self._exe_stem)
+            hint_dir = self._runtime_dir if self._runtime_dir is not None else Path("runtime")
+            self._log.error(
+                "[%s] %s executable not found for Host mode. Place '%s' in '%s' (or PATH), "
+                "optionally verify/pin with PEERHOST_TUNNEL_BIN_SHA256 (run "
+                "`peerhost-launcher --check-tunnel --tunnel-provider %s`), or set "
+                "PEERHOST_TUNNEL_PROVIDER=none for WireGuard/Tailscale/LAN.",
+                tag,
+                self._exe_stem,
+                self._exe_name,
+                hint_dir,
+                self._provider,
+            )
             return False
 
         if not await anyio.to_thread.run_sync(self._verify_executable_ready, executable):
@@ -1248,7 +1322,22 @@ class ClientTunnelManager:
         except OSError as exc:
             if temp_config_path is not None:
                 _unlink_temp_toml(temp_config_path)
-            self._log.error("[%s] Failed to launch %s: %s", tag, mode_name, exc)
+            if _is_windows_defender_pua_error(exc):
+                winerror = getattr(exc, "winerror", None)
+                exe_path = Path(cmd[0]) if cmd else Path(self._exe_name)
+                self._log.error(
+                    "[%s] %s blocked by Windows Defender / SmartScreen (WinError %s): %s",
+                    tag,
+                    mode_name,
+                    winerror,
+                    _format_defender_pua_guidance(
+                        exe_path,
+                        self._provider,
+                        active_sha256=self._active_sha256,
+                    ),
+                )
+            else:
+                self._log.error("[%s] Failed to launch %s: %s", tag, mode_name, exc)
             return None
         except BaseException:
             if temp_config_path is not None:

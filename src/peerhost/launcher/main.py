@@ -28,6 +28,7 @@ from peerhost.launcher.config import (
 from peerhost.launcher.runtime import (
     ChecksumMismatchError,
     RuntimeSetupError,
+    check_tunnel_binary,
     ensure_java_runtime,
 )
 from peerhost.launcher.updater import (
@@ -134,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--java-version",
         default=None,
-        help="Override target Java major version (allowed: 17, 21).",
+        help="Override target Java major version (allowed: 17, 21, 25).",
     )
     parser.add_argument(
         "--manifest-public-key",
@@ -178,6 +179,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--check-only",
         action="store_true",
         help="Inspect pending updates without writing files or launching the client.",
+    )
+    parser.add_argument(
+        "--check-tunnel",
+        action="store_true",
+        help="Verify local tunnel binary (frpc/rathole/cloudflared), SHA-256 pin & Defender.",
+    )
+    parser.add_argument(
+        "--tunnel-provider",
+        default=None,
+        help="Tunnel provider for --check-tunnel (frp|rathole|cloudflared|none).",
+    )
+    parser.add_argument(
+        "--tunnel-bin-sha256",
+        default=None,
+        help="Optional 64-hex SHA-256 digest to verify during --check-tunnel.",
     )
     parser.add_argument(
         "-v",
@@ -406,6 +422,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             "secrets in process listings; set PEERHOST_API_KEY or configure api_key in "
             "launcher.json instead."
         )
+
+    if args.check_tunnel:
+        base_dir = (Path.cwd() if args.base_dir is None else args.base_dir).expanduser().resolve()
+        provider = (
+            args.tunnel_provider
+            if args.tunnel_provider is not None
+            else os.environ.get("PEERHOST_TUNNEL_PROVIDER", "frp")
+        )
+        expected_sha = (
+            args.tunnel_bin_sha256
+            if args.tunnel_bin_sha256 is not None
+            else os.environ.get("PEERHOST_TUNNEL_BIN_SHA256")
+        )
+        try:
+            ok, message = check_tunnel_binary(
+                base_dir / "runtime",
+                provider=provider,
+                expected_sha256=expected_sha,
+            )
+        except ValueError as exc:
+            logger.error("Invalid tunnel check options: %s", exc)
+            return 2
+        if ok:
+            logger.info("%s", message)
+            return 0
+        logger.error("%s", message)
+        return 1
 
     try:
         config = LauncherConfig.load(

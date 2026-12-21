@@ -8,6 +8,7 @@ resolving outside the anchor directory) without relying on process CWD.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import sys
 import urllib.parse
@@ -56,7 +57,8 @@ _ANSI_ESCAPE_RE = re.compile(
 _NON_NEWLINE_CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 _SINGLE_LINE_WHITESPACE_RE = re.compile(r"\r\n|[\r\n\t]")
 
-DEFAULT_ALLOWED_JAVA_VERSIONS: frozenset[str] = frozenset({"17", "21"})
+DEFAULT_ALLOWED_JAVA_VERSIONS: frozenset[str] = frozenset({"17", "21", "25"})
+_MAX_SYMLINK_HOPS: int = 40
 
 
 class PathTraversalError(ValueError):
@@ -159,6 +161,56 @@ def has_symlink_component(resolved_base: Path, normalized_rel: str) -> bool:
     return False
 
 
+def _strip_windows_extended_prefix(raw_target: str) -> str:
+    """Normalize Windows ``\\\\?\\`` / ``\\\\?\\UNC\\`` prefixes returned by ``os.readlink``."""
+    if raw_target.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw_target[8:]
+    if raw_target.startswith("\\\\?\\"):
+        return raw_target[4:]
+    return raw_target
+
+
+def _check_no_symlink_loop(
+    resolved_base: Path,
+    normalized_rel: str,
+    relative_path: str,
+    *,
+    max_hops: int = _MAX_SYMLINK_HOPS,
+) -> None:
+    """Detect symlink cycles explicitly (Windows ``Path.resolve()`` stops silently on loops)."""
+    current = resolved_base
+    remaining = normalized_rel.split("/")
+    hops = 0
+    while remaining:
+        segment = remaining.pop(0)
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            current = current.parent
+            continue
+        nxt = current / segment
+        try:
+            is_link = nxt.is_symlink()
+        except OSError as exc:
+            raise PathTraversalError(f"Unable to safely resolve path: {relative_path!r}") from exc
+        if not is_link:
+            current = nxt
+            continue
+        hops += 1
+        if hops > max_hops:
+            raise PathTraversalError(f"Symlink loop detected in path: {relative_path!r}")
+        try:
+            raw_target = os.readlink(nxt)
+        except OSError as exc:
+            raise PathTraversalError(f"Unable to safely resolve path: {relative_path!r}") from exc
+        target_path = Path(_strip_windows_extended_prefix(raw_target))
+        if target_path.is_absolute():
+            current = Path(target_path.anchor)
+            remaining = list(target_path.parts[1:]) + remaining
+        else:
+            remaining = list(target_path.parts) + remaining
+
+
 def resolve_within(
     base: Path,
     relative_path: str,
@@ -180,8 +232,11 @@ def resolve_within(
     try:
         resolved_base = base.resolve()
         candidate = resolved_base.joinpath(*normalized.split("/"))
-        if reject_symlinks and has_symlink_component(resolved_base, normalized):
+        has_symlink = has_symlink_component(resolved_base, normalized)
+        if reject_symlinks and has_symlink:
             raise PathTraversalError(f"Path contains a symlink component: {relative_path!r}")
+        if has_symlink:
+            _check_no_symlink_loop(resolved_base, normalized, relative_path)
         resolved_target = candidate.resolve()
     except PathTraversalError:
         raise

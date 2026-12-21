@@ -37,6 +37,7 @@ from peerhost.shared.files import (
     atomic_write_bytes,
     is_valid_sha256,
     safe_extract_zip,
+    sha256_file,
     unlink_quietly,
     verify_sha256,
 )
@@ -1179,7 +1180,7 @@ def ensure_java_runtime(
     )
     if not target_os:
         raise RuntimeSetupError(f"Unsupported Adoptium OS identifier: {os_name!r}.")
-    java_bin_name = "java.exe" if target_os == "windows" else executable_name("java")
+    java_bin_name = "java.exe" if target_os == "windows" else "java"
     java_exe = java_dir / "bin" / java_bin_name
 
     if java_dir.is_symlink():
@@ -1405,6 +1406,124 @@ def ensure_embedded_python(
             unlink_quietly(tmp_get_pip)
 
 
+_TUNNEL_PROVIDER_STEMS: dict[str, str] = {
+    "frp": "frpc",
+    "rathole": "rathole",
+    "cloudflared": "cloudflared",
+}
+_WINERROR_DEFENDER_PUA: frozenset[int] = frozenset({225, 226})
+
+
+def check_tunnel_binary(
+    runtime_dir: Path,
+    *,
+    provider: str = "frp",
+    expected_sha256: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    hasher: Callable[[Path], str] | None = None,
+) -> tuple[bool, str]:
+    """Verify local reverse-tunnel binary availability, SHA-256 pin, and Defender accessibility."""
+    norm_provider = provider.strip().lower() if isinstance(provider, str) else ""
+    if norm_provider not in {"frp", "rathole", "cloudflared", "none"}:
+        raise ValueError(
+            f"Unsupported tunnel provider {provider!r}; "
+            "expected frp, rathole, cloudflared, or none."
+        )
+
+    cleaned_pin: str | None = None
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str):
+            raise ValueError("expected_sha256 must be a string.")
+        stripped_pin = expected_sha256.strip().lower()
+        if stripped_pin:
+            if not is_valid_sha256(stripped_pin):
+                raise ValueError(
+                    "PEERHOST_TUNNEL_BIN_SHA256 must be a 64-character hexadecimal SHA-256 digest."
+                )
+            cleaned_pin = stripped_pin
+
+    if norm_provider == "none":
+        return (
+            True,
+            "Tunnel provider 'none' selected; no external tunnel binary required "
+            "(use WireGuard/Tailscale/LAN).",
+        )
+
+    stem = _TUNNEL_PROVIDER_STEMS[norm_provider]
+    exe_name = executable_name(stem)
+    resolved_runtime = runtime_dir.expanduser().resolve()
+
+    located: Path | None = None
+    for rel in (exe_name, f"{norm_provider}/{exe_name}"):
+        if has_symlink_component(resolved_runtime, rel):
+            return (False, f"Refusing symlinked {stem} binary under runtime_dir: {rel}")
+        candidate = resolved_runtime.joinpath(*rel.split("/"))
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            located = candidate
+            break
+
+    if located is None:
+        found_in_path = which(exe_name) or which(stem)
+        if found_in_path:
+            path_candidate = Path(found_in_path)
+            try:
+                resolved_path = path_candidate.resolve(strict=True)
+                if stat.S_ISREG(resolved_path.stat().st_mode):
+                    located = resolved_path
+            except (OSError, RuntimeError):
+                located = None
+
+    if located is None:
+        return (
+            False,
+            f"Tunnel binary '{exe_name}' for provider '{norm_provider}' not found in "
+            f"'{resolved_runtime}' or PATH. Download the official release into "
+            f"'{resolved_runtime / exe_name}', verify its checksum and pin "
+            f"PEERHOST_TUNNEL_BIN_SHA256, or set PEERHOST_TUNNEL_PROVIDER=none. "
+            f"(Note: Windows Defender may quarantine official {exe_name} as PUA; verify "
+            f"its SHA-256 before adding a scoped exclusion in Windows Security.)",
+        )
+
+    hash_fn = sha256_file if hasher is None else hasher
+    try:
+        actual_sha = hash_fn(located).lower()
+    except OSError as exc:
+        winerror = getattr(exc, "winerror", None)
+        if winerror in _WINERROR_DEFENDER_PUA:
+            return (
+                False,
+                f"Blocked reading '{located}' by Windows Defender / SmartScreen "
+                f"(WinError {winerror}). Verify the official release checksum "
+                f"(`Get-FileHash '{located}' -Algorithm SHA256`), pin "
+                f"PEERHOST_TUNNEL_BIN_SHA256, allow the verified binary in Windows Security, "
+                f"or set PEERHOST_TUNNEL_PROVIDER=none.",
+            )
+        return (False, f"Unable to read tunnel binary '{located}': {exc}")
+
+    if cleaned_pin is not None:
+        if not verify_sha256(actual_sha, cleaned_pin):
+            return (
+                False,
+                f"Tunnel binary '{located}' SHA-256 mismatch: expected {cleaned_pin}, "
+                f"got {actual_sha}.",
+            )
+        return (
+            True,
+            f"Tunnel binary '{located}' OK (provider={norm_provider}, "
+            f"SHA-256 verified={actual_sha}).",
+        )
+
+    return (
+        True,
+        f"Tunnel binary '{located}' OK (provider={norm_provider}, SHA-256={actual_sha}; "
+        f"set PEERHOST_TUNNEL_BIN_SHA256={actual_sha} to pin).",
+    )
+
+
 __all__ = [
     "ADOPTIUM_ASSETS_URL_TEMPLATE",
     "ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS",
@@ -1428,6 +1547,7 @@ __all__ = [
     "ProgressCallback",
     "RuntimeSetupError",
     "check_system_java",
+    "check_tunnel_binary",
     "detect_adoptium_platform",
     "download_and_verify",
     "ensure_embedded_python",

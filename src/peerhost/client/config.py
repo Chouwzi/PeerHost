@@ -11,7 +11,7 @@ import re
 import socket
 import tempfile
 from collections.abc import Mapping
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
@@ -93,6 +93,10 @@ def default_host_id() -> str:
         sanitized = "peerhost-node"
     truncated = sanitized[:128]
     return validate_safe_identifier(truncated, name="host_id")
+
+
+def _is_windows_os() -> bool:
+    return os.name == "nt"
 
 
 def _validate_safe_watch_dir(resolved_watch: Path) -> None:
@@ -402,6 +406,16 @@ class ClientSettings(BaseSettings):
             "non-loopback server-ip while proxy_enabled=True (NV-03)."
         ),
     )
+    local_game_port: int | None = Field(
+        default=None,
+        ge=1024,
+        le=65535,
+        description=(
+            "Optional local Minecraft server TCP port forwarded by Host tunnels (1024..65535). "
+            "When unset, auto-detects server-port from <watch_dir>/server.properties "
+            "(fallback: 25565)."
+        ),
+    )
 
     # --- v3 Phase 3: Standby JVM / Hot-Paper Plugin ---
     standby_mode: StandbyMode = Field(
@@ -529,6 +543,20 @@ class ClientSettings(BaseSettings):
             )
         return cleaned
 
+    @field_validator("local_game_port", mode="before")
+    @classmethod
+    def _normalize_local_game_port(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("local_game_port must be an integer in 1024..65535.")
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return None
+            return cleaned
+        return value
+
     @field_validator("frp_tls_trusted_ca_file", mode="before")
     @classmethod
     def _validate_frp_tls_trusted_ca_file(cls, value: Any) -> str:
@@ -545,11 +573,29 @@ class ClientSettings(BaseSettings):
             raise ValueError(
                 "frp_tls_trusted_ca_file must not contain newlines or control characters."
             )
-        if any(ch in ('"', "[", "]", "\\", "{", "}") for ch in cleaned):
+        if any(ch in ('"', "[", "]", "{", "}") for ch in cleaned):
             raise ValueError(
                 "frp_tls_trusted_ca_file must not contain quotes, brackets, braces, or '\\'."
             )
-        if cleaned.startswith("-") or ".." in Path(cleaned).parts:
+        if cleaned.startswith(("\\\\", "//")):
+            raise ValueError(
+                "frp_tls_trusted_ca_file must not be a UNC network path."
+            )
+        if cleaned.endswith(("\\", "/")):
+            raise ValueError(
+                "frp_tls_trusted_ca_file must reference a file, not a trailing slash."
+            )
+        if _is_windows_os() and "\\" in cleaned:
+            cleaned = PureWindowsPath(cleaned).as_posix()
+        if "\\" in cleaned:
+            raise ValueError(
+                "frp_tls_trusted_ca_file must not contain quotes, brackets, braces, or '\\'."
+            )
+        if (
+            cleaned.startswith("-")
+            or ".." in Path(cleaned).parts
+            or ".." in PurePosixPath(cleaned).parts
+        ):
             raise ValueError(
                 "frp_tls_trusted_ca_file must not contain '..' segments or start with '-'."
             )
@@ -851,7 +897,13 @@ class ClientSettings(BaseSettings):
             if field_name in overrides and overrides[field_name] is not None:
                 merged[field_name] = overrides[field_name]
             elif env_key in os.environ and (
-                field_name not in ("cloudflared_sha256", "tunnel_bin_sha256", "server_jar_sha256")
+                field_name
+                not in (
+                    "cloudflared_sha256",
+                    "tunnel_bin_sha256",
+                    "server_jar_sha256",
+                    "local_game_port",
+                )
                 or os.environ[env_key].strip()
             ):
                 # Defer to BaseSettings environment parsing (handles bool/int/float/Path).

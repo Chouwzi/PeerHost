@@ -1,14 +1,14 @@
-# PeerHostStandby (Paper 1.21+ Hot-Standby Plugin)
+# PeerHostStandby (Paper 1.21+ / 26.x Hot-Standby Plugin)
 
-`PeerHostStandby` enables **Tier 3b hot-standby failover** (~2-5s world promotion instead of ~8-15s cold JVM boot) for Paper 1.21+ Minecraft hosts managed by PeerHost v3.
+`PeerHostStandby` enables **Tier 3b hot-standby failover** (~2-5s world promotion instead of ~8-15s cold JVM boot) for Paper 1.21+ and 26.x Minecraft hosts (Java 21 / 25 LTS) managed by PeerHost v3.
 
-While a standby PC is ranked `#2` or `#3`, PeerHost keeps a Paper JVM running with an empty void primary world (`VoidChunkGenerator`). On promotion, the local PeerHost client signs an HMAC-SHA256 loopback HTTP request (`POST /load-world`) to load the synced survival world (`<world>`, `<world>_nether`, `<world>_the_end`) without restarting the JVM.
+While a standby PC is ranked `#2` or `#3`, PeerHost keeps a Paper JVM running with an empty void primary world (`VoidChunkGenerator`). On promotion, the local PeerHost client signs an HMAC-SHA256 loopback HTTP request (`POST /load-world`) to load the synced survival world (supporting both legacy `<world>`, `<world>_nether`, `<world>_the_end` siblings and Minecraft `26.1+` unified `<world>/dimensions/minecraft/{overworld,the_nether,the_end}` layouts) without restarting the JVM.
 
 > **When to use:** Only opt in (`standby_mode = "hot_paper"`) on Paper 1.21+ hosts with ~400-700 MB spare idle RAM. For Fabric, NeoForge, Forge, Vanilla, or zero idle RAM, use `standby_mode = "warm"` (Tier 3a).
 
 ## Build
 
-Requires **Java 21+** and **Maven 3.9+** (with access to `https://repo.papermc.io/repository/maven-public/`):
+Requires **Java 21+ (21 LTS or 25 LTS)** and **Maven 3.9+** (with access to `https://repo.papermc.io/repository/maven-public/`):
 
 ```bash
 cd plugins/peerhost-standby

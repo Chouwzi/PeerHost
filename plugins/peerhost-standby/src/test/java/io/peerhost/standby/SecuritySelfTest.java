@@ -433,6 +433,10 @@ public final class SecuritySelfTest {
 
                 String uuid1 = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
                 String uuid2 = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
+                String uuid3 = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
+                while (uuid3.equals(uuid1) || uuid3.equals(uuid2)) {
+                    uuid3 = UUID.randomUUID().toString().toLowerCase(Locale.ROOT);
+                }
                 byte[] payload1 = "nbt-player-1-data-v2".getBytes(StandardCharsets.UTF_8);
                 byte[] payload2 = "nbt-player-2-old".getBytes(StandardCharsets.UTF_8);
 
@@ -441,9 +445,9 @@ public final class SecuritySelfTest {
                 // Pre-existing target file should be atomically overwritten
                 Files.writeString(dst.resolve(uuid1 + ".dat"), "stale-data", StandardCharsets.UTF_8);
 
-                // Non-UUID files MUST be skipped cleanly
+                // Non-UUID files MUST be skipped cleanly (distinct uuid3 avoids NTFS case collision)
                 Files.writeString(src.resolve("level.dat"), "skip", StandardCharsets.UTF_8);
-                Files.writeString(src.resolve(uuid1.toUpperCase(Locale.ROOT) + ".dat"), "skip-upper", StandardCharsets.UTF_8);
+                Files.writeString(src.resolve(uuid3.toUpperCase(Locale.ROOT) + ".dat"), "skip-upper", StandardCharsets.UTF_8);
                 Files.writeString(src.resolve("evil.yml"), "skip", StandardCharsets.UTF_8);
                 Files.writeString(src.resolve(".hidden.dat"), "skip", StandardCharsets.UTF_8);
 
@@ -825,6 +829,85 @@ public final class SecuritySelfTest {
                     "must disallow login with KICK_OTHER when idle");
             assertTrue(source.contains("PeerHost standby is idle and not accepting players."),
                     "must include clear standby idle kick message");
+        });
+
+        run("discover_dimensions_legacy_and_mc26_unified_layout_and_symlink_guards", () -> {
+            Path base = Files.createTempDirectory("ph-dim-test-");
+            try {
+                Path container = Files.createDirectory(base.resolve("worlds"));
+                Path outside = Files.createDirectory(base.resolve("outside"));
+
+                // 1. Overworld-only world
+                Files.createDirectory(container.resolve("solo"));
+                PathGuards.DimensionLayout solo = PathGuards.discoverDimensions(container, "solo");
+                assertTrue(!solo.hasNether(), "solo has no nether");
+                assertTrue(!solo.hasEnd(), "solo has no end");
+                assertTrue(!solo.unifiedLayout(), "solo not unified");
+
+                // 2. Legacy Paper/Bukkit sibling layout (<world>_nether, <world>_the_end)
+                Files.createDirectory(container.resolve("legacy"));
+                Files.createDirectory(container.resolve("legacy_nether"));
+                Files.createDirectory(container.resolve("legacy_the_end"));
+                PathGuards.DimensionLayout legacy = PathGuards.discoverDimensions(container, "legacy");
+                assertTrue(legacy.hasNether(), "legacy detects sibling nether");
+                assertTrue(legacy.hasEnd(), "legacy detects sibling end");
+                assertTrue(legacy.hasLegacyNether(), "legacy reports hasLegacyNether");
+                assertTrue(legacy.hasLegacyEnd(), "legacy reports hasLegacyEnd");
+                assertTrue(!legacy.hasUnifiedNether(), "legacy has no unified nether");
+                assertTrue(!legacy.unifiedLayout(), "legacy not unified");
+
+                // 3. Minecraft 26.1+ unified layout (<world>/dimensions/minecraft/{overworld,the_nether,the_end})
+                Path mc26Dims = Files.createDirectories(container.resolve("mc26").resolve("dimensions").resolve("minecraft"));
+                Files.createDirectory(mc26Dims.resolve("overworld"));
+                Files.createDirectory(mc26Dims.resolve("the_nether"));
+                Files.createDirectory(mc26Dims.resolve("the_end"));
+                PathGuards.DimensionLayout mc26 = PathGuards.discoverDimensions(container, "mc26");
+                assertTrue(mc26.hasNether(), "mc26 detects unified nether");
+                assertTrue(mc26.hasEnd(), "mc26 detects unified end");
+                assertTrue(!mc26.hasLegacyNether(), "mc26 must NOT report legacy sibling nether");
+                assertTrue(!mc26.hasLegacyEnd(), "mc26 must NOT report legacy sibling end");
+                assertTrue(mc26.hasUnifiedNether(), "mc26 reports hasUnifiedNether");
+                assertTrue(mc26.hasUnifiedEnd(), "mc26 reports hasUnifiedEnd");
+                assertTrue(mc26.unifiedLayout(), "mc26 flagged unified");
+
+                // Verify plugin gates sibling WorldCreator calls on hasLegacyNether/hasLegacyEnd
+                Path pluginCandidateA = Path.of("src/main/java/io/peerhost/standby/PeerHostStandbyPlugin.java");
+                Path pluginCandidateB = Path.of(
+                        "plugins/peerhost-standby/src/main/java/io/peerhost/standby/PeerHostStandbyPlugin.java");
+                Path pluginFile = Files.isRegularFile(pluginCandidateA) ? pluginCandidateA : pluginCandidateB;
+                String pluginSrc = Files.readString(pluginFile, StandardCharsets.UTF_8);
+                assertTrue(pluginSrc.contains("layout.hasLegacyNether()"),
+                        "plugin must gate sibling nether WorldCreator on hasLegacyNether()");
+                assertTrue(pluginSrc.contains("layout.hasLegacyEnd()"),
+                        "plugin must gate sibling end WorldCreator on hasLegacyEnd()");
+
+                // 4. Partial MC 26.1+ layout (only the_nether present)
+                Path partialDims = Files.createDirectories(container.resolve("mc26_part").resolve("dimensions").resolve("minecraft"));
+                Files.createDirectory(partialDims.resolve("the_nether"));
+                PathGuards.DimensionLayout partial = PathGuards.discoverDimensions(container, "mc26_part");
+                assertTrue(partial.hasNether(), "partial detects unified nether");
+                assertTrue(!partial.hasEnd(), "partial has no end");
+                assertTrue(partial.unifiedLayout(), "partial flagged unified");
+
+                // 5. Symlink rejections on legacy sibling and MC 26.1+ nested segments
+                Files.createDirectory(container.resolve("sym_legacy"));
+                Files.createSymbolicLink(container.resolve("sym_legacy_nether"), outside);
+                expectThrows(SecurityException.class, () ->
+                        PathGuards.discoverDimensions(container, "sym_legacy"));
+
+                Path symDimsWorld = Files.createDirectory(container.resolve("sym_dims"));
+                Files.createSymbolicLink(symDimsWorld.resolve("dimensions"), outside);
+                expectThrows(SecurityException.class, () ->
+                        PathGuards.discoverDimensions(container, "sym_dims"));
+
+                Path symNetherRoot = Files.createDirectories(
+                        container.resolve("sym_nether").resolve("dimensions").resolve("minecraft"));
+                Files.createSymbolicLink(symNetherRoot.resolve("the_nether"), outside);
+                expectThrows(SecurityException.class, () ->
+                        PathGuards.discoverDimensions(container, "sym_nether"));
+            } finally {
+                deleteRecursive(base);
+            }
         });
 
         System.out.printf("SecuritySelfTest summary: %d passed, %d failed%n", passed, failed);

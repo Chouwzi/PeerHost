@@ -3938,3 +3938,348 @@ class TestDifferentialReviewClientSyncAppFixes:
         assert await app._on_ws_console_command("list") == "rcon:list"
         assert rcon_created == 1
 
+    async def test_client_app_resolves_local_game_port_precedence_and_passes_to_tunnel(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """BUG-V3-06: local_game_port uses explicit setting -> server.properties -> 25565."""
+        # 1. Fallback to 25565 when neither setting nor server.properties specifies server-port.
+        s1 = ClientSettings.load(
+            base_dir=tmp_path / "p1",
+            server_url="https://coord.example.com",
+            host_id="host-port-default",
+            ws_enabled=False,
+        )
+        app1 = ClientApp(
+            s1,
+            coordinator=FakeDeltaCoordinator(),
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        _, tm1 = app1._ensure_managers()
+        assert tm1._local_game_port == 25565
+
+        # 2. Reads server-port from <watch_dir>/server.properties when setting is unset.
+        s2 = ClientSettings.load(
+            base_dir=tmp_path / "p2",
+            server_url="https://coord.example.com",
+            host_id="host-port-props",
+            ws_enabled=False,
+        )
+        s2.watch_dir.mkdir(parents=True, exist_ok=True)
+        (s2.watch_dir / "server.properties").write_text(
+            "# comment\nlevel-name=world\nserver-port=25567\n",
+            encoding="utf-8",
+        )
+        app2 = ClientApp(
+            s2,
+            coordinator=FakeDeltaCoordinator(),
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        _, tm2 = app2._ensure_managers()
+        assert tm2._local_game_port == 25567
+
+        # 3. Explicit PEERHOST_LOCAL_GAME_PORT overrides server.properties for start_host_mode.
+        s3 = ClientSettings.load(
+            base_dir=tmp_path / "p3",
+            server_url="https://coord.example.com",
+            host_id="host-port-explicit",
+            local_game_port=25568,
+            ws_enabled=False,
+        )
+        s3.watch_dir.mkdir(parents=True, exist_ok=True)
+        (s3.watch_dir / "server.properties").write_text("server-port=25567\n", encoding="utf-8")
+        fake_tm3 = FakeTunnelManager()
+        app3 = ClientApp(
+            s3,
+            coordinator=FakeDeltaCoordinator(),
+            game_server=FakeGameServer(s3.watch_dir),  # type: ignore[arg-type]
+            tunnel_manager=fake_tm3,  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        try:
+            assert await app3.claim_host_session() is True
+            assert await app3.start_hosting_services() is True
+            assert fake_tm3.start_host_kwargs[-1]["local_game_port"] == 25568
+        finally:
+            await app3.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+        # 4. Out-of-range / invalid server-port falls back safely to 25565.
+        s4 = ClientSettings.load(
+            base_dir=tmp_path / "p4",
+            server_url="https://coord.example.com",
+            host_id="host-port-badprops",
+            ws_enabled=False,
+        )
+        s4.watch_dir.mkdir(parents=True, exist_ok=True)
+        (s4.watch_dir / "server.properties").write_text("server-port=80\n", encoding="utf-8")
+        app4 = ClientApp(
+            s4,
+            coordinator=FakeDeltaCoordinator(),
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        _, tm4 = app4._ensure_managers()
+        assert tm4._local_game_port == 25565
+
+    async def test_v3_delta_sync_does_not_start_concurrent_v2_watch_and_sync(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """BUG-V3-16: Prevent concurrent v2 uploads in v3 mode; enable v2 watcher in v2/fallback."""
+        # 1a. V3 delta-sync mode with revert_only-capable SyncEngine:
+        #     starts watcher ONLY in dynamic revert_only mode (never concurrent v2 uploads).
+        s_v3 = ClientSettings.load(
+            base_dir=tmp_path / "v3",
+            server_url="https://coord.example.com",
+            host_id="host-v3-delta",
+            delta_sync_enabled=True,
+            snapshot_interval_seconds=60,
+            ws_enabled=False,
+        )
+        app_v3 = ClientApp(
+            s_v3,
+            coordinator=FakeDeltaCoordinator(),
+            game_server=FakeGameServer(s_v3.watch_dir),  # type: ignore[arg-type]
+            tunnel_manager=FakeTunnelManager(),  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        v3_revert_preds: list[Any] = []
+
+        async def _track_v3_revert_watch(
+            _token: str,
+            stop_ev: asyncio.Event,
+            *,
+            on_session_lost: Any = None,
+            on_epoch_stale: Any = None,
+            revert_only: Any = False,
+        ) -> None:
+            del on_session_lost, on_epoch_stale
+            v3_revert_preds.append(revert_only)
+            await stop_ev.wait()
+
+        app_v3._sync_engine.watch_and_sync = _track_v3_revert_watch  # type: ignore[method-assign]
+        try:
+            assert await app_v3.claim_host_session() is True
+            assert await app_v3.start_hosting_services() is True
+            await asyncio.sleep(0)
+            assert app_v3._snapshot_task is not None
+            assert app_v3._watch_task is not None
+            assert len(v3_revert_preds) == 1
+            assert callable(v3_revert_preds[0])
+            assert v3_revert_preds[0]() is True  # v2 uploads suppressed while v3 snapshots active
+        finally:
+            await app_v3.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+        # 1b. V3 delta-sync mode with legacy watch_and_sync (no revert_only kwarg):
+        #     must NOT start concurrent v2 watcher at all.
+        s_v3_legacy = ClientSettings.load(
+            base_dir=tmp_path / "v3_legacy",
+            server_url="https://coord.example.com",
+            host_id="host-v3-legacy-watch",
+            delta_sync_enabled=True,
+            snapshot_interval_seconds=60,
+            ws_enabled=False,
+        )
+        app_v3_legacy = ClientApp(
+            s_v3_legacy,
+            coordinator=FakeDeltaCoordinator(),
+            game_server=FakeGameServer(s_v3_legacy.watch_dir),  # type: ignore[arg-type]
+            tunnel_manager=FakeTunnelManager(),  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        legacy_v3_watch_calls = 0
+
+        async def _track_legacy_v3_watch(
+            _token: str,
+            stop_ev: asyncio.Event,
+            *,
+            on_session_lost: Any = None,
+            on_epoch_stale: Any = None,
+        ) -> None:
+            del on_session_lost, on_epoch_stale
+            nonlocal legacy_v3_watch_calls
+            legacy_v3_watch_calls += 1
+            await stop_ev.wait()
+
+        app_v3_legacy._sync_engine.watch_and_sync = _track_legacy_v3_watch  # type: ignore[method-assign]
+        try:
+            assert await app_v3_legacy.claim_host_session() is True
+            assert await app_v3_legacy.start_hosting_services() is True
+            await asyncio.sleep(0)
+            assert app_v3_legacy._snapshot_task is not None
+            assert app_v3_legacy._watch_task is None
+            assert legacy_v3_watch_calls == 0
+        finally:
+            await app_v3_legacy.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+        # 2. V2 mode (delta_sync_enabled=False): watch_and_sync starts with revert_only=False.
+        s_v2 = ClientSettings.load(
+            base_dir=tmp_path / "v2",
+            server_url="https://coord.example.com",
+            host_id="host-v2-fallback",
+            delta_sync_enabled=False,
+            ws_enabled=False,
+        )
+        app_v2 = ClientApp(
+            s_v2,
+            coordinator=FakeDeltaCoordinator(),
+            game_server=FakeGameServer(s_v2.watch_dir),  # type: ignore[arg-type]
+            tunnel_manager=FakeTunnelManager(),  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        v2_revert_preds: list[Any] = []
+
+        async def _track_v2_watch(
+            _token: str,
+            stop_ev: asyncio.Event,
+            *,
+            on_session_lost: Any = None,
+            on_epoch_stale: Any = None,
+            revert_only: Any = False,
+        ) -> None:
+            del on_session_lost, on_epoch_stale
+            v2_revert_preds.append(revert_only)
+            await stop_ev.wait()
+
+        app_v2._sync_engine.watch_and_sync = _track_v2_watch  # type: ignore[method-assign]
+        try:
+            assert await app_v2.claim_host_session() is True
+            assert await app_v2.start_hosting_services() is True
+            await asyncio.sleep(0)
+            assert app_v2._snapshot_task is None
+            assert app_v2._watch_task is not None
+            assert len(v2_revert_preds) == 1
+            pred = v2_revert_preds[0]
+            assert (pred() if callable(pred) else pred) is False
+        finally:
+            await app_v2.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+        # 3. Runtime degradation: Coordinator returning 404 in snapshot loop starts/activates v2.
+        s_deg = ClientSettings.load(
+            base_dir=tmp_path / "deg",
+            server_url="https://coord.example.com",
+            host_id="host-v3-degrade",
+            delta_sync_enabled=True,
+            snapshot_interval_seconds=1,
+            ws_enabled=False,
+        )
+        app_deg = ClientApp(
+            s_deg,
+            coordinator=FakeDeltaCoordinator(),
+            game_server=FakeGameServer(s_deg.watch_dir),  # type: ignore[arg-type]
+            tunnel_manager=FakeTunnelManager(),  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        deg_watch_calls = 0
+
+        async def _track_deg_watch(
+            _token: str,
+            stop_ev: asyncio.Event,
+            *,
+            on_session_lost: Any = None,
+            on_epoch_stale: Any = None,
+        ) -> None:
+            del on_session_lost, on_epoch_stale
+            nonlocal deg_watch_calls
+            deg_watch_calls += 1
+            await stop_ev.wait()
+
+        async def _fail_404_snapshot(*_a: Any, **_kw: Any) -> Any:
+            raise CoordinatorError("Not found", status_code=404)
+
+        app_deg._sync_engine.watch_and_sync = _track_deg_watch  # type: ignore[method-assign]
+        app_deg._take_snapshot_locked = _fail_404_snapshot  # type: ignore[method-assign]
+        try:
+            assert await app_deg.claim_host_session() is True
+            app_deg._hosting_started = True
+            app_deg._snapshot_stop_event = asyncio.Event()
+            await app_deg._run_snapshot_loop(app_deg._active_token or "tok", 0.01)
+            await asyncio.sleep(0)
+            assert app_deg._snapshots_unsupported is True
+            assert app_deg._watch_task is not None
+            assert deg_watch_calls == 1
+        finally:
+            await app_deg.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+    def test_cold_archive_verify_accepts_canonical_4k_padded_mca_from_unpadded_snapshot(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """BUG-V3-15 (#65): Accept canonical 4 KiB-padded .mca for unpadded snapshot tails."""
+        from peerhost.client import sync as sync_mod
+        from peerhost.shared.anvil import (
+            COMPRESSION_ZLIB,
+            SECTOR_BYTES,
+            SLOT_COUNT,
+            ChunkSlot,
+            assemble_mca,
+        )
+        from peerhost.shared.protocol import SnapshotChunkSpec, SnapshotFileSpec
+
+        payload = b"x" * 700
+        payload_hash = blake3_bytes(payload)
+        slots: list[ChunkSlot | None] = [None] * SLOT_COUNT
+        slots[0] = ChunkSlot(
+            slot_idx=0,
+            compression_type=COMPRESSION_ZLIB,
+            timestamp=1700000000,
+            payload_size=len(payload),
+            blob_hash=payload_hash,
+        )
+        canonical_mca = assemble_mca(slots, lambda _h: payload)
+        assert len(canonical_mca) == 3 * SECTOR_BYTES  # 12288 B
+
+        # Simulate real Paper unpadded final sector size (8192 + 5 + 700 = 8897 B < 12288 B).
+        unpadded_size = 2 * SECTOR_BYTES + 5 + len(payload)
+        assert unpadded_size < len(canonical_mca)
+
+        staged = tmp_path / "r.0.0.mca.tmp"
+        staged.write_bytes(canonical_mca)
+        spec = SnapshotFileSpec(
+            path="world/region/r.0.0.mca",
+            mode="anvil_mca",
+            size_bytes=unpadded_size,
+            blake3_hex=blake3_bytes(canonical_mca[:unpadded_size]),
+            chunks=[
+                SnapshotChunkSpec(
+                    slot_idx=0,
+                    compression_type=COMPRESSION_ZLIB,
+                    timestamp_sec=1700000000,
+                    payload_size=len(payload),
+                    blob_hash=payload_hash,
+                )
+            ],
+        )
+
+        # Must pass verification when written == 12288 <= ceil_4k(8897) == 12288.
+        sync_mod._verify_cold_entry_against_spec(
+            "world/region/r.0.0.mca",
+            staged,
+            len(canonical_mca),
+            blake3_bytes(canonical_mca),
+            spec,
+            max_file_bytes=64 * 1024 * 1024,
+        )
+
+        # Must still reject an oversized .mca (> ceil_4k(unpadded_size)).
+        oversized = canonical_mca + (b"\x00" * SECTOR_BYTES)
+        staged.write_bytes(oversized)
+        with pytest.raises(IntegrityError):
+            sync_mod._verify_cold_entry_against_spec(
+                "world/region/r.0.0.mca",
+                staged,
+                len(oversized),
+                blake3_bytes(oversized),
+                spec,
+                max_file_bytes=64 * 1024 * 1024,
+            )
+
+
+

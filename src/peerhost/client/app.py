@@ -142,6 +142,30 @@ def _read_level_name_from_properties(watch_dir: Path, *, default: str = "world")
         return default
 
 
+def _read_server_port_from_properties(watch_dir: Path, *, default: int = 25565) -> int:
+    """Best-effort validated ``server-port`` extraction from ``watch_dir/server.properties``."""
+    props_path = watch_dir / "server.properties"
+    try:
+        if props_path.is_symlink() or not props_path.is_file():
+            return default
+        raw = props_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return default
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, val = stripped.partition("=")
+        if sep and key.strip() == "server-port":
+            candidate = val.strip()
+            if candidate.isdigit():
+                port = int(candidate)
+                if 1024 <= port <= 65535:
+                    return port
+            return default
+    return default
+
+
 class ClientApp:
     """Top-level PeerHost client orchestrating Coordinator, Sync, Game Server, and Tunnel."""
 
@@ -317,6 +341,7 @@ class ClientApp:
                 frp_require_trusted_ca=self._settings.frp_require_trusted_ca,
                 host_id=self._settings.host_id,
                 epoch=self._host_epoch,
+                local_game_port=self._resolve_local_game_port(),
                 process_tracker=self._process_tracker,
                 debug=self._settings.debug,
                 logger=self._ui.get_logger("peerhost.client.tunnel"),
@@ -1255,6 +1280,8 @@ class ClientApp:
                             "sync.",
                             exc.status_code,
                         )
+                        if self._hosting_started and self._watch_task is None:
+                            self._start_watch_task(token)
                         return
                     self._log.warning("[Snapshot] Periodic snapshot failed: %s", exc)
                 except SnapshotError as exc:
@@ -1278,6 +1305,11 @@ class ClientApp:
             self._settings.watch_dir,
             default="world",
         )
+
+    def _resolve_local_game_port(self) -> int:
+        if self._settings.local_game_port is not None:
+            return self._settings.local_game_port
+        return _read_server_port_from_properties(self._settings.watch_dir, default=25565)
 
     async def _recycle_prewarmed_standby_jvm(self, *, reason: str) -> bool:
         """Stop an idle prewarmed standby JVM so updated policy/plugins load cleanly on promote."""
@@ -1991,26 +2023,16 @@ class ClientApp:
                 self._on_sync_epoch_stale(exc)
                 return False
 
-        watch_kwargs: dict[str, Any] = {
-            "on_session_lost": lambda: self._signal_hosting_lost(
-                "watcher upload unauthorized (401)",
-                offline_mode=True,
-                skip_session_release=True,
-            ),
-            "on_epoch_stale": self._on_sync_epoch_stale,
-        }
-        if _supports_kwarg(self._sync_engine.watch_and_sync, "revert_only"):
-            watch_kwargs["revert_only"] = self._should_use_delta_snapshots
-
-        self._watch_stop_event = asyncio.Event()
-        self._watch_task = asyncio.create_task(
-            self._sync_engine.watch_and_sync(
-                token,
-                self._watch_stop_event,
-                **watch_kwargs,
-            ),
-            name="peerhost-sync-watch",
-        )
+        interval = self._effective_snapshot_interval(config)
+        use_delta_snapshots = self._should_use_delta_snapshots() and interval > 0
+        if not use_delta_snapshots or _supports_kwarg(
+            self._sync_engine.watch_and_sync, "revert_only"
+        ):
+            self._start_watch_task(token)
+        else:
+            self._log.debug(
+                "[Sync] V3 delta snapshots active; skipping concurrent v2 watch_and_sync loop."
+            )
 
         try:
             if self._settings.standby_mode == "hot_paper" or (
@@ -2044,6 +2066,8 @@ class ClientApp:
                 tunnel_manager.start_host_mode, "slot_name"
             ):
                 tunnel_kwargs["slot_name"] = self._pending_slot_name
+            if _supports_kwarg(tunnel_manager.start_host_mode, "local_game_port"):
+                tunnel_kwargs["local_game_port"] = self._resolve_local_game_port()
             tunnel_ok = await tunnel_manager.start_host_mode(**tunnel_kwargs)
         else:
             tunnel_ok = await tunnel_manager.start_host_mode()
@@ -2057,8 +2081,7 @@ class ClientApp:
         self._handoff_flushed = False
         self._sync_ws_state()
 
-        interval = self._effective_snapshot_interval(config)
-        if self._should_use_delta_snapshots() and interval > 0:
+        if use_delta_snapshots and self._should_use_delta_snapshots():
             self._ensure_snapshot_manager()
             self._snapshot_stop_event = asyncio.Event()
             self._snapshot_task = asyncio.create_task(
@@ -2247,6 +2270,29 @@ class ClientApp:
                     )
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self.stop(), timeout=max(0.5, exit_timeout + 1.0))
+
+    def _start_watch_task(self, token: str) -> None:
+        if self._watch_task is not None and not self._watch_task.done():
+            return
+        watch_kwargs: dict[str, Any] = {
+            "on_session_lost": lambda: self._signal_hosting_lost(
+                "watcher upload unauthorized (401)",
+                offline_mode=True,
+                skip_session_release=True,
+            ),
+            "on_epoch_stale": self._on_sync_epoch_stale,
+        }
+        if _supports_kwarg(self._sync_engine.watch_and_sync, "revert_only"):
+            watch_kwargs["revert_only"] = self._should_use_delta_snapshots
+        self._watch_stop_event = asyncio.Event()
+        self._watch_task = asyncio.create_task(
+            self._sync_engine.watch_and_sync(
+                token,
+                self._watch_stop_event,
+                **watch_kwargs,
+            ),
+            name="peerhost-sync-watch",
+        )
 
     async def _stop_watch_task(self) -> None:
         self._watch_stop_event.set()

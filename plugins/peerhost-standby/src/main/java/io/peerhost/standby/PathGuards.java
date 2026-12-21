@@ -58,6 +58,27 @@ public final class PathGuards {
     }
 
     /**
+     * Discovered dimension presence for a world across both legacy Bukkit/Paper sibling folders
+     * ({@code <world>_nether}, {@code <world>_the_end}) and Minecraft 26.1+ unified layout
+     * ({@code <world>/dimensions/minecraft/{overworld,the_nether,the_end}}).
+     */
+    public record DimensionLayout(
+            boolean hasLegacyNether,
+            boolean hasLegacyEnd,
+            boolean hasUnifiedNether,
+            boolean hasUnifiedEnd,
+            boolean unifiedLayout
+    ) {
+        public boolean hasNether() {
+            return hasLegacyNether || hasUnifiedNether;
+        }
+
+        public boolean hasEnd() {
+            return hasLegacyEnd || hasUnifiedEnd;
+        }
+    }
+
+    /**
      * Validates a Minecraft world identifier strictly against {@code ^[A-Za-z0-9._-]{1,64}$},
      * rejecting {@code .}, {@code ..}, leading {@code -}, trailing {@code .}/space,
      * reserved Windows DOS device names, null bytes, and control characters.
@@ -329,6 +350,63 @@ public final class PathGuards {
         }
 
         return new CopyResult(copied, skipped, totalBytes);
+    }
+
+    /**
+     * Discovers optional Nether/End dimension directories for {@code worldName} inside
+     * {@code worldContainer}, supporting both legacy sibling directories
+     * ({@code <world>_nether}, {@code <world>_the_end}) and Minecraft 26.1+ unified layout
+     * ({@code <world>/dimensions/minecraft/{overworld,the_nether,the_end}}) while strictly
+     * confining every segment inside {@code worldContainer} and rejecting symlinks.
+     */
+    public static DimensionLayout discoverDimensions(Path worldContainer, String worldName)
+            throws IOException {
+        String safeWorld = validateWorldName(worldName);
+        resolveSafeDirectory(worldContainer, safeWorld);
+
+        boolean legacyNether = existsAsSafeDirectory(worldContainer, safeWorld + "_nether");
+        boolean legacyEnd = existsAsSafeDirectory(worldContainer, safeWorld + "_the_end");
+
+        boolean unifiedOverworld = false;
+        boolean unifiedNether = false;
+        boolean unifiedEnd = false;
+
+        if (existsAsSafeDirectory(worldContainer, safeWorld + "/dimensions")) {
+            if (existsAsSafeDirectory(worldContainer, safeWorld + "/dimensions/minecraft")) {
+                unifiedOverworld = existsAsSafeDirectory(
+                        worldContainer, safeWorld + "/dimensions/minecraft/overworld");
+                unifiedNether = existsAsSafeDirectory(
+                        worldContainer, safeWorld + "/dimensions/minecraft/the_nether");
+                unifiedEnd = existsAsSafeDirectory(
+                        worldContainer, safeWorld + "/dimensions/minecraft/the_end");
+            }
+        }
+
+        boolean unified = unifiedOverworld || unifiedNether || unifiedEnd;
+        return new DimensionLayout(legacyNether, legacyEnd, unifiedNether, unifiedEnd, unified);
+    }
+
+    /**
+     * Returns {@code true} if {@code relPath} exists under {@code allowedRoot} as a safe,
+     * non-symlink directory confined within {@code allowedRoot}; returns {@code false} if
+     * it does not exist, and throws {@link SecurityException} if any segment is a symlink
+     * or escapes {@code allowedRoot}.
+     */
+    public static boolean existsAsSafeDirectory(Path allowedRoot, String relPath) throws IOException {
+        List<String> segments = splitSafeRelativePath(relPath);
+        Path realRoot = requireRealNonSymlinkDirectory(allowedRoot, "Allowed root");
+        Path candidate = realRoot;
+        for (String segment : segments) {
+            candidate = candidate.resolve(segment);
+            if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+                return false;
+            }
+            if (Files.isSymbolicLink(candidate)) {
+                throw new SecurityException("Symbolic link rejected in path traversal check");
+            }
+        }
+        resolveSafeDirectory(allowedRoot, relPath);
+        return true;
     }
 
     /**

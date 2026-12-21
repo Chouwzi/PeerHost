@@ -187,6 +187,20 @@ class TestPaths:
         with pytest.raises(PathTraversalError):
             resolve_within(base, "loop_a")
 
+        # Nested directory symlink loop (dir_a -> dir_b -> dir_a)
+        (base / "loop_dir_a").symlink_to(base / "loop_dir_b")
+        (base / "loop_dir_b").symlink_to(base / "loop_dir_a")
+        with pytest.raises(PathTraversalError):
+            resolve_within(base, "loop_dir_a/child.txt")
+
+        # Valid in-tree symlink succeeds when reject_symlinks=False, rejected when True
+        real_file = base / "real.txt"
+        real_file.write_text("ok", encoding="utf-8")
+        (base / "in_tree_link.txt").symlink_to(real_file)
+        assert resolve_within(base, "in_tree_link.txt") == real_file.resolve()
+        with pytest.raises(PathTraversalError):
+            resolve_within(base, "in_tree_link.txt", reject_symlinks=True)
+
         # Symlink resolving to base itself
         (base / "self_link").symlink_to(base)
         with pytest.raises(PathTraversalError):
@@ -244,7 +258,16 @@ class TestPaths:
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
-        [("17", "17"), ("21", "21"), (17, "17"), (21, "21"), (" 21 ", "21")],
+        [
+            ("17", "17"),
+            ("21", "21"),
+            ("25", "25"),
+            (17, "17"),
+            (21, "21"),
+            (25, "25"),
+            (" 21 ", "21"),
+            (" 25 ", "25"),
+        ],
     )
     def test_validate_java_version_accepts_allowlisted(
         self, raw: str | int, expected: str
@@ -253,7 +276,22 @@ class TestPaths:
 
     @pytest.mark.parametrize(
         "bad_version",
-        [True, False, "17/../evil", "8", 8, "11", "21.0.2", "", "  ", None, 21.0, "-17"],
+        [
+            True,
+            False,
+            "17/../evil",
+            "8",
+            8,
+            "11",
+            "24",
+            "26",
+            "21.0.2",
+            "",
+            "  ",
+            None,
+            21.0,
+            "-17",
+        ],
     )
     def test_validate_java_version_rejects_invalid(self, bad_version: Any) -> None:
         with pytest.raises(ValueError):

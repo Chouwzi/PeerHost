@@ -3344,6 +3344,66 @@ class TestV3Track4And5Regressions:
         assert "WinError 225" in joined_hash_logs
         assert "Defender" in joined_hash_logs
 
+    def test_frp_tls_ca_blocks_drive_relative_dotdot_and_prestrip_control_chars(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SEC-R1-04: Reject drive-relative Windows paths, Windows '..', and pre-strip controls."""
+        from pathlib import PureWindowsPath
+
+        from peerhost.client.tunnel import _normalize_trusted_ca_path
+
+        for win_flag in (True, False):
+            monkeypatch.setattr("peerhost.client.config._is_windows_os", lambda f=win_flag: f)
+            monkeypatch.setattr("peerhost.client.tunnel._is_windows_os", lambda f=win_flag: f)
+
+            bad_inputs: list[str | PureWindowsPath] = [
+                r"C:..\evil.crt",
+                "C:../evil.crt",
+                "C:evil.crt",
+                "d:certs/ca.pem",
+                "C:",
+                PureWindowsPath(r"C:..\evil.crt"),
+                PureWindowsPath(r"C:evil.crt"),
+                "ca.pem\r\n",
+                "ca.pem\n",
+                "\tca.pem",
+                "\r\n",
+                "\n",
+                "\u2028ca.pem",
+                "ca.pem\u2029",
+                "C:\\Users\\alice\\ca.pem\r\n",
+            ]
+            for bad in bad_inputs:
+                with pytest.raises(ValueError, match="frp_tls_trusted_ca_file"):
+                    ClientSettings._validate_frp_tls_trusted_ca_file(bad)
+                with pytest.raises(ValueError, match="trusted_ca_file"):
+                    _normalize_trusted_ca_path(bad)
+                with pytest.raises(ValueError, match="trusted_ca_file"):
+                    render_frpc_toml(
+                        server_addr="vps.example.com:7000",
+                        auth_token="clean-token",
+                        host_id="win-host",
+                        epoch=1,
+                        slot_port=25600,
+                        trusted_ca_file=bad,
+                    )
+
+        # Valid paths with ASCII spaces still strip cleanly.
+        monkeypatch.setattr("peerhost.client.config._is_windows_os", lambda: True)
+        monkeypatch.setattr("peerhost.client.tunnel._is_windows_os", lambda: True)
+        assert ClientSettings._validate_frp_tls_trusted_ca_file("   ") == ""
+        assert _normalize_trusted_ca_path("   ") == ""
+        assert (
+            ClientSettings._validate_frp_tls_trusted_ca_file(r"  C:\Users\alice\frps-ca.pem  ")
+            == "C:/Users/alice/frps-ca.pem"
+        )
+        assert (
+            _normalize_trusted_ca_path(r"  C:\Users\alice\frps-ca.pem  ")
+            == "C:/Users/alice/frps-ca.pem"
+        )
+
+
 
 
 

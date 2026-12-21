@@ -4051,6 +4051,70 @@ class TestWaveBConfigAndParityFixes:
             == 1
         )
 
+    def test_standalone_resolve_within_blocks_ntfs_junctions_and_root_relative_loops(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        standalone_launcher: types.ModuleType,
+    ) -> None:
+        """SEC-R1-05: Standalone launcher resolve_within blocks NTFS junctions & root-rel loops."""
+        base = tmp_path / "base"
+        sub = base / "sub"
+        sub.mkdir(parents=True)
+        (sub / "file.txt").write_text("ok", encoding="utf-8")
+
+        fake_junc = base / "fake_junc"
+        fake_junc.mkdir()
+        (fake_junc / "file.txt").write_text("ok", encoding="utf-8")
+        real_is_junction = getattr(Path, "is_junction", None)
+        resolved_fake_junc = fake_junc.resolve()
+
+        def _fake_is_junction(p: Path) -> bool:
+            if p == resolved_fake_junc:
+                return True
+            return bool(real_is_junction(p)) if callable(real_is_junction) else False
+
+        monkeypatch.setattr(Path, "is_junction", _fake_is_junction, raising=False)
+        assert standalone_launcher.has_symlink_component(base.resolve(), "fake_junc/file.txt")
+        with pytest.raises(standalone_launcher.PathTraversalError):
+            standalone_launcher.resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
+        monkeypatch.undo()
+
+        if sys.platform == "win32":
+            cmd_exe = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+            junc_in_tree = sub / "loop"
+            created = subprocess.run(  # noqa: S603
+                [cmd_exe, "/c", "mklink", "/J", str(junc_in_tree), str(sub)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert created.returncode == 0, created.stderr or created.stdout
+            assert junc_in_tree.is_symlink() is False
+            assert junc_in_tree.is_junction() is True
+            with pytest.raises(standalone_launcher.PathTraversalError):
+                standalone_launcher.resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+
+            root_a = base / "root_a"
+            root_b = base / "root_b"
+            root_a.symlink_to(root_b)
+            root_b.symlink_to(root_a)
+            rel_a = "\\" + str(root_a.resolve())[len(root_a.resolve().drive) :].lstrip("\\/")
+            rel_b = "\\" + str(root_b.resolve())[len(root_b.resolve().drive) :].lstrip("\\/")
+            real_readlink = os.readlink
+
+            def _root_relative_readlink(p: os.PathLike[str] | str) -> str:
+                resolved_p = Path(p)
+                if resolved_p == base.resolve() / "root_a":
+                    return rel_b
+                if resolved_p == base.resolve() / "root_b":
+                    return rel_a
+                return real_readlink(p)
+
+            monkeypatch.setattr(os, "readlink", _root_relative_readlink)
+            with pytest.raises(standalone_launcher.PathTraversalError, match="Symlink loop"):
+                standalone_launcher.resolve_within(base, "root_a")
+
 
 
 

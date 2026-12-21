@@ -635,8 +635,16 @@ def normalize_rel_path(relative_path: str) -> str:
     return normalized
 
 
+def _is_reparse_link(path: Path) -> bool:
+    """Return ``True`` for POSIX/Windows symlinks and Windows NTFS junctions."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if callable(is_junction) else False
+
+
 def has_symlink_component(resolved_base: Path, normalized_rel: str) -> bool:
-    """Return ``True`` if any path segment under ``resolved_base`` is a symlink."""
+    """Return ``True`` if any path segment under ``resolved_base`` is a symlink or NTFS junction."""
     if not normalized_rel:
         return True
     current = resolved_base
@@ -645,7 +653,7 @@ def has_symlink_component(resolved_base: Path, normalized_rel: str) -> bool:
             return True
         current = current / segment
         try:
-            if current.is_symlink():
+            if _is_reparse_link(current):
                 return True
         except OSError:
             return True
@@ -679,7 +687,7 @@ def _check_no_symlink_loop(
             continue
         nxt = current / segment
         try:
-            is_link = nxt.is_symlink()
+            is_link = _is_reparse_link(nxt)
         except OSError as exc:
             raise PathTraversalError(f"Cannot safely resolve path: {relative_path!r}") from exc
         if not is_link:
@@ -696,6 +704,12 @@ def _check_no_symlink_loop(
         if target_path.is_absolute():
             current = Path(target_path.anchor)
             remaining = list(target_path.parts[1:]) + remaining
+        elif target_path.anchor:
+            if target_path.root:
+                current = Path(current.drive + target_path.anchor)
+                remaining = list(target_path.parts[1:]) + remaining
+            else:
+                raise PathTraversalError(f"Cannot safely resolve path: {relative_path!r}")
         else:
             remaining = list(target_path.parts) + remaining
 

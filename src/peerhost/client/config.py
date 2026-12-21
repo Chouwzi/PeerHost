@@ -35,6 +35,7 @@ TunnelProvider = Literal["cloudflared", "rathole", "frp", "none"]
 StandbyMode = Literal["off", "warm", "hot_paper"]
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
 _DISALLOWED_HOST_ID_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WORLD_NAME_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
 
@@ -566,13 +567,13 @@ class ClientSettings(BaseSettings):
             value = value.as_posix()
         if not isinstance(value, str):
             raise ValueError("frp_tls_trusted_ca_file must be a string path.")
-        cleaned = value.strip()
-        if not cleaned:
-            return ""
-        if _CONTROL_CHAR_RE.search(cleaned) or "\u2028" in cleaned or "\u2029" in cleaned:
+        if _CONTROL_CHAR_RE.search(value) or "\u2028" in value or "\u2029" in value:
             raise ValueError(
                 "frp_tls_trusted_ca_file must not contain newlines or control characters."
             )
+        cleaned = value.strip()
+        if not cleaned:
+            return ""
         if any(ch in ('"', "[", "]", "{", "}") for ch in cleaned):
             raise ValueError(
                 "frp_tls_trusted_ca_file must not contain quotes, brackets, braces, or '\\'."
@@ -585,6 +586,10 @@ class ClientSettings(BaseSettings):
             raise ValueError(
                 "frp_tls_trusted_ca_file must reference a file, not a trailing slash."
             )
+        if _WIN_DRIVE_RELATIVE_RE.match(cleaned):
+            raise ValueError(
+                "frp_tls_trusted_ca_file must not be a drive-relative Windows path."
+            )
         if _is_windows_os() and "\\" in cleaned:
             cleaned = PureWindowsPath(cleaned).as_posix()
         if "\\" in cleaned:
@@ -595,6 +600,7 @@ class ClientSettings(BaseSettings):
             cleaned.startswith("-")
             or ".." in Path(cleaned).parts
             or ".." in PurePosixPath(cleaned).parts
+            or ".." in PureWindowsPath(cleaned).parts
         ):
             raise ValueError(
                 "frp_tls_trusted_ca_file must not contain '..' segments or start with '-'."

@@ -72,6 +72,7 @@ _MAX_SLOT_NAME_LENGTH = 128
 _SLOT_HASH_HEX_LEN = 16
 _RATHOLE_SLOT_NAME_RE = re.compile(r"^slot-[0-9]+$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_WIN_DRIVE_RELATIVE_RE = re.compile(r"^[A-Za-z]:(?![/\\])")
 _FORBIDDEN_TOML_CHARS: frozenset[str] = frozenset({"\r", "\n", '"', "[", "]", "\\"})
 _FORBIDDEN_FRPC_TEMPLATE_CHARS: frozenset[str] = frozenset({"{", "}"})
 _TEMP_TOML_PREFIXES: tuple[str, ...] = ("rathole-e", "frpc-e")
@@ -421,24 +422,31 @@ def render_rathole_client_toml(
 
 def _normalize_trusted_ca_path(trusted_ca_file: str | PurePath) -> str:
     """Normalize a trusted CA file path for ``frpc`` TOML (converting Windows ``\\`` on NT)."""
-    raw = (
-        trusted_ca_file.as_posix().strip()
+    raw_value = (
+        trusted_ca_file.as_posix()
         if isinstance(trusted_ca_file, PurePath)
-        else str(trusted_ca_file).strip()
+        else str(trusted_ca_file)
     )
+    if _CONTROL_CHAR_RE.search(raw_value) or "\u2028" in raw_value or "\u2029" in raw_value:
+        raise ValueError("Invalid trusted_ca_file: contains forbidden control characters.")
+    raw = raw_value.strip()
     if not raw:
         return ""
-    if _CONTROL_CHAR_RE.search(raw) or "\u2028" in raw or "\u2029" in raw:
-        raise ValueError("Invalid trusted_ca_file: contains forbidden control characters.")
     if any(ch in ('"', "[", "]", "{", "}") for ch in raw):
         raise ValueError(
             "Invalid trusted_ca_file: contains forbidden TOML or Go template characters."
         )
     if raw.startswith(("\\\\", "//")) or raw.endswith(("\\", "/")):
         raise ValueError("Invalid trusted_ca_file: must be a regular local file path.")
+    if _WIN_DRIVE_RELATIVE_RE.match(raw):
+        raise ValueError("Invalid trusted_ca_file: must not be a drive-relative Windows path.")
     if _is_windows_os() and "\\" in raw:
         raw = PureWindowsPath(raw).as_posix()
-    if raw.startswith("-") or ".." in PurePosixPath(raw).parts:
+    if (
+        raw.startswith("-")
+        or ".." in PurePosixPath(raw).parts
+        or ".." in PureWindowsPath(raw).parts
+    ):
         raise ValueError("Invalid trusted_ca_file: must not contain '..' or start with '-'.")
     return _validate_frpc_scalar(raw, name="trusted_ca_file")
 

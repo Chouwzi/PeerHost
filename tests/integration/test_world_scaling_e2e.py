@@ -532,8 +532,8 @@ def test_e2e_a_env_example_full_parity_with_server_and_client_settings() -> None
     assert all_vars["PEERHOST_MAX_COLD_ARCHIVE_BYTES"] == (False, "68719476736")
     assert all_vars["PEERHOST_SYNC_RAM_BUDGET_BYTES"] == (False, "67108864")
 
-    # Optional S3/R2 vars must remain commented out by default with blank credentials.
-    for s3_var in (
+    # Optional S3/R2 vars and legacy GC aliases must remain commented out by default.
+    for commented_var in (
         "PEERHOST_PACK_S3_ENDPOINT",
         "PEERHOST_PACK_S3_BUCKET",
         "PEERHOST_PACK_S3_REGION",
@@ -541,8 +541,16 @@ def test_e2e_a_env_example_full_parity_with_server_and_client_settings() -> None
         "PEERHOST_PACK_S3_ACCESS_KEY_ID",
         "PEERHOST_PACK_S3_SECRET_ACCESS_KEY",
         "PEERHOST_PACK_S3_ALLOW_INSECURE_HTTP",
+        "PEERHOST_ORPHAN_GC_INTERVAL_SECONDS",
+        "PEERHOST_ORPHAN_GC_GRACE_SECONDS",
     ):
-        assert all_vars[s3_var][0] is True, f"{s3_var} must be commented out by default"
+        assert all_vars[commented_var][0] is True, (
+            f"{commented_var} must be commented out by default"
+        )
+
+    assert "# Allowed NBT audit modes: alert_and_pin | enforce | off" in raw_text
+    assert "<storage_dir>/logs" in raw_text
+    assert "<meta_dir>/logs" not in raw_text
 
     for secret_var in (
         "PEERHOST_SECRET_KEY",

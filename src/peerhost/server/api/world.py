@@ -1097,7 +1097,7 @@ async def upload_blob_batch(
             )
 
     async def _lease_check() -> None:
-        await session_store.verify_active_host_claims(
+        await session_store.verify_active_host_epoch_fast(
             token,
             expected_epoch=expected_epoch,
             verified=verified,

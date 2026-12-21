@@ -250,6 +250,86 @@ class TestServerSettingsScalingAndInvariants:
         assert isinstance(app_s3.state.snapshot_store.pack_backend, S3PackBackend)
         app_s3.state.snapshot_store.close_sync()
 
+    def test_snapshot_commit_body_limit_honors_settings_and_none_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        from peerhost.server.app import _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES, _resolve_body_limit
+
+        assert _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES == 8 * 1024 * 1024
+        assert _resolve_body_limit("POST", ROUTE_WORLD_SNAPSHOTS, None) == 8 * 1024 * 1024
+
+        default_settings = _make_settings(tmp_path / "default")
+        assert (
+            _resolve_body_limit("POST", ROUTE_WORLD_SNAPSHOTS, default_settings)
+            == default_settings.max_snapshot_commit_raw_bytes
+            == 64 * 1024 * 1024
+        )
+
+        custom_settings = _make_settings(
+            tmp_path / "custom",
+            max_snapshot_commit_raw_bytes=16 * 1024 * 1024,
+        )
+        assert (
+            _resolve_body_limit("POST", ROUTE_WORLD_SNAPSHOTS, custom_settings)
+            == 16 * 1024 * 1024
+        )
+
+    def test_orphan_gc_grace_alias_propagates_to_snapshot_store_staging_grace(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _make_settings(tmp_path / "alias", orphan_gc_grace_seconds=45.0)
+        app = create_app(settings)
+        assert app.state.snapshot_store._orphan_staging_grace_seconds == 45.0
+
+    async def test_blob_batch_midstream_lease_check_uses_lock_free_fast_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import peerhost.server.snapshot_store as snap_mod
+
+        monkeypatch.setattr(snap_mod, "_LEASE_CHECK_INTERVAL_SECONDS", 0.0)
+        app = create_app(_make_settings(tmp_path / "fast_lease"))
+        async with _open_client(app) as client:
+            _token, _epoch, bearer = await _claim_host(client, host_id="host-fast-lease")
+
+            fast_calls = 0
+            orig_fast = app.state.session_store.verify_active_host_epoch_fast
+
+            async def _spy_fast(*args: Any, **kwargs: Any) -> int:
+                nonlocal fast_calls
+                fast_calls += 1
+                return await orig_fast(*args, **kwargs)
+
+            async def _forbid_claims(*args: Any, **kwargs: Any) -> Any:
+                raise AssertionError(
+                    "Mid-stream _lease_check must use lock-free verify_active_host_epoch_fast"
+                )
+
+            monkeypatch.setattr(
+                app.state.session_store, "verify_active_host_epoch_fast", _spy_fast
+            )
+            monkeypatch.setattr(
+                app.state.session_store, "verify_active_host_claims", _forbid_claims
+            )
+
+            payload = b"lock-free-midstream-check-" * 64
+            digest = blake3_bytes(payload)
+            wire = encode_blob_batch([(digest, payload, False)])
+
+            async def _chunked_body() -> AsyncIterator[bytes]:
+                mid = len(wire) // 2
+                yield wire[:mid]
+                await asyncio.sleep(0.03)
+                yield wire[mid:]
+
+            resp = await client.post(
+                ROUTE_WORLD_BLOBS_BATCH,
+                content=_chunked_body(),
+                headers={**bearer, "Content-Type": BLOB_BATCH_CONTENT_TYPE},
+            )
+            assert resp.status_code == 201, resp.text
+            # Phase-1 auth check + at least 1 mid-stream _lease_check via fast path.
+            assert fast_calls >= 2
+
 
 # ---------------------------------------------------------------------------
 # 2. Packed blobs, presign, delta, manifest.zst, Content-Encoding: zstd

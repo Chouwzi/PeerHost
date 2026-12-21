@@ -3270,7 +3270,7 @@ class SyncEngine:
             for batch in self._plan_fetch_batches(
                 remaining_for_batch,
                 size_hints,
-                max_batch_bytes=self._sync_ram_budget_bytes,
+                max_batch_bytes=min(self._sync_ram_budget_bytes, self._max_sync_ram_bytes),
             ):
                 batch_zstd = [h for h in batch if h in zstd_wanted]
                 got = await self._fetch_blob_batch_with_retry(

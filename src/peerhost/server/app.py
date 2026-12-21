@@ -180,12 +180,11 @@ def _resolve_body_limit(
 ) -> int:
     """Resolve the pre-auth HTTP request body-size cap in bytes for ``(method, path)``."""
     if method == "POST" and path == ROUTE_WORLD_SNAPSHOTS:
-        if settings is not None:
-            return min(
-                _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES,
-                settings.max_snapshot_commit_raw_bytes,
-            )
-        return _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES
+        return (
+            settings.max_snapshot_commit_raw_bytes
+            if settings is not None
+            else _SNAPSHOT_COMMIT_BODY_LIMIT_BYTES
+        )
     if method == "POST" and path == ROUTE_WORLD_CLIENT_LOGS:
         return _CLIENT_LOGS_BODY_LIMIT_BYTES
     if method == "POST" and path in (
@@ -626,7 +625,7 @@ def _attach_services(app: FastAPI, settings: ServerSettings) -> None:
         max_batch_raw_bytes=settings.max_batch_raw_bytes,
         max_orphan_blob_bytes=settings.max_orphan_blob_bytes,
         max_staging_blob_bytes=settings.max_staging_blob_bytes,
-        orphan_staging_grace_seconds=settings.orphan_staging_grace_seconds,
+        orphan_staging_grace_seconds=_resolve_maintenance_schedule(settings)[1],
         retain_snapshots=settings.retain_snapshots,
         max_world_bytes=settings.max_world_bytes,
         max_world_files=settings.max_world_files,

@@ -67,7 +67,7 @@ from peerhost.client.app import ClientApp
 from peerhost.client.config import ClientSettings
 from peerhost.client.snapshot import SnapshotManager
 from peerhost.client.state_machine import ClientState, StateMachine
-from peerhost.client.sync import SyncEngine
+from peerhost.client.sync import SyncEngine, SyncReport
 from peerhost.client.ui import ClientUI
 from peerhost.client.ws_control import WsControlClient, collect_local_metrics
 from peerhost.shared.anvil import (
@@ -1400,6 +1400,37 @@ class TestScalingSyncEngine:
             assert (watch_dir / "data" / f"blob_{i}.bin").read_bytes() == bytes([65 + i]) * (
                 128 * 1024
             )
+
+    async def test_fetch_wave_blobs_caps_batch_by_min_ram_budget(self, tmp_path: Path) -> None:
+        watch_dir = tmp_path / "world"
+        watch_dir.mkdir()
+        coord = FakeScalingCoordinator()
+
+        blobs = {blake3_bytes(bytes([10 + i]) * 65_536): bytes([10 + i]) * 65_536 for i in range(4)}
+        coord.blobs.update(blobs)
+        ordered = sorted(blobs)
+        size_hints = {h: len(blobs[h]) for h in ordered}
+
+        engine = SyncEngine(
+            coord,
+            watch_dir,
+            retry_base_delay_seconds=0.0,
+            sync_ram_budget_bytes=512 * 1024,
+            max_sync_ram_bytes=128 * 1024,
+        )
+        rep = SyncReport(success=True)
+        fetched = await engine._fetch_wave_blobs(
+            coord,
+            ordered,
+            size_hints,
+            set(),
+            token=None,
+            report=rep,
+        )
+        assert set(fetched) == set(ordered)
+        assert len(coord.fetch_requests) >= 2
+        for req_hashes, _ in coord.fetch_requests:
+            assert sum(len(coord.blobs[h]) for h in req_hashes) <= 128 * 1024
 
     async def test_single_large_fixed_64k_file_streams_within_ram_budget(
         self, tmp_path: Path

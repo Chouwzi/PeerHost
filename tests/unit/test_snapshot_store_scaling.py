@@ -661,6 +661,17 @@ class TestFileVersionsAndBoundedCache:
             assert exc_info.value.expected_epoch == 1
             assert exc_info.value.current_epoch == 2
 
+            # Expire F-05 daily_anchor/epoch_boundary auto-pins on revs 1..2 (simulating TTL
+            # expiry) so retain_snapshots=2 prunes revs 1 & 2 and exercises file_versions GC.
+            conn = sqlite3.connect(store.db_path)
+            try:
+                conn.execute(
+                    "UPDATE snapshots SET pinned_until = NULL, pin_reason = '' WHERE rev <= 2"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
             # Commit rev 3 deleting r.0.0.mca (2 files, 0 chunks <= 3 -> SHOULD be cached!)
             # Prunes rev 1 (retain_snapshots=2) and decrements dirty_v1's file_version to 0!
             r3 = await store.commit_snapshot(
@@ -1249,6 +1260,16 @@ class TestDeltaStreamingManifestAndPresign:
                 host_id="h1",
                 files=[_whole_spec("world/a.dat", packed_a)],
             )
+            # Expire F-05 daily_anchor auto-pin on rev 1 (simulating >7d elapsed) so rev 3
+            # prunes rev 1 under retain_snapshots=2.
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    "UPDATE snapshots SET pinned_until = NULL, pin_reason = '' WHERE rev = 1"
+                )
+                conn.commit()
+            finally:
+                conn.close()
             await store.commit_snapshot(
                 base_rev=2,
                 host_epoch=1,
@@ -1363,9 +1384,9 @@ class TestSessionStoreTwoPhaseDecoupling:
         c1 = await session_store.claim("host-alpha", "10.0.0.1")
         claims1 = session_store.decode_token(c1.token)
 
-        # Hold SessionStore._async_lock exclusively (simulating a concurrent mutation).
+        # Hold SessionStore._get_async_lock() exclusively (simulating a concurrent mutation).
         # Both get_active_session_detail() and verify_active_host_epoch_fast() MUST finish fast!
-        async with session_store._async_lock:
+        async with session_store._get_async_lock():
             t0 = time.monotonic()
             detail = await asyncio.wait_for(session_store.get_active_session_detail(), timeout=0.5)
             epoch = await asyncio.wait_for(

@@ -10,7 +10,10 @@ only inside :func:`main`).
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
+import fnmatch
+import gzip
 import hashlib
 import hmac
 import importlib.util
@@ -32,10 +35,10 @@ import tempfile
 import time
 import urllib.parse
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +63,70 @@ DEFAULT_REQUEST_TIMEOUT: float = 30.0
 DEFAULT_CONNECT_TIMEOUT: float = 10.0
 DEFAULT_TRANSFER_TIMEOUT: float = 300.0
 DEFAULT_MAX_RETRIES: int = 3
+_MAX_TAR_EXTENDED_HEADER_BYTES: int = 64 * 1024  # 64 KiB
+_TAR_METADATA_HEADROOM_BYTES: int = 32 * 1024 * 1024  # 32 MiB
 
 API_KEY_HEADER: str = "X-API-Key"
 MANIFEST_SIGNATURE_HEADER: str = "X-Manifest-Signature"
 ADOPTIUM_ASSETS_URL_TEMPLATE: str = "https://api.adoptium.net/v3/assets/latest/{version}/hotspot"
+ALLOWED_ADOPTIUM_METADATA_HOSTS: frozenset[str] = frozenset({"api.adoptium.net", "adoptium.net"})
+ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
+    {
+        "api.adoptium.net",
+        "adoptium.net",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+_ALLOWED_CLIENT_DIST_ROOT_FILES: frozenset[str] = frozenset({"client.py", "requirements.txt"})
+_ALLOWED_CLIENT_DIST_PREFIXES: tuple[str, ...] = ("peerhost/",)
+_DIST_EXCLUDED_DIRS: tuple[str, ...] = (
+    "__pycache__",
+    ".git",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "world",
+    "logs",
+    "cache",
+    "runtime",
+    "dist",
+    "build",
+    "*.egg-info",
+)
+_DIST_EXCLUDED_FILES: tuple[str, ...] = (
+    "settings.json",
+    "host-settings.json",
+    "participant-settings.json",
+    "launcher.json",
+    "velocity-forwarding.secret",
+    "CONNECT_GUIDE.txt",
+    "launcher.py",
+    ".env",
+    ".env.*",
+    ".session_token",
+    "processes.json",
+    "pending_logs.jsonl",
+    ".DS_Store",
+    "desktop.ini",
+    "Thumbs.db",
+)
+_DIST_EXCLUDED_GLOBS: tuple[str, ...] = (
+    "*.tmp",
+    "*.log",
+    "*.pyc",
+    "*.pyo",
+    "*.db",
+    "*.sqlite",
+    "*.sqlite*",
+    "*.pem",
+    "*.key",
+)
 
 _SHA256_ASCII_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_URLSAFE_B64_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f]")
@@ -89,10 +150,30 @@ _ANSI_ESCAPE_RE = re.compile(
 )
 _NON_NEWLINE_CONTROL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 _SINGLE_LINE_WHITESPACE_RE = re.compile(r"\r\n|[\r\n\t]")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(?P<q>[\"']?)\b(Authorization)(?P=q)[ \t]*([=:])[ \t]*"
+    r"(?P<vq>[\"']?)(Bearer|Basic|Token|ApiKey)[ \t]+[A-Za-z0-9._~+/=-]+(?P=vq)"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+")
+_PEER_TOKEN_RE = re.compile(r"\bphk_([A-Za-z0-9._-]{1,128})\.[A-Za-z0-9._~+/-]{4,}\b")
+_URL_CREDS_RE = re.compile(r"(?i)((?:https?|wss?)://)([^/\s@:]+:[^/\s@]+)@")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+_SECRET_KV_RE = re.compile(
+    r"(?i)(?P<q>[\"']?)\b("
+    r"[A-Za-z0-9_]*(?:"
+    r"rcon\.password|admin_key|api_key|secret_key|password|passwd|secret|"
+    r"token|csrf_token|ph_admin|x-api-key|x-csrf-token|authorization|velocity_secret|"
+    r"tunnel_auth_token|tunnel_token|private_key|frps_hook_secret|set-cookie|cookie"
+    r"))(?P=q)\s*([=:])\s*(?![\"']?(?:Bearer|Basic|Token|ApiKey)[ \t]+\[REDACTED\])"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;\"']+)"
+)
 _JAVA_VERSION_DIGITS_RE = re.compile(r"^\d{1,3}$")
 _JAVA_VERSION_OUTPUT_RE = re.compile(r'version "(\d+)')
 _JAVA_ENV_VARS: frozenset[str] = frozenset(
     {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"}
+)
+_STRIPPED_ENV_VARS: frozenset[str] = frozenset(
+    {"TUNNEL_TOKEN", "RCON_PASSWORD", "FRP_AUTH_TOKEN", "RATHOLE_TOKEN"}
 )
 _FORBIDDEN_SECRET_CHARS = ("\x00", "\r", "\n")
 _STRIPPED_REDIRECT_HEADERS: frozenset[str] = frozenset({"x-api-key", "authorization"})
@@ -213,11 +294,39 @@ def sanitize_terminal_text(text: str, *, allow_newlines: bool = False) -> str:
     return _CONTROL_CHAR_RE.sub("", cleaned)
 
 
+def redact_log_text(value: str, *, allow_newlines: bool = False) -> str:
+    """Strip terminal escape/control chars and redact secrets/credentials from log text."""
+    if not value:
+        return ""
+    cleaned = sanitize_terminal_text(value, allow_newlines=allow_newlines)
+    if not allow_newlines:
+        cleaned = cleaned.strip()
+    cleaned = _AUTH_HEADER_RE.sub(
+        lambda m: (
+            f"{m.group('q')}{m.group(2)}{m.group('q')}{m.group(3)} "
+            f"{m.group('vq')}{m.group(5)} [REDACTED]{m.group('vq')}"
+        ),
+        cleaned,
+    )
+    cleaned = _BEARER_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _PEER_TOKEN_RE.sub(lambda m: f"phk_{m.group(1)}.[REDACTED]", cleaned)
+    cleaned = _URL_CREDS_RE.sub(r"\1[REDACTED]@", cleaned)
+    cleaned = _JWT_RE.sub("[REDACTED]", cleaned)
+    cleaned = _SECRET_KV_RE.sub(
+        lambda m: f"{m.group('q')}{m.group(2)}{m.group('q')}{m.group(3)}[REDACTED]",
+        cleaned,
+    )
+    return cleaned
+
+
 class SanitizingFormatter(logging.Formatter):
-    """Log formatter stripping ANSI/C0/C1 control sequences and flattening newlines."""
+    """Log formatter stripping ANSI/C0/C1 control sequences, flattening newlines & redacting."""
+
+    def formatException(self, ei: Any) -> str:
+        return redact_log_text(super().formatException(ei), allow_newlines=False)
 
     def format(self, record: logging.LogRecord) -> str:
-        return sanitize_terminal_text(super().format(record), allow_newlines=False)
+        return redact_log_text(super().format(record), allow_newlines=False)
 
 
 def _sanitized_subprocess_env(
@@ -231,7 +340,7 @@ def _sanitized_subprocess_env(
     cleaned: dict[str, str] = {}
     for key, value in source.items():
         upper_key = key.upper()
-        if upper_key.startswith("PEERHOST_") or upper_key == "TUNNEL_TOKEN":
+        if upper_key.startswith("PEERHOST_") or upper_key in _STRIPPED_ENV_VARS:
             continue
         if strip_java_opts and upper_key in _JAVA_ENV_VARS:
             continue
@@ -249,6 +358,58 @@ def _validate_api_key(value: str) -> str:
     return value.strip()
 
 
+def _decode_ed25519_public_key_bytes(value: str) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError("Ed25519 public key must be a string.")
+    if any(ch in value for ch in _FORBIDDEN_SECRET_CHARS):
+        raise ValueError("Ed25519 public key must not contain control characters.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("Ed25519 public key must not be empty.")
+    if len(cleaned) == 64:
+        try:
+            raw_hex = bytes.fromhex(cleaned)
+        except ValueError:
+            raw_hex = b""
+        if len(raw_hex) == 32:
+            return raw_hex
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    try:
+        raw_std = base64.b64decode(padded.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raw_std = b""
+    if len(raw_std) == 32:
+        return raw_std
+    if _URLSAFE_B64_RE.fullmatch(padded) is not None:
+        try:
+            raw_url = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            raw_url = b""
+        if len(raw_url) == 32:
+            return raw_url
+    raise ValueError(
+        "Invalid Ed25519 public key: expected 32 raw bytes encoded as 64-char hex or base64."
+    )
+
+
+def _validate_optional_ed25519_public_key(
+    value: str | None,
+    *,
+    name: str = "manifest_public_key",
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a hex or base64 Ed25519 public key string.")
+    if any(ch in value for ch in _FORBIDDEN_SECRET_CHARS):
+        raise ValueError(f"{name} must not contain control characters.")
+    normalized = value.strip()
+    if not normalized:
+        return None
+    _decode_ed25519_public_key_bytes(normalized)
+    return normalized
+
+
 @dataclass(frozen=True, slots=True)
 class StandaloneConfig:
     """Validated runtime settings for standalone launcher execution."""
@@ -258,6 +419,9 @@ class StandaloneConfig:
     api_key: str = field(default="", repr=False)
     allow_insecure_http: bool = False
     java_version: str | None = None
+    manifest_public_key: str | None = None
+    require_signed_manifest: bool = False
+    require_pip_hashes: bool = False
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
     connect_timeout: float = DEFAULT_CONNECT_TIMEOUT
     transfer_timeout: float = DEFAULT_TRANSFER_TIMEOUT
@@ -271,6 +435,17 @@ class StandaloneConfig:
         object.__setattr__(self, "server_url", normalized_url)
         object.__setattr__(self, "base_dir", Path(self.base_dir).resolve())
         object.__setattr__(self, "api_key", _validate_api_key(self.api_key))
+        object.__setattr__(
+            self,
+            "manifest_public_key",
+            _validate_optional_ed25519_public_key(
+                self.manifest_public_key, name="manifest_public_key"
+            ),
+        )
+        if not isinstance(self.require_signed_manifest, bool):
+            raise ValueError("require_signed_manifest must be a boolean.")
+        if not isinstance(self.require_pip_hashes, bool):
+            raise ValueError("require_pip_hashes must be a boolean.")
         if self.java_version is not None:
             object.__setattr__(self, "java_version", validate_java_version(self.java_version))
         for field_name in ("request_timeout", "connect_timeout", "transfer_timeout"):
@@ -784,6 +959,128 @@ def _cleanup_partial_tar_extraction(created_files: list[Path], created_dirs: lis
             directory.rmdir()
 
 
+class _BoundedGzipStream:
+    """Byte-counting wrapper around ``gzip.GzipFile`` enforcing a hard decompressed ceiling."""
+
+    def __init__(self, raw: gzip.GzipFile, *, max_bytes: int) -> None:
+        self._raw = raw
+        self._max_bytes = max_bytes
+        self._bytes_read = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return int(self._raw.tell())
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes - self._bytes_read
+        if remaining < 0:
+            raise ValueError(
+                "TAR.GZ decompressed stream exceeds maximum allowed size "
+                f"({self._max_bytes} bytes)."
+            )
+        to_read = remaining + 1 if size < 0 else min(size, remaining + 1)
+        chunk = self._raw.read(to_read)
+        self._bytes_read += len(chunk)
+        if self._bytes_read > self._max_bytes:
+            raise ValueError(
+                "TAR.GZ decompressed stream exceeds maximum allowed size "
+                f"({self._max_bytes} bytes)."
+            )
+        return chunk
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        current = int(self._raw.tell())
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = current + offset
+        else:
+            raise ValueError("Unsupported seek whence for bounded gzip stream.")
+        if target < 0:
+            raise ValueError("Negative seek position.")
+        if target > self._max_bytes:
+            raise ValueError(
+                "TAR.GZ decompressed stream exceeds maximum allowed size "
+                f"({self._max_bytes} bytes)."
+            )
+        if target > current:
+            delta = target - current
+            if self._bytes_read + delta > self._max_bytes:
+                raise ValueError(
+                    "TAR.GZ decompressed stream exceeds maximum allowed size "
+                    f"({self._max_bytes} bytes)."
+                )
+            self._bytes_read += delta
+        return int(self._raw.seek(target, os.SEEK_SET))
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self) -> _BoundedGzipStream:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+
+class _StrictTarInfo(tarfile.TarInfo):
+    """Hardened ``TarInfo`` rejecting XGLTYPE, GNU sparse, and oversized metadata headers."""
+
+    def _proc_member(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type == tarfile.XGLTYPE:
+            raise ValueError("TAR contains disallowed global PAX header (XGLTYPE).")
+        if self.type == tarfile.GNUTYPE_SPARSE:
+            raise ValueError("TAR contains disallowed GNU sparse member.")
+        if self.type in (
+            tarfile.XHDTYPE,
+            tarfile.SOLARIS_XHDTYPE,
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+        ) and (self.size < 0 or self.size > _MAX_TAR_EXTENDED_HEADER_BYTES):
+            raise ValueError(
+                "TAR metadata header exceeds maximum allowed size "
+                f"({_MAX_TAR_EXTENDED_HEADER_BYTES} bytes)."
+            )
+        member: tarfile.TarInfo = super()._proc_member(tarfile_obj)  # type: ignore[misc]
+        pax_headers = getattr(member, "pax_headers", None)
+        if isinstance(pax_headers, Mapping):
+            for key in pax_headers:
+                if isinstance(key, str) and key.startswith("GNU.sparse."):
+                    raise ValueError(
+                        f"TAR contains disallowed GNU sparse PAX header: {key!r}."
+                    )
+        if getattr(member, "sparse", None) is not None or member.type == tarfile.GNUTYPE_SPARSE:
+            raise ValueError("TAR contains disallowed GNU sparse member.")
+        return member
+
+    def _proc_pax(self, tarfile_obj: tarfile.TarFile) -> tarfile.TarInfo:
+        if self.type == tarfile.XGLTYPE:
+            raise ValueError("TAR contains disallowed global PAX header (XGLTYPE).")
+        if self.size < 0 or self.size > _MAX_TAR_EXTENDED_HEADER_BYTES:
+            raise ValueError(
+                "TAR PAX header exceeds maximum allowed size "
+                f"({_MAX_TAR_EXTENDED_HEADER_BYTES} bytes)."
+            )
+        return super()._proc_pax(tarfile_obj)  # type: ignore[misc, no-any-return]
+
+    def _proc_gnusparse_00(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR contains disallowed GNU sparse PAX header.")
+
+    def _proc_gnusparse_01(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR contains disallowed GNU sparse PAX header.")
+
+    def _proc_gnusparse_10(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR contains disallowed GNU sparse PAX header.")
+
+    def _proc_sparse(self, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("TAR contains disallowed GNU sparse member.")
+
+
 def safe_extract_tar_gz(
     archive_path: Path,
     dest_dir: Path,
@@ -823,7 +1120,17 @@ def safe_extract_tar_gz(
             created_dirs.append(new_dir)
 
     try:
-        with tarfile.open(archive_path, "r:gz") as archive:
+        with (
+            gzip.GzipFile(filename=archive_path, mode="rb") as raw_gz,
+            _BoundedGzipStream(
+                raw_gz, max_bytes=max_total_bytes + _TAR_METADATA_HEADROOM_BYTES
+            ) as bounded_gz,
+            tarfile.open(
+                fileobj=cast(Any, bounded_gz),
+                mode="r:",
+                tarinfo=_StrictTarInfo,
+            ) as archive,
+        ):
             while (member := archive.next()) is not None:
                 try:
                     file_count += 1
@@ -988,6 +1295,36 @@ def safe_extract_tar_gz(
     return extracted
 
 
+def _new_hardened_session(requests_mod: Any) -> Any:
+    """Create a ``requests.Session`` with ``trust_env=False`` and ``Accept-Encoding: identity``."""
+    session = requests_mod.Session()
+    session.trust_env = False
+    headers = getattr(session, "headers", None)
+    if isinstance(headers, MutableMapping):
+        headers["Accept-Encoding"] = "identity"
+    return session
+
+
+def _host_matches_allowlist(hostname: str, allowed_hosts: frozenset[str]) -> bool:
+    """Return ``True`` when ``hostname`` matches an entry in ``allowed_hosts`` (exact or suffix)."""
+    folded = hostname.strip().rstrip(".").lower()
+    if not folded:
+        return False
+    for raw_entry in allowed_hosts:
+        cleaned = raw_entry.strip().rstrip(".").lower()
+        if not cleaned:
+            continue
+        if cleaned.startswith("."):
+            suffix = cleaned.lstrip(".")
+            if not suffix:
+                continue
+            if folded.endswith(f".{suffix}") and len(folded) > len(suffix) + 1:
+                return True
+        elif folded == cleaned or folded.endswith(f".{cleaned}"):
+            return True
+    return False
+
+
 def _lookup_header_ci(headers: Mapping[str, str], name: str) -> str | None:
     target = name.lower()
     for key, value in headers.items():
@@ -1024,7 +1361,12 @@ def _strip_auth_headers(headers: Mapping[str, str] | None) -> dict[str, str] | N
     }
 
 
-def _require_https_url(url: str, *, label: str = "download URL") -> str:
+def _require_https_url(
+    url: str,
+    *,
+    label: str = "download URL",
+    allowed_hosts: frozenset[str] | None = None,
+) -> str:
     if not isinstance(url, str) or not url or _CONTROL_OR_SPACE_RE.search(url) or "\\" in url:
         raise LauncherError(f"Refusing non-HTTPS {label}: {url!r}.")
     parsed = urllib.parse.urlsplit(url)
@@ -1036,6 +1378,10 @@ def _require_https_url(url: str, *, label: str = "download URL") -> str:
         _ = parsed.port
     except ValueError as exc:
         raise LauncherError(f"Refusing {label} with invalid port: {url!r}.") from exc
+    if allowed_hosts is not None and not _host_matches_allowlist(parsed.hostname, allowed_hosts):
+        raise LauncherError(
+            f"Refusing {label} with disallowed host {parsed.hostname!r}: {url!r}."
+        )
     return url
 
 
@@ -1074,9 +1420,10 @@ def _get_https_with_redirects(
     timeout: float | tuple[float, float] | None = None,
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     label: str = "download URL",
+    allowed_hosts: frozenset[str] | None = None,
 ) -> Any:
     """Perform an HTTPS-only GET with bounded manual redirects and auth-header stripping."""
-    current_url = _require_https_url(url, label=label)
+    current_url = _require_https_url(url, label=label, allowed_hosts=allowed_hosts)
     current_params = params
     safe_headers = _strip_auth_headers(headers)
 
@@ -1106,7 +1453,11 @@ def _get_https_with_redirects(
             if _CONTROL_CHAR_RE.search(location) or not location.strip():
                 raise LauncherError(f"Invalid redirect Location header for {current_url!r}.")
             next_url = urllib.parse.urljoin(current_url, location.strip())
-            current_url = _require_https_url(next_url, label="redirect target URL")
+            current_url = _require_https_url(
+                next_url,
+                label="redirect target URL",
+                allowed_hosts=allowed_hosts,
+            )
             current_params = None
             continue
         return response
@@ -1203,6 +1554,7 @@ def validate_requirements_file(
     req_file: Path,
     *,
     max_bytes: int | None = None,
+    require_hashes: bool = False,
 ) -> bool:
     """Validate every logical line of ``req_file`` before invoking ``pip install -r``.
 
@@ -1210,7 +1562,8 @@ def validate_requirements_file(
     (caller must append ``--require-hashes``), and ``False`` when all entries are
     unhashed. Rejects mixed hashed/unhashed files, PEP-263 encoding declarations
     on lines 1-2, pip options, URLs/schemes, direct references (``@``), VCS
-    prefixes, path separators, and archive names.
+    prefixes, path separators, and archive names. When ``require_hashes=True``,
+    fails closed if any entry omits ``--hash=sha256:...``.
     """
     limit = DEFAULT_MAX_REQUIREMENTS_BYTES if max_bytes is None else max_bytes
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
@@ -1362,8 +1715,109 @@ def validate_requirements_file(
             "Requirements file mixes hashed and unhashed entries; "
             "either hash every entry with --hash=sha256:... or omit hashes on all entries."
         )
+    if unhashed_count > 0:
+        if require_hashes:
+            raise LauncherError(
+                f"Requirements file {req_file} contains unhashed entries, but require_pip_hashes "
+                "is enabled; every package must carry --hash=sha256:..."
+            )
+        logger.warning(
+            "SECURITY WARNING: Installing unhashed pip requirements from %s. "
+            "Pin --hash=sha256:... entries and set require_pip_hashes=true for supply-chain "
+            "integrity.",
+            req_file,
+        )
 
     return hashed_count > 0
+
+
+def is_allowed_client_dist_path(rel_path: str) -> bool:
+    """Return ``True`` iff ``rel_path`` passes client distribution policy and path allowlist."""
+    try:
+        normalized = normalize_rel_path(rel_path)
+    except PathTraversalError:
+        return False
+
+    folded = normalized.casefold()
+    parts = folded.split("/")
+    for segment in parts:
+        for dir_pat in _DIST_EXCLUDED_DIRS:
+            if fnmatch.fnmatchcase(segment, dir_pat.casefold()):
+                return False
+
+    filename = parts[-1]
+    for file_pat in _DIST_EXCLUDED_FILES:
+        if fnmatch.fnmatchcase(filename, file_pat.casefold()):
+            return False
+
+    for glob_pat in _DIST_EXCLUDED_GLOBS:
+        folded_pat = glob_pat.casefold()
+        if fnmatch.fnmatchcase(folded, folded_pat) or fnmatch.fnmatchcase(filename, folded_pat):
+            return False
+
+    if folded in _ALLOWED_CLIENT_DIST_ROOT_FILES:
+        return True
+    return any(folded.startswith(prefix) for prefix in _ALLOWED_CLIENT_DIST_PREFIXES)
+
+
+def _decode_ed25519_signature(signature: str) -> bytes | None:
+    cleaned = signature.strip()
+    if not cleaned:
+        return None
+    if cleaned.lower().startswith("ed25519:"):
+        cleaned = cleaned[8:].strip()
+    if not cleaned:
+        return None
+    if len(cleaned) == 128:
+        try:
+            raw_hex = bytes.fromhex(cleaned)
+        except ValueError:
+            raw_hex = b""
+        if len(raw_hex) == 64:
+            return raw_hex
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    try:
+        raw_std = base64.b64decode(padded.encode("ascii"), validate=True)
+    except (ValueError, UnicodeEncodeError):
+        raw_std = b""
+    if len(raw_std) == 64:
+        return raw_std
+    if _URLSAFE_B64_RE.fullmatch(padded) is not None:
+        try:
+            raw_url = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (ValueError, UnicodeEncodeError):
+            raw_url = b""
+        if len(raw_url) == 64:
+            return raw_url
+    return None
+
+
+def build_ed25519_manifest_verifier(public_key: str) -> ManifestVerifier:
+    """Build a :data:`ManifestVerifier` validating Ed25519 signatures over raw manifest bytes."""
+    raw_pub = _decode_ed25519_public_key_bytes(public_key)
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:
+        raise IntegrityError(
+            "Ed25519 manifest verification requires the 'cryptography' package."
+        ) from exc
+
+    key_obj = Ed25519PublicKey.from_public_bytes(raw_pub)
+
+    def _verify(payload: bytes, signature: str | None) -> bool:
+        if not isinstance(signature, str) or not signature.strip():
+            return False
+        sig_bytes = _decode_ed25519_signature(signature)
+        if sig_bytes is None:
+            return False
+        try:
+            key_obj.verify(sig_bytes, payload)
+        except InvalidSignature:
+            return False
+        return True
+
+    return _verify
 
 
 def ensure_requests(*, runner: Callable[..., Any] | None = None) -> None:
@@ -1528,7 +1982,7 @@ def setup_java(
         return java_exe
 
     requests_mod = _import_requests()
-    active_session = requests_mod.Session() if session is None else session
+    active_session = _new_hardened_session(requests_mod) if session is None else session
     owns_session = session is None
     tmp_archive: Path | None = None
     tmp_extract: Path | None = None
@@ -1548,6 +2002,7 @@ def setup_java(
             stream=True,
             timeout=DEFAULT_REQUEST_TIMEOUT,
             label="Adoptium metadata URL",
+            allowed_hosts=ALLOWED_ADOPTIUM_METADATA_HOSTS,
         ) as meta_resp:
             meta_resp.raise_for_status()
             meta_bytes = _read_response_bytes_bounded(
@@ -1581,7 +2036,11 @@ def setup_java(
         )
         if not isinstance(download_url, str) or not download_url.strip():
             raise LauncherError(f"Refusing non-HTTPS Adoptium download URL: {download_url!r}.")
-        _require_https_url(download_url, label="Adoptium download URL")
+        _require_https_url(
+            download_url,
+            label="Adoptium download URL",
+            allowed_hosts=ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS,
+        )
         if not isinstance(expected_sha, str) or not is_valid_sha256(expected_sha):
             raise IntegrityError("Adoptium metadata missing valid 64-hex SHA-256 checksum.")
 
@@ -1603,6 +2062,7 @@ def setup_java(
             stream=True,
             timeout=(10.0, 600.0),
             label="Adoptium download URL",
+            allowed_hosts=ALLOWED_ADOPTIUM_DOWNLOAD_HOSTS,
         ) as resp:
             resp.raise_for_status()
             declared_len = _parse_content_length(getattr(resp, "headers", {}) or {})
@@ -1756,8 +2216,23 @@ def check_for_updates(
         raise ValueError("max_file_bytes must be non-negative.")
 
     requests_mod = _import_requests()
-    active_session = requests_mod.Session() if session is None else session
+    active_session = _new_hardened_session(requests_mod) if session is None else session
     owns_session = session is None
+
+    active_verifier: ManifestVerifier | None = manifest_verifier
+    if active_verifier is None:
+        if config.manifest_public_key is not None:
+            active_verifier = build_ed25519_manifest_verifier(config.manifest_public_key)
+        elif config.require_signed_manifest:
+            raise IntegrityError(
+                "Client manifest signature verification is required "
+                "(require_signed_manifest=True), but manifest_public_key is not configured."
+            )
+        else:
+            logger.warning(
+                "SECURITY WARNING: Fetching client manifest without Ed25519 signature verification "
+                "(manifest_public_key is not configured)."
+            )
 
     try:
         manifest_url = f"{config.server_url}/client/manifest"
@@ -1776,9 +2251,9 @@ def check_for_updates(
                 label="Client manifest response",
             )
 
-        if manifest_verifier is not None:
+        if active_verifier is not None:
             sig = _lookup_header_ci(resp_headers, MANIFEST_SIGNATURE_HEADER)
-            if not manifest_verifier(raw_bytes, sig):
+            if not active_verifier(raw_bytes, sig):
                 raise IntegrityError("Client manifest signature verification failed.")
 
         try:
@@ -1814,6 +2289,11 @@ def check_for_updates(
             if not isinstance(raw_path, str) or not isinstance(raw_hash, str):
                 raise LauncherError("Manifest entry missing string path or hash.")
             norm_path = normalize_rel_path(raw_path)
+            if not is_allowed_client_dist_path(norm_path):
+                raise PathTraversalError(
+                    "Manifest entry path is disallowed by client distribution policy: "
+                    f"{norm_path!r}"
+                )
             target = resolve_within(resolved_client, norm_path, reject_symlinks=True)
             if not is_valid_sha256(raw_hash):
                 raise IntegrityError(f"Manifest entry {norm_path!r} has invalid SHA-256 hash.")
@@ -1854,6 +2334,10 @@ def check_for_updates(
 
         requirements_updated = False
         for norm_path, expected_hash, expected_size in to_download:
+            if not is_allowed_client_dist_path(norm_path):
+                raise PathTraversalError(
+                    f"Refusing disallowed client distribution path: {norm_path!r}"
+                )
             if config.client_dir.is_symlink():
                 raise PathTraversalError(
                     f"Client directory must not be a symlink: {config.client_dir}"
@@ -1978,6 +2462,7 @@ def install_dependencies(
     *,
     python_exe: Path | None = None,
     runner: Callable[..., Any] | None = None,
+    require_hashes: bool = False,
 ) -> bool:
     """Validate and install ``requirements.txt`` with safe ``pip`` list arguments."""
     if getattr(sys, "frozen", False):
@@ -1987,7 +2472,7 @@ def install_dependencies(
     if not req_file.is_file():
         return False
 
-    use_require_hashes = validate_requirements_file(req_file)
+    use_require_hashes = validate_requirements_file(req_file, require_hashes=require_hashes)
     interpreter = Path(sys.executable) if python_exe is None else python_exe
     cmd = [
         str(interpreter),
@@ -2093,6 +2578,9 @@ def load_config(
     api_key: str | None = None,
     allow_insecure_http: bool | None = None,
     java_version: str | None = None,
+    manifest_public_key: str | None = None,
+    require_signed_manifest: bool | None = None,
+    require_pip_hashes: bool | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> StandaloneConfig:
     """Load standalone launcher configuration from args, env vars, and ``launcher.json``."""
@@ -2121,6 +2609,30 @@ def load_config(
     resolved_key = (
         _pick_str(api_key, env, "PEERHOST_API_KEY", raw_file, "api_key", default="") or ""
     )
+    resolved_manifest_pub_key = _pick_str(
+        manifest_public_key,
+        env,
+        "PEERHOST_MANIFEST_PUBLIC_KEY",
+        raw_file,
+        "manifest_public_key",
+        default=None,
+    )
+    resolved_require_signed = _pick_bool(
+        require_signed_manifest,
+        env,
+        "PEERHOST_REQUIRE_SIGNED_MANIFEST",
+        raw_file,
+        "require_signed_manifest",
+        default=False,
+    )
+    resolved_require_pip_hashes = _pick_bool(
+        require_pip_hashes,
+        env,
+        "PEERHOST_REQUIRE_PIP_HASHES",
+        raw_file,
+        "require_pip_hashes",
+        default=False,
+    )
 
     raw_java: str | int | None
     if java_version is not None:
@@ -2144,6 +2656,9 @@ def load_config(
         api_key=resolved_key,
         allow_insecure_http=allow_http,
         java_version=validated_java,
+        manifest_public_key=resolved_manifest_pub_key,
+        require_signed_manifest=resolved_require_signed,
+        require_pip_hashes=resolved_require_pip_hashes,
         request_timeout=_pick_float(raw_file, "request_timeout", DEFAULT_REQUEST_TIMEOUT),
         connect_timeout=_pick_float(raw_file, "connect_timeout", DEFAULT_CONNECT_TIMEOUT),
         transfer_timeout=_pick_float(raw_file, "transfer_timeout", DEFAULT_TRANSFER_TIMEOUT),
@@ -2189,6 +2704,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base-dir", type=Path, default=None)
     parser.add_argument("--java-version", default=None)
     parser.add_argument("--allow-insecure-http", action="store_true", default=None)
+    parser.add_argument("--manifest-public-key", default=None)
+    parser.add_argument("--require-signed-manifest", action="store_true", default=None)
+    parser.add_argument("--require-pip-hashes", action="store_true", default=None)
     parser.add_argument("--skip-java", action="store_true")
     parser.add_argument("--skip-update", action="store_true")
     parser.add_argument("--skip-deps", action="store_true")
@@ -2219,6 +2737,13 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
     args = _build_parser().parse_args(argv_list)
     _configure_logging(verbose=bool(args.verbose))
 
+    if args.api_key is not None:
+        logger.warning(
+            "SECURITY WARNING: Passing --api-key via CLI arguments is deprecated and exposes "
+            "secrets in process listings; set PEERHOST_API_KEY or configure api_key in "
+            "launcher.json instead."
+        )
+
     try:
         config = load_config(
             config_path=args.config,
@@ -2227,6 +2752,9 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
             api_key=args.api_key,
             allow_insecure_http=args.allow_insecure_http,
             java_version=args.java_version,
+            manifest_public_key=args.manifest_public_key,
+            require_signed_manifest=args.require_signed_manifest,
+            require_pip_hashes=args.require_pip_hashes,
         )
     except (ValueError, OSError) as exc:
         logger.error("Invalid launcher configuration: %s", exc)
@@ -2239,7 +2767,7 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
         logger.error("Failed to prepare requests library: %s", exc)
         return 1
 
-    with requests_mod.Session() as session:
+    with _new_hardened_session(requests_mod) as session:
         if args.check_only:
             if args.skip_update:
                 return 0
@@ -2293,7 +2821,10 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
 
             if updates_applied and reqs_updated and not args.skip_deps:
                 try:
-                    install_dependencies(config.requirements_file)
+                    install_dependencies(
+                        config.requirements_file,
+                        require_hashes=config.require_pip_hashes,
+                    )
                 except (
                     LauncherError,
                     IntegrityError,
@@ -2313,8 +2844,6 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
 
     resolved_client_dir = str(config.client_dir.resolve())
     resolved_script = str(config.client_script.resolve())
-    if resolved_client_dir not in sys.path:
-        sys.path.insert(0, resolved_client_dir)
 
     env_updates: dict[str, str] = {
         "PEERHOST_SERVER_URL": config.server_url,
@@ -2324,13 +2853,36 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
     if config.api_key:
         env_updates["PEERHOST_API_KEY"] = config.api_key
 
+    logger.info("Starting PeerHost client...")
+    if not getattr(sys, "frozen", False):
+        child_env = os.environ.copy()
+        child_env.update(env_updates)
+        existing_pythonpath = child_env.get("PYTHONPATH", "")
+        child_env["PYTHONPATH"] = (
+            f"{resolved_client_dir}{os.pathsep}{existing_pythonpath}"
+            if existing_pythonpath
+            else resolved_client_dir
+        )
+        try:
+            proc = subprocess.run(  # noqa: S603  # nosec B603
+                [sys.executable, resolved_script],
+                env=child_env,
+                check=False,
+            )
+            return int(proc.returncode)
+        except KeyboardInterrupt:
+            logger.info("Stopping...")
+            return 0
+
+    if resolved_client_dir not in sys.path:
+        sys.path.insert(0, resolved_client_dir)
+
     saved_argv = sys.argv[:]
     saved_env: dict[str, str | None] = {key: os.environ.get(key) for key in env_updates}
     sys.argv = [resolved_script]
     for key, value in env_updates.items():
         os.environ[key] = value
 
-    logger.info("Starting PeerHost client...")
     try:
         runpy.run_path(resolved_script, run_name="__main__")
     except KeyboardInterrupt:

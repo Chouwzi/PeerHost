@@ -230,11 +230,8 @@ class TestPolicyBloatExclusions:
             "refinedstorage_disks.dat",
             "world/data/create_tracks.dat",
             "create_tracks.dat",
-            "world/serverconfig/create-server.toml",
-            "serverconfig/ftbchunks-world.snbt",
             "plugins/BlueMap/core.conf",
             "plugins/dynmap/configuration.txt",
-            "plugins/CoreProtect/config.yml",
             "world/region/r.0.0.mca",
         ],
     )
@@ -242,6 +239,24 @@ class TestPolicyBloatExclusions:
         assert DEFAULT_SYNC_POLICY.is_ignored(gameplay_path) is False
         assert DEFAULT_SYNC_POLICY.can_upload(gameplay_path) == (True, None)
         assert DEFAULT_SYNC_POLICY.should_include_in_manifest(gameplay_path) is True
+
+    @pytest.mark.parametrize(
+        "server_config_path",
+        [
+            "world/serverconfig/create-server.toml",
+            "serverconfig/ftbchunks-world.snbt",
+            "plugins/CoreProtect/config.yml",
+        ],
+    )
+    def test_server_managed_config_paths_not_bloat_ignored_but_f03_restricted(
+        self, server_config_path: str
+    ) -> None:
+        # Must NOT be treated as ignored mod bloat (remains synced from Coordinator manifest),
+        # while PR #15 F-03 restricts Host client uploads to prevent privilege/config tampering.
+        assert DEFAULT_SYNC_POLICY.is_ignored(server_config_path) is False
+        assert DEFAULT_SYNC_POLICY.should_include_in_manifest(server_config_path) is True
+        allowed, reason = DEFAULT_SYNC_POLICY.can_upload(server_config_path)
+        assert allowed is False and reason is not None
 
 
 # ---------------------------------------------------------------------------

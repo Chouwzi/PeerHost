@@ -1335,9 +1335,9 @@ class TestScalingSyncEngine:
         read_paths: list[str] = []
         orig_read = sync_mod._read_regular_bytes_nofollow
 
-        def _spy_read(root: Path, rel: str) -> bytes | None:
+        def _spy_read(root: Path, rel: str, **kwargs: Any) -> bytes | None:
             read_paths.append(rel)
-            return orig_read(root, rel)
+            return orig_read(root, rel, **kwargs)
 
         monkeypatch.setattr(sync_mod, "_read_regular_bytes_nofollow", _spy_read)
         rep2 = await engine.sync_from_snapshot(cold_clone_fallback=False)

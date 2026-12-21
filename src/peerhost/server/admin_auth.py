@@ -23,7 +23,7 @@ import secrets
 import threading
 import urllib.parse
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -32,7 +32,7 @@ import jwt
 
 from peerhost.server.auth import TokenService
 from peerhost.server.config import _is_placeholder_secret
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.shared.protocol import ADMIN_COOKIE_NAME, CSRF_HEADER
 
 ADMIN_SESSION_COOKIE_NAME: str = ADMIN_COOKIE_NAME
@@ -328,6 +328,7 @@ class AdminAuthService:
         is_placeholder_fn: Callable[[str], bool] | None = None,
         clock: Callable[[], float] | None = None,
         wall_clock: Callable[[], datetime] | None = None,
+        on_revoke_jti: Callable[[str, int], None] | None = None,
     ) -> None:
         if isinstance(session_ttl_seconds, bool) or session_ttl_seconds < 1:
             raise ValueError("session_ttl_seconds must be at least 1.")
@@ -337,6 +338,7 @@ class AdminAuthService:
         self._session_ttl_seconds = int(session_ttl_seconds)
         self._max_revoked_jtis = int(max_revoked_jtis)
         self._wall_clock = wall_clock
+        self._on_revoke_jti = on_revoke_jti
         self._lock = threading.Lock()
         self._revoked_jtis: OrderedDict[str, int] = OrderedDict()
         self._login_limiter = RateLimiter(
@@ -432,7 +434,7 @@ class AdminAuthService:
             AdminInvalidCredentialsError: When ``admin_key`` is missing or incorrect.
         """
         self._require_enabled()
-        bucket_key = f"admin_login:{client_ip}"
+        bucket_key = f"admin_login:{normalize_rate_limit_ip(client_ip)}"
         allowed, retry_after = self._login_limiter.allow(bucket_key)
         if not allowed:
             raise AdminRateLimitedError(
@@ -547,6 +549,30 @@ class AdminAuthService:
             csrf_token=self.derive_csrf_token(jti),
         )
 
+    def load_revoked_jtis(
+        self,
+        entries: Iterable[tuple[str, int]],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        """Hydrate persisted unexpired revoked JTIs at startup without re-persisting (F-19)."""
+        now_ts = int(self._current_utc(now).timestamp())
+        loaded = 0
+        with self._lock:
+            self._prune_revoked_locked(now_ts)
+            for jti, exp_ts in entries:
+                if not jti or int(exp_ts) <= now_ts:
+                    continue
+                if jti in self._revoked_jtis:
+                    self._revoked_jtis[jti] = max(self._revoked_jtis[jti], int(exp_ts))
+                    self._revoked_jtis.move_to_end(jti)
+                    continue
+                while len(self._revoked_jtis) >= self._max_revoked_jtis:
+                    self._revoked_jtis.popitem(last=False)
+                self._revoked_jtis[jti] = int(exp_ts)
+                loaded += 1
+        return loaded
+
     def revoke_jti(
         self,
         jti: str,
@@ -554,7 +580,7 @@ class AdminAuthService:
         expires_at: int | None = None,
         now: datetime | None = None,
     ) -> None:
-        """Add ``jti`` to the bounded in-memory revocation set until ``expires_at``."""
+        """Add ``jti`` to the revocation set until ``expires_at`` and persist if configured."""
         if not isinstance(jti, str) or not jti:
             raise ValueError("jti must be a non-empty string.")
         now_ts = int(self._current_utc(now).timestamp())
@@ -566,10 +592,12 @@ class AdminAuthService:
             if jti in self._revoked_jtis:
                 self._revoked_jtis[jti] = max(self._revoked_jtis[jti], exp_ts)
                 self._revoked_jtis.move_to_end(jti)
-                return
-            while len(self._revoked_jtis) >= self._max_revoked_jtis:
-                self._revoked_jtis.popitem(last=False)
-            self._revoked_jtis[jti] = exp_ts
+            else:
+                while len(self._revoked_jtis) >= self._max_revoked_jtis:
+                    self._revoked_jtis.popitem(last=False)
+                self._revoked_jtis[jti] = exp_ts
+        if self._on_revoke_jti is not None:
+            self._on_revoke_jti(jti, exp_ts)
 
     def is_revoked(self, jti: str, *, now: datetime | None = None) -> bool:
         """Return ``True`` if ``jti`` is currently present (and unexpired) in the revocation set."""

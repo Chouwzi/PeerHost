@@ -332,6 +332,7 @@ class WsControlClient:
         api_key: str = "",
         session_token: str | None = None,
         allow_insecure_http: bool = False,
+        trust_env_proxy: bool = False,
         role: WsPeerRole = "participant",
         epoch: int = 0,
         last_synced_rev: int = 0,
@@ -361,6 +362,7 @@ class WsControlClient:
         logger: logging.Logger | None = None,
     ) -> None:
         self._ws_url = build_ws_control_url(server_url, allow_insecure_http=allow_insecure_http)
+        self._trust_env_proxy = bool(trust_env_proxy)
         self._host_id = validate_safe_identifier(host_id.strip(), name="host_id")
         self._api_key = api_key.strip()
         self._session_token = session_token.strip() if session_token else None
@@ -427,6 +429,7 @@ class WsControlClient:
         self._connected = False
         self._session_authenticated = False
         self._last_session_authenticated = False
+        self._reauth_pending = False
         self._socket: WsSocketLike | None = None
         self._outbound: asyncio.Queue[str] = asyncio.Queue(maxsize=_OUTBOUND_QUEUE_MAX)
         self._callback_tasks: set[asyncio.Task[None]] = set()
@@ -544,8 +547,11 @@ class WsControlClient:
             self._is_host = role == "host"
         if clear_session_token:
             self._session_token = None
+            self._reauth_pending = False
         elif session_token is not None:
             self._session_token = session_token.strip() or None
+            if self._session_token is None:
+                self._reauth_pending = False
         if last_synced_rev is not None:
             if (
                 isinstance(last_synced_rev, bool)
@@ -640,10 +646,12 @@ class WsControlClient:
             return False
         if not self._connected or self._socket is None:
             return False
+        self._reauth_pending = True
         try:
             await self._socket.send(frame)
             return True
         except Exception as exc:
+            self._reauth_pending = False
             self._log.debug("[WS] Failed to send reauth frame: %s", type(exc).__name__)
             return False
 
@@ -955,6 +963,14 @@ class WsControlClient:
             return
 
         if msg_type == "reauth_ok":
+            if not self._reauth_pending or not self._session_token:
+                self._log.warning(
+                    "[WS] Ignoring unsolicited reauth_ok frame (reauth_pending=%s, has_token=%s).",
+                    self._reauth_pending,
+                    bool(self._session_token),
+                )
+                return
+            self._reauth_pending = False
             self._mark_session_authenticated()
             raw_epoch = payload.get("epoch")
             if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) and raw_epoch >= 0:
@@ -1112,9 +1128,18 @@ class WsControlClient:
     async def _default_connect(self, url: str) -> Any:
         import websockets.asyncio.client as ws_client
 
-        return ws_client.connect(
+        from peerhost.shared.protocol import API_KEY_HEADER
+
+        class _NoRedirectConnect(ws_client.connect):
+            def process_redirect(self, exc: Exception) -> Exception | str:
+                return exc
+
+        headers = {API_KEY_HEADER: self._api_key} if self._api_key else None
+        return _NoRedirectConnect(
             url,
             origin=None,
+            additional_headers=headers,
+            proxy=True if self._trust_env_proxy else None,
             open_timeout=5.0,
             ping_interval=None,
             ping_timeout=None,
@@ -1135,6 +1160,7 @@ class WsControlClient:
         self._socket = ws
         self._connected = True
         self._session_authenticated = False
+        self._reauth_pending = False
         try:
             await ws.send(self.build_auth_frame())
             await self.send_metrics()
@@ -1187,6 +1213,7 @@ class WsControlClient:
                 raise
         finally:
             self._session_authenticated = False
+            self._reauth_pending = False
             self._connected = False
             self._socket = None
 
@@ -1246,6 +1273,7 @@ class WsControlClient:
                         delay = min(self._reconnect_max_delay, delay * 2.0)
         finally:
             self._session_authenticated = False
+            self._reauth_pending = False
             if not watchdog.done():
                 watchdog.cancel()
             await asyncio.gather(watchdog, return_exceptions=True)
@@ -1278,6 +1306,7 @@ class WsControlClient:
                 runner.cancel()
             await asyncio.gather(runner, return_exceptions=True)
         await self._cancel_callback_tasks()
+        self._reauth_pending = False
         self._connected = False
         self._socket = None
 

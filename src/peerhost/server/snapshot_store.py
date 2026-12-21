@@ -30,7 +30,15 @@ import threading
 import time
 import zlib
 from collections import Counter, OrderedDict, deque
-from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator, Sequence
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Sequence,
+)
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -75,7 +83,6 @@ from peerhost.shared.files import (
     EMPTY_BLAKE3,
     blake3_bytes,
     open_sqlite_wal,
-    sha256_bytes,
     unlink_quietly,
     validate_blake3_hex,
     verify_blake3,
@@ -142,16 +149,25 @@ DEFAULT_MAX_STAGING_BLOB_BYTES: int = 4 * 1024 * 1024 * 1024  # 4 GiB active sta
 DEFAULT_ORPHAN_STAGING_GRACE_SECONDS: float = 600.0
 DEFAULT_MAX_CACHED_SNAPSHOT_CHUNKS: int = 25_000
 DEFAULT_PRESIGN_TTL_SECONDS: int = 300
-DEFAULT_RETAIN_SNAPSHOTS: int = 5
+DEFAULT_RETAIN_SNAPSHOTS: int = 30
+DEFAULT_MAX_PINNED_SNAPSHOTS: int = 32
+DEFAULT_EPOCH_PIN_TTL_SECONDS: float = 86_400.0
+DEFAULT_DAILY_ANCHOR_TTL_SECONDS: float = 7.0 * 86_400.0
 DEFAULT_SNAPSHOT_CACHE_SIZE: int = 4
 DEFAULT_CHECKPOINT_INTERVAL: int = 50
 DEFAULT_COLD_ARCHIVE_CHUNK_SIZE: int = 65_536
 DEFAULT_MAX_CONCURRENT_BLOB_BATCHES: int = 4
 DEFAULT_BLOB_BATCH_CHUNK_TIMEOUT_SECONDS: float = 30.0
+DEFAULT_BLOB_BATCH_ACQUIRE_TIMEOUT_SECONDS: float = 5.0
+DEFAULT_BLOB_BATCH_MAX_DURATION_SECONDS: float = 300.0
 DEFAULT_MAX_CONCURRENT_COLD_ARCHIVES: int = 3
 DEFAULT_MAX_CONCURRENT_MANIFEST_ZSTD: int = 4
 DEFAULT_COLD_ARCHIVE_IDLE_TIMEOUT_SECONDS: float = 30.0
 DEFAULT_COLD_ARCHIVE_MAX_DURATION_SECONDS: float = 600.0
+MAX_COMMIT_TOTAL_CHUNKS: int = 100_000
+_LEASE_CHECK_INTERVAL_SECONDS: float = 5.0
+_MAX_CONCURRENT_VERIFY_FIXED_4K: int = 4
+_VERIFY_FIXED_4K_BLOB_CACHE_MAX: int = 256
 
 _UNSET: Any = object()
 _VALID_SNAPSHOT_KINDS: frozenset[str] = frozenset({"commit", "rollback", "import", "admin"})
@@ -166,6 +182,7 @@ _SCHEMA_VERSION: str = "2"
 _MAX_LIST_LIMIT: int = 200
 _READER_COMPACT_THRESHOLD: int = 65_536
 _STREAM_IO_CHUNK_SIZE: int = 65_536
+_SQLITE_IN_CHUNK: int = 500
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _MCA_HEADER_UINT32_STRUCT = struct.Struct("!1024I")
 _MCA_CHUNK_PREFIX_STRUCT = struct.Struct("!IB")
@@ -298,7 +315,9 @@ _SCHEMA_SQL: tuple[str, ...] = (
         uploaded_bytes INTEGER NOT NULL DEFAULT 0 CHECK (uploaded_bytes >= 0),
         changed_files INTEGER NOT NULL DEFAULT 0 CHECK (changed_files >= 0),
         deleted_files INTEGER NOT NULL DEFAULT 0 CHECK (deleted_files >= 0),
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        pinned_until REAL,
+        pin_reason TEXT NOT NULL DEFAULT ''
     )
     """,
     _CREATE_SNAPSHOT_FILES_SQL,
@@ -349,6 +368,10 @@ class BlobTooLargeError(SnapshotStoreError):
 
 class BlobQuotaExceededError(SnapshotStoreError):
     """Raised when unreferenced orphan blobs would exceed ``max_orphan_blob_bytes`` (HTTP 507)."""
+
+
+class StorageBusyError(SnapshotStoreError):
+    """Raised when a storage concurrency semaphore cannot be acquired before timeout (HTTP 503)."""
 
 
 class SnapshotNotFoundError(SnapshotStoreError):
@@ -862,8 +885,12 @@ def _hash_file_b3_and_sha256(
     return b3.hexdigest(), sha.hexdigest()
 
 
+async def _next_async_chunk(iterator: AsyncIterator[bytes]) -> bytes:
+    return await iterator.__anext__()
+
+
 class _AsyncByteReader:
-    """Buffered streaming reader enforcing a hard total wire-byte ceiling and idle timeout."""
+    """Buffered streaming reader enforcing wire-byte cap, idle/total deadlines, and lease checks."""
 
     def __init__(
         self,
@@ -871,14 +898,44 @@ class _AsyncByteReader:
         *,
         max_wire_bytes: int,
         chunk_timeout_seconds: float | None = DEFAULT_BLOB_BATCH_CHUNK_TIMEOUT_SECONDS,
+        max_duration_seconds: float | None = None,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
+        lease_check_interval_seconds: float | None = None,
+        started_at: float | None = None,
     ) -> None:
+        now = time.monotonic() if started_at is None else started_at
         self._iter = chunks.__aiter__()
         self._max_wire_bytes = max_wire_bytes
         self._chunk_timeout_seconds = chunk_timeout_seconds
+        self._deadline: float | None = (
+            (now + max_duration_seconds) if max_duration_seconds is not None else None
+        )
+        self._lease_check = lease_check
+        eff_lease_interval = (
+            _LEASE_CHECK_INTERVAL_SECONDS
+            if lease_check_interval_seconds is None
+            else lease_check_interval_seconds
+        )
+        self._lease_check_interval = max(0.01, float(eff_lease_interval))
+        self._last_lease_check = now
         self._buf = bytearray()
         self._offset = 0
         self._eof = False
         self.wire_bytes_read = 0
+
+    def check_deadline(self) -> None:
+        """Raise ``TimeoutError`` if the total stream duration deadline has expired."""
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise TimeoutError("PHB1 upload stream exceeded maximum duration.")
+
+    async def maybe_check_lease(self, *, force: bool = False) -> None:
+        """Invoke ``lease_check`` when forced or after the check interval elapses."""
+        if self._lease_check is None:
+            return
+        now = time.monotonic()
+        if force or (now - self._last_lease_check) >= self._lease_check_interval:
+            await self._lease_check()
+            self._last_lease_check = time.monotonic()
 
     def _available(self) -> int:
         return len(self._buf) - self._offset
@@ -891,21 +948,100 @@ class _AsyncByteReader:
             del self._buf[: self._offset]
             self._offset = 0
 
-    async def _fill(self, target_bytes: int) -> None:
-        while not self._eof and self._available() < target_bytes:
+    async def _read_next_chunk(self) -> bytes:
+        self.check_deadline()
+        now = time.monotonic()
+        chunk_deadline = (
+            (now + self._chunk_timeout_seconds)
+            if self._chunk_timeout_seconds is not None
+            else None
+        )
+
+        if self._lease_check is None:
+            timeout: float | None = None
+            timeout_is_total = False
+            if self._deadline is not None:
+                rem_total = self._deadline - now
+                if rem_total <= 0:
+                    raise TimeoutError("PHB1 upload stream exceeded maximum duration.")
+                timeout = rem_total
+                timeout_is_total = True
+            if self._chunk_timeout_seconds is not None and (
+                timeout is None or self._chunk_timeout_seconds < timeout
+            ):
+                timeout = self._chunk_timeout_seconds
+                timeout_is_total = False
             try:
-                if self._chunk_timeout_seconds is not None:
-                    with anyio.fail_after(self._chunk_timeout_seconds):
-                        chunk = await self._iter.__anext__()
-                else:
-                    chunk = await self._iter.__anext__()
-            except StopAsyncIteration:
-                self._eof = True
-                break
+                if timeout is not None:
+                    with anyio.fail_after(timeout):
+                        return await self._iter.__anext__()
+                return await self._iter.__anext__()
             except TimeoutError as exc:
+                if timeout_is_total or (
+                    self._deadline is not None and time.monotonic() >= self._deadline
+                ):
+                    raise TimeoutError("PHB1 upload stream exceeded maximum duration.") from exc
                 raise BlobFormatError(
                     "PHB1 upload stream timed out waiting for chunk data."
                 ) from exc
+
+        chunk_task: asyncio.Task[bytes] = asyncio.create_task(_next_async_chunk(self._iter))
+        try:
+            while not chunk_task.done():
+                cur = time.monotonic()
+                wait_candidates: list[tuple[float, str]] = []
+                if self._deadline is not None:
+                    rem_total = self._deadline - cur
+                    if rem_total <= 0:
+                        raise TimeoutError("PHB1 upload stream exceeded maximum duration.")
+                    wait_candidates.append((rem_total, "total"))
+                if chunk_deadline is not None:
+                    rem_chunk = chunk_deadline - cur
+                    if rem_chunk <= 0:
+                        raise BlobFormatError(
+                            "PHB1 upload stream timed out waiting for chunk data."
+                        )
+                    wait_candidates.append((rem_chunk, "chunk"))
+                rem_lease = (self._last_lease_check + self._lease_check_interval) - cur
+                if rem_lease <= 0:
+                    await self._lease_check()
+                    self._last_lease_check = time.monotonic()
+                    continue
+                wait_candidates.append((rem_lease, "lease"))
+
+                wait_s, reason = min(wait_candidates, key=lambda item: item[0])
+                done, _ = await asyncio.wait({chunk_task}, timeout=wait_s)
+                if done:
+                    break
+                if reason == "lease":
+                    await self._lease_check()
+                    self._last_lease_check = time.monotonic()
+                elif reason == "total":
+                    raise TimeoutError("PHB1 upload stream exceeded maximum duration.")
+                else:
+                    raise BlobFormatError(
+                        "PHB1 upload stream timed out waiting for chunk data."
+                    )
+            return chunk_task.result()
+        except BaseException:
+            if not chunk_task.done():
+                chunk_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await chunk_task
+            else:
+                with contextlib.suppress(BaseException):
+                    chunk_task.exception()
+            raise
+
+    async def _fill(self, target_bytes: int) -> None:
+        while not self._eof and self._available() < target_bytes:
+            try:
+                chunk = await self._read_next_chunk()
+            except StopAsyncIteration:
+                self._eof = True
+                break
+            await self.maybe_check_lease()
+            self.check_deadline()
             if not chunk:
                 continue
             self.wire_bytes_read += len(chunk)
@@ -1063,6 +1199,7 @@ class SnapshotStore:
         max_batch_frames: int = DEFAULT_MAX_BATCH_FRAMES,
         max_orphan_blob_bytes: int = DEFAULT_MAX_ORPHAN_BLOB_BYTES,
         retain_snapshots: int = DEFAULT_RETAIN_SNAPSHOTS,
+        max_pinned_snapshots: int = DEFAULT_MAX_PINNED_SNAPSHOTS,
         snapshot_cache_size: int = DEFAULT_SNAPSHOT_CACHE_SIZE,
         checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL,
         max_file_assembly_bytes: int = DEFAULT_MAX_MCA_BYTES,
@@ -1106,6 +1243,9 @@ class SnapshotStore:
         )
         self._retain_snapshots = _validate_int_bound(
             retain_snapshots, name="retain_snapshots", minimum=1
+        )
+        self._max_pinned_snapshots = _validate_int_bound(
+            max_pinned_snapshots, name="max_pinned_snapshots", minimum=1
         )
         self._snapshot_cache_size = _validate_int_bound(
             snapshot_cache_size, name="snapshot_cache_size", minimum=0
@@ -1165,6 +1305,7 @@ class SnapshotStore:
         self._blob_batch_semaphore = asyncio.Semaphore(self._max_concurrent_blob_batches)
         self._cold_archive_semaphore = asyncio.Semaphore(self._max_concurrent_cold_archives)
         self._manifest_zstd_semaphore = asyncio.Semaphore(DEFAULT_MAX_CONCURRENT_MANIFEST_ZSTD)
+        self._verify_fixed_4k_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_VERIFY_FIXED_4K)
         self._inflight_orphan_bytes: int = 0
         self._conn: sqlite3.Connection | None = None
         self._commits_since_checkpoint: int = 0
@@ -1258,6 +1399,11 @@ class SnapshotStore:
     def retain_snapshots(self) -> int:
         """Maximum unpinned snapshot revisions retained automatically on commit."""
         return self._retain_snapshots
+
+    @property
+    def max_pinned_snapshots(self) -> int:
+        """Maximum durably pinned snapshot revisions retained concurrently."""
+        return self._max_pinned_snapshots
 
     @property
     def max_orphan_blob_bytes(self) -> int:
@@ -1588,6 +1734,14 @@ class SnapshotStore:
             conn.execute("BEGIN IMMEDIATE")
             for stmt in _SCHEMA_SQL:
                 conn.execute(stmt)
+            # F-05: Backward-compatible migration for existing snapshots.db files.
+            snap_cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(snapshots)").fetchall()
+            }
+            if "pinned_until" not in snap_cols:
+                conn.execute("ALTER TABLE snapshots ADD COLUMN pinned_until REAL")
+            if "pin_reason" not in snap_cols:
+                conn.execute("ALTER TABLE snapshots ADD COLUMN pin_reason TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
                 (_SCHEMA_VERSION,),
@@ -1818,9 +1972,58 @@ class SnapshotStore:
             return []
 
         def _probe() -> list[str]:
+            now_ts = time.time()
             with self._write_lock:
                 conn = self._ensure_open_locked()
                 existing = self._query_existing_blobs_locked(conn, ordered)
+                # F-09: Touch aging orphan timestamps on matched probes (at most once per orphan
+                # and only below max_orphan_blob_bytes) so slow in-flight uploads survive
+                # background Auto-GC without burning the one-time refresh slot on fresh blobs or
+                # allowing infinite orphan TTL extension.
+                orphan_hits = [h for h, (_sz, rc) in existing.items() if rc == 0]
+                if orphan_hits:
+                    aging_cutoff = now_ts - 1.0
+                    aging_orphans: list[str] = []
+                    for i in range(0, len(orphan_hits), _SQLITE_IN_CHUNK):
+                        chunk = orphan_hits[i : i + _SQLITE_IN_CHUNK]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT hash FROM blobs "  # noqa: S608  # nosec B608
+                            f"WHERE ref_count = 0 AND created_at <= ? AND hash IN ({placeholders})",
+                            [aging_cutoff, *chunk],
+                        ).fetchall()
+                        aging_orphans.extend(str(r["hash"]) for r in rows)
+                    if aging_orphans:
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            current_orphan, current_stale = self._query_orphan_bytes_locked(
+                                conn, now_ts
+                            )
+                            if (
+                                current_orphan <= self._max_orphan_blob_bytes
+                                and current_stale < self._max_orphan_blob_bytes
+                            ):
+                                refreshed: list[str] = []
+                                for h in aging_orphans:
+                                    cur = conn.execute(
+                                        "INSERT OR IGNORE INTO orphan_refreshes (hash) VALUES (?)",
+                                        (h,),
+                                    )
+                                    if cur.rowcount == 1:
+                                        refreshed.append(h)
+                                for i in range(0, len(refreshed), _SQLITE_IN_CHUNK):
+                                    chunk = refreshed[i : i + _SQLITE_IN_CHUNK]
+                                    placeholders = ",".join("?" for _ in chunk)
+                                    conn.execute(
+                                        f"UPDATE blobs SET created_at = ? "  # noqa: S608  # nosec B608
+                                        f"WHERE ref_count = 0 AND hash IN ({placeholders})",
+                                        [now_ts, *chunk],
+                                    )
+                            conn.execute("COMMIT")
+                        except BaseException:
+                            with contextlib.suppress(sqlite3.Error):
+                                conn.execute("ROLLBACK")
+                            raise
                 return [item for item in ordered if item not in existing]
 
         return await anyio.to_thread.run_sync(_probe)
@@ -1833,6 +2036,10 @@ class SnapshotStore:
         max_wire_bytes: int | None = None,
         max_raw_bytes: int | None = None,
         max_frames: int | None = None,
+        bypass_semaphore: bool = False,
+        acquire_timeout_seconds: float | None = DEFAULT_BLOB_BATCH_ACQUIRE_TIMEOUT_SECONDS,
+        max_duration_seconds: float | None = DEFAULT_BLOB_BATCH_MAX_DURATION_SECONDS,
+        lease_check: Callable[[], Awaitable[None]] | None = None,
     ) -> BlobBatchUploadResponse:
         """Ingest a ``PHB1`` binary batch atomically with decompression & hash guards.
 
@@ -1858,13 +2065,39 @@ class SnapshotStore:
             if max_frames is None
             else _validate_int_bound(max_frames, name="max_frames", minimum=1)
         )
+        eff_acquire_timeout = _validate_optional_positive_timeout(
+            acquire_timeout_seconds, name="acquire_timeout_seconds"
+        )
+        eff_max_duration = _validate_optional_positive_timeout(
+            max_duration_seconds, name="max_duration_seconds"
+        )
 
-        async with self._blob_batch_semaphore:
+        acquired_sem = False
+        if not bypass_semaphore:
+            if eff_acquire_timeout is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._blob_batch_semaphore.acquire(),
+                        timeout=eff_acquire_timeout,
+                    )
+                except TimeoutError as exc:
+                    raise StorageBusyError(
+                        "Too many concurrent blob batch uploads in progress; please retry."
+                    ) from exc
+            else:
+                await self._blob_batch_semaphore.acquire()
+            acquired_sem = True
+
+        try:
+            started_at = time.monotonic()
             await self.open()
             reader = _AsyncByteReader(
                 chunks,
                 max_wire_bytes=eff_wire,
                 chunk_timeout_seconds=self._blob_batch_chunk_timeout_seconds,
+                max_duration_seconds=eff_max_duration,
+                lease_check=lease_check,
+                started_at=started_at,
             )
             staged: dict[str, _StagedBlob] = {}
             staged_tmp_paths: list[Path] = []
@@ -1907,6 +2140,9 @@ class SnapshotStore:
                     raise BlobFormatError(str(exc)) from exc
 
                 while True:
+                    reader.check_deadline()
+                    if frame_count > 0:
+                        await reader.maybe_check_lease()
                     frame_hdr = await reader.read_exact(
                         _FRAME_HEADER_STRUCT.size, allow_eof_at_start=True
                     )
@@ -1933,6 +2169,7 @@ class SnapshotStore:
                     wire_payload = await reader.read_exact(wire_len, allow_eof_at_start=False)
                     if wire_payload is None:
                         raise BlobFormatError("Truncated PHB1 frame payload.")
+                    reader.check_deadline()
 
                     remaining_raw = eff_raw - total_raw_bytes
                     already_staged = expected_hex in staged
@@ -2322,6 +2559,9 @@ class SnapshotStore:
                                     pb_cleanup.delete_pack(pid)
 
                         await anyio.to_thread.run_sync(_cleanup_packs)
+        finally:
+            if acquired_sem:
+                self._blob_batch_semaphore.release()
 
     def _get_blob_location_locked(
         self,
@@ -2407,51 +2647,69 @@ class SnapshotStore:
                 raise BlobHashMismatchError(str(exc)) from exc
             raise BlobFormatError(str(exc)) from exc
 
-    def _read_blob_bytes_sync(self, blob_hash: str) -> bytes:
-        """Read and verify a loose or packed blob (called in worker thread).
-
-        Retries up to 2 times when ``PackNotFoundError`` occurs because concurrent
-        ``LocalPackBackend`` compaction relocated the blob to a new pack and unlinked
-        the superseded pack between SQLite lookup and ``read_range()``.
-        """
-        validated, target = self._resolve_blob_path(blob_hash)
-        if validated == EMPTY_BLAKE3:
-            return b""
-
-        max_relocation_retries = 2
-        prev_failed_pack_id: str | None = None
-        for attempt in range(max_relocation_retries + 1):
-            packed_loc: BlobLocation | None = None
-            row_found = False
+    def _lookup_packed_blob_location(
+        self,
+        validated: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[bool, BlobLocation | None]:
+        """Look up ``validated`` in ``blobs`` returning ``(row_found, packed_loc_or_none)``."""
+        if conn is not None:
+            row = conn.execute(
+                "SELECT hash, size_bytes, codec, raw_size, "
+                "pack_id, pack_offset, pack_wire_len, pack_flags "
+                "FROM blobs WHERE hash = ?",
+                (validated,),
+            ).fetchone()
+        else:
             with self._write_lock:
-                conn = self._ensure_open_locked()
-                row = conn.execute(
+                open_conn = self._ensure_open_locked()
+                row = open_conn.execute(
                     "SELECT hash, size_bytes, codec, raw_size, "
                     "pack_id, pack_offset, pack_wire_len, pack_flags "
                     "FROM blobs WHERE hash = ?",
                     (validated,),
                 ).fetchone()
-                if row is not None:
-                    row_found = True
-                    if row["pack_id"] is not None:
-                        packed_loc = BlobLocation(
-                            blob_hash=str(row["hash"]),
-                            size_bytes=int(row["size_bytes"]),
-                            codec=int(row["codec"]),
-                            raw_size=int(row["raw_size"]),
-                            pack_id=str(row["pack_id"]),
-                            pack_offset=(
-                                int(row["pack_offset"]) if row["pack_offset"] is not None else None
-                            ),
-                            pack_wire_len=(
-                                int(row["pack_wire_len"])
-                                if row["pack_wire_len"] is not None
-                                else None
-                            ),
-                            pack_flags=(
-                                int(row["pack_flags"]) if row["pack_flags"] is not None else None
-                            ),
-                        )
+        if row is None:
+            return False, None
+        if row["pack_id"] is None:
+            return True, None
+        return True, BlobLocation(
+            blob_hash=str(row["hash"]),
+            size_bytes=int(row["size_bytes"]),
+            codec=int(row["codec"]),
+            raw_size=int(row["raw_size"]),
+            pack_id=str(row["pack_id"]),
+            pack_offset=(
+                int(row["pack_offset"]) if row["pack_offset"] is not None else None
+            ),
+            pack_wire_len=(
+                int(row["pack_wire_len"]) if row["pack_wire_len"] is not None else None
+            ),
+            pack_flags=int(row["pack_flags"]) if row["pack_flags"] is not None else None,
+        )
+
+    def _read_blob_bytes_sync(
+        self,
+        blob_hash: str,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> bytes:
+        """Read and verify a loose or packed blob (called in worker thread).
+
+        Retries up to 2 times when ``PackNotFoundError`` occurs because concurrent
+        ``LocalPackBackend`` compaction relocated the blob to a new pack and unlinked
+        the superseded pack between SQLite lookup and ``read_range()``. When ``conn``
+        is supplied, the caller already holds ``_write_lock``.
+        """
+        validated, target = self._resolve_blob_path(blob_hash)
+        if validated == EMPTY_BLAKE3:
+            return b""
+
+        max_relocation_retries = 0 if conn is not None else 2
+        prev_failed_pack_id: str | None = None
+        for attempt in range(max_relocation_retries + 1):
+            row_found, packed_loc = self._lookup_packed_blob_location(validated, conn=conn)
 
             if prev_failed_pack_id is not None and (
                 not row_found
@@ -2595,6 +2853,179 @@ class SnapshotStore:
 
         return await anyio.to_thread.run_sync(_presign)
 
+    def read_blob_bytes_bounded_sync(self, blob_hash: str, *, max_bytes: int) -> bytes:
+        """Read a loose or packed CAS blob via ``O_NOFOLLOW`` capped at ``max_bytes``."""
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative.")
+        validated, target = self._resolve_blob_path(blob_hash)
+        if validated == EMPTY_BLAKE3:
+            return b""
+        cap = min(self._max_blob_bytes, max_bytes)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise InvalidBlobHashError(f"Symlinked blob shard rejected: {validated}.") from exc
+            if exc.errno == errno.ENOENT and (self._conn is not None or self._db_path.exists()):
+                max_relocation_retries = 2
+                prev_failed_pack_id: str | None = None
+                for attempt in range(max_relocation_retries + 1):
+                    row_found, packed_loc = self._lookup_packed_blob_location(validated)
+                    if prev_failed_pack_id is not None and (
+                        not row_found
+                        or (packed_loc is not None and packed_loc.pack_id == prev_failed_pack_id)
+                    ):
+                        raise BlobNotFoundError(
+                            f"Pack '{prev_failed_pack_id}' missing for blob {validated}."
+                        ) from exc
+                    if packed_loc is None:
+                        break
+                    if packed_loc.size_bytes > cap:
+                        raise BlobTooLargeError(
+                            f"Blob {validated} ({packed_loc.size_bytes} bytes) exceeds "
+                            f"audit read cap ({cap} bytes)."
+                        ) from exc
+                    try:
+                        data = self._read_packed_blob_sync(packed_loc)
+                    except BlobNotFoundError as pack_exc:
+                        if (
+                            isinstance(pack_exc.__cause__, PackNotFoundError)
+                            and attempt < max_relocation_retries
+                        ):
+                            prev_failed_pack_id = packed_loc.pack_id
+                            continue
+                        raise
+                    if len(data) > cap:
+                        raise BlobTooLargeError(
+                            f"Blob {validated} exceeds audit read cap ({cap} bytes)."
+                        ) from exc
+                    return data
+            raise BlobNotFoundError(f"Blob not found: {validated}.") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BlobNotFoundError(f"Blob is not a regular file: {validated}.")
+            if st.st_size > cap:
+                raise BlobTooLargeError(
+                    f"Blob {validated} ({st.st_size} bytes) exceeds audit read cap ({cap} bytes)."
+                )
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                data = handle.read(cap + 1)
+                if len(data) > cap:
+                    raise BlobTooLargeError(
+                        f"Blob {validated} exceeds audit read cap ({cap} bytes)."
+                    )
+                return data
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def read_blob_slice_sync(self, blob_hash: str, *, offset: int, length: int) -> bytes:
+        """Read a bounded byte slice ``[offset, offset + length)`` from a loose or packed blob."""
+        if offset < 0 or length < 0:
+            raise ValueError("offset and length must be non-negative.")
+        if length == 0:
+            return b""
+        validated, target = self._resolve_blob_path(blob_hash)
+        if validated == EMPTY_BLAKE3:
+            raise BlobFormatError("Slice read extends past empty blob.")
+        if length > self._max_blob_bytes:
+            raise BlobTooLargeError(f"Slice length ({length}) exceeds maximum blob size.")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(target, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise InvalidBlobHashError(f"Symlinked blob shard rejected: {validated}.") from exc
+            if exc.errno == errno.ENOENT and (self._conn is not None or self._db_path.exists()):
+                max_relocation_retries = 2
+                prev_failed_pack_id: str | None = None
+                for attempt in range(max_relocation_retries + 1):
+                    row_found, packed_loc = self._lookup_packed_blob_location(validated)
+                    if prev_failed_pack_id is not None and (
+                        not row_found
+                        or (packed_loc is not None and packed_loc.pack_id == prev_failed_pack_id)
+                    ):
+                        raise BlobNotFoundError(
+                            f"Pack '{prev_failed_pack_id}' missing for blob {validated}."
+                        ) from exc
+                    if packed_loc is None:
+                        break
+                    if packed_loc.size_bytes > self._max_blob_bytes:
+                        raise BlobTooLargeError(
+                            f"Blob {validated} exceeds maximum allowed size."
+                        ) from exc
+                    if offset + length > packed_loc.size_bytes:
+                        raise BlobFormatError(
+                            f"Slice [{offset}:{offset + length}] extends past blob size "
+                            f"({packed_loc.size_bytes})."
+                        ) from exc
+                    try:
+                        if (
+                            self._pack_backend is not None
+                            and packed_loc.pack_id is not None
+                            and packed_loc.pack_offset is not None
+                            and packed_loc.pack_flags == BLOB_FLAG_RAW
+                            and packed_loc.pack_wire_len == packed_loc.size_bytes
+                        ):
+                            try:
+                                slice_data = self._pack_backend.read_range(
+                                    packed_loc.pack_id,
+                                    packed_loc.pack_offset + offset,
+                                    length,
+                                )
+                            except PackNotFoundError as pack_nf:
+                                raise BlobNotFoundError(
+                                    f"Pack '{packed_loc.pack_id}' missing for blob {validated}."
+                                ) from pack_nf
+                            except PackFormatError as pack_fmt:
+                                raise BlobFormatError(str(pack_fmt)) from pack_fmt
+                            except PackBackendError as pack_err:
+                                raise SnapshotStoreError(str(pack_err)) from pack_err
+                            if len(slice_data) != length:
+                                raise BlobFormatError(
+                                    f"Short read on blob {validated}: "
+                                    f"expected {length}, got {len(slice_data)}."
+                                ) from exc
+                            return slice_data
+                        full_data = self._read_packed_blob_sync(packed_loc)
+                        return full_data[offset : offset + length]
+                    except BlobNotFoundError as pack_exc:
+                        if (
+                            isinstance(pack_exc.__cause__, PackNotFoundError)
+                            and attempt < max_relocation_retries
+                        ):
+                            prev_failed_pack_id = packed_loc.pack_id
+                            continue
+                        raise
+            raise BlobNotFoundError(f"Blob not found: {validated}.") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise BlobNotFoundError(f"Blob is not a regular file: {validated}.")
+            if st.st_size > self._max_blob_bytes:
+                raise BlobTooLargeError(f"Blob {validated} exceeds maximum allowed size.")
+            if offset + length > st.st_size:
+                raise BlobFormatError(
+                    f"Slice [{offset}:{offset + length}] extends past blob size ({st.st_size})."
+                )
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                handle.seek(offset)
+                data = handle.read(length)
+                if len(data) != length:
+                    raise BlobFormatError(
+                        f"Short read on blob {validated}: expected {length}, got {len(data)}."
+                    )
+                return data
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
     async def get_blob_path(self, blob_hash: str) -> Path:
         """Validate ``blob_hash`` and return the resolved path to its immutable shard file."""
 
@@ -2687,25 +3118,23 @@ class SnapshotStore:
             raise BlobTooLargeError("PHB1 fetch response exceeds max_response_bytes.")
 
         # Pre-verify presence and size bounds before emitting byte 0.
-        def _verify_present_and_bounds() -> tuple[int, int]:
+        def _verify_present_and_bounds() -> int:
             with self._write_lock:
                 conn = self._ensure_open_locked()
                 existing = self._query_existing_blobs_locked(conn, ordered)
                 missing = [h for h in ordered if h not in existing]
                 if missing:
                     raise BlobNotFoundError(f"Blob not found: {missing[0]}.")
-                min_wire = len(header)
                 max_wire = len(header)
                 for h in ordered:
                     sz = existing[h][0]
                     if sz > self._max_blob_bytes:
                         raise BlobTooLargeError(f"Blob {h} exceeds maximum allowed size.")
                     max_wire += _FRAME_HEADER_STRUCT.size + sz
-                    min_wire += _FRAME_HEADER_STRUCT.size + (0 if h in zstd_set else sz)
-                return min_wire, max_wire
+                return max_wire
 
-        min_wire, max_wire = await anyio.to_thread.run_sync(_verify_present_and_bounds)
-        if min_wire > eff_cap:
+        max_wire = await anyio.to_thread.run_sync(_verify_present_and_bounds)
+        if max_wire > eff_cap:
             raise BlobTooLargeError(
                 f"PHB1 fetch response exceeds maximum allowed size ({eff_cap} bytes)."
             )
@@ -2734,25 +3163,7 @@ class SnapshotStore:
             except Phb1FormatError as exc:
                 raise BlobFormatError(str(exc)) from exc
 
-        # When uncompressed total exceeds eff_cap (possible only with zstd_hashes),
-        # pre-encode frames up to eff_cap BEFORE yielding the PHB1 header so an
-        # oversized response still fails cleanly before byte 0.
-        if max_wire > eff_cap:
-            prebuilt: list[bytes] = []
-            emitted = len(header)
-            for digest in ordered:
-                frame = await anyio.to_thread.run_sync(_build_frame, digest, digest in zstd_set)
-                emitted += len(frame)
-                if emitted > eff_cap:
-                    raise BlobTooLargeError(
-                        f"PHB1 fetch response exceeds maximum allowed size ({eff_cap} bytes)."
-                    )
-                prebuilt.append(frame)
-            yield header
-            for frame in prebuilt:
-                yield frame
-            return
-
+        # F-08: Always stream one frame at a time (never buffer up to 64 MiB in RAM).
         yield header
         emitted = len(header)
         for digest in ordered:
@@ -3386,9 +3797,159 @@ class SnapshotStore:
             for rev in revs:
                 self._snapshot_cache.pop(rev, None)
 
+    def _enforce_max_pinned_snapshots_locked(
+        self,
+        conn: sqlite3.Connection,
+        now_ts: float,
+        *,
+        protect_rev: int | None = None,
+        allow_evict_admin: bool = True,
+    ) -> int:
+        """Evict oldest non-HEAD durable pins when active pins exceed ``max_pinned_snapshots``."""
+        active_rows = conn.execute(
+            "SELECT rev, pin_reason FROM snapshots "
+            "WHERE pinned_until IS NOT NULL AND pinned_until > ? "
+            "ORDER BY rev ASC",
+            (float(now_ts),),
+        ).fetchall()
+        excess = len(active_rows) - self._max_pinned_snapshots
+        if excess <= 0:
+            return 0
+        head_rev = self._head_rev_locked(conn)
+        candidates = [
+            (int(row["rev"]), str(row["pin_reason"] or ""))
+            for row in active_rows
+            if allow_evict_admin or str(row["pin_reason"] or "") != "admin"
+        ]
+        ordered_candidates = sorted(
+            candidates,
+            key=lambda item: (
+                1 if item[1] == "admin" else 0,
+                1 if (protect_rev is not None and item[0] == protect_rev) else 0,
+                1 if item[0] == head_rev else 0,
+                item[0],
+            ),
+        )
+        evict_revs = [rev for rev, _reason in ordered_candidates[:excess]]
+        if evict_revs:
+            conn.executemany(
+                "UPDATE snapshots SET pinned_until = NULL, pin_reason = '' WHERE rev = ?",
+                [(rev,) for rev in evict_revs],
+            )
+        return len(evict_revs)
+
+    def _pin_snapshot_durable_locked(
+        self,
+        conn: sqlite3.Connection,
+        rev: int,
+        *,
+        pinned_until: float,
+        reason: str,
+        now_ts: float | None = None,
+    ) -> bool:
+        cur_now = time.time() if now_ts is None else float(now_ts)
+        existing = conn.execute(
+            "SELECT pinned_until, pin_reason FROM snapshots WHERE rev = ?",
+            (rev,),
+        ).fetchone()
+        if existing is None:
+            return False
+        raw_existing_until = existing["pinned_until"]
+        existing_reason = str(existing["pin_reason"] or "")
+        is_already_active = raw_existing_until is not None and float(raw_existing_until) > cur_now
+        clean_reason = reason[:64]
+        if clean_reason == "epoch_boundary" and is_already_active:
+            return False
+
+        # Host-triggered automatic pins must NEVER evict active administrator pins.
+        if clean_reason != "admin" and not is_already_active:
+            admin_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM snapshots "
+                "WHERE pinned_until IS NOT NULL AND pinned_until > ? "
+                "  AND pin_reason = 'admin'",
+                (cur_now,),
+            ).fetchone()
+            active_admin_count = int(admin_row["cnt"]) if admin_row is not None else 0
+            if active_admin_count >= self._max_pinned_snapshots:
+                return False
+
+        if (
+            clean_reason == "admin"
+            or not is_already_active
+            or existing_reason in ("", "daily_anchor", "epoch_boundary")
+        ):
+            new_reason = clean_reason
+        else:
+            new_reason = existing_reason
+
+        new_until = (
+            max(float(raw_existing_until), float(pinned_until))
+            if is_already_active and raw_existing_until is not None
+            else float(pinned_until)
+        )
+        cur = conn.execute(
+            "UPDATE snapshots SET pinned_until = ?, pin_reason = ? WHERE rev = ?",
+            (new_until, new_reason, rev),
+        )
+        if cur.rowcount > 0:
+            self._enforce_max_pinned_snapshots_locked(
+                conn,
+                cur_now,
+                protect_rev=rev,
+                allow_evict_admin=(clean_reason == "admin"),
+            )
+            return True
+        return False
+
+    def pin_snapshot_durable_sync(
+        self,
+        rev: int,
+        *,
+        ttl_seconds: float,
+        reason: str = "admin",
+    ) -> bool:
+        """Durably pin ``rev`` in SQLite for ``ttl_seconds`` so retention pruning keeps it."""
+        _validate_int_bound(rev, name="rev", minimum=1)
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive.")
+        now_ts = time.time()
+        pinned_until = now_ts + float(ttl_seconds)
+        with self._write_lock:
+            conn = self._ensure_open_locked()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                updated = self._pin_snapshot_durable_locked(
+                    conn,
+                    rev,
+                    pinned_until=pinned_until,
+                    reason=reason,
+                    now_ts=now_ts,
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+        return updated
+
+    async def pin_snapshot_durable(
+        self,
+        rev: int,
+        *,
+        ttl_seconds: float,
+        reason: str = "admin",
+    ) -> bool:
+        """Async wrapper around :meth:`pin_snapshot_durable_sync`."""
+        return await anyio.to_thread.run_sync(
+            lambda: self.pin_snapshot_durable_sync(rev, ttl_seconds=ttl_seconds, reason=reason)
+        )
+
     def _prune_excess_snapshots_locked(self, conn: sqlite3.Connection, now_ts: float) -> list[int]:
         """Prune oldest unpinned snapshots exceeding ``retain_snapshots`` and adjust ref_counts."""
-        rows = conn.execute("SELECT rev FROM snapshots ORDER BY rev DESC").fetchall()
+        self._enforce_max_pinned_snapshots_locked(conn, now_ts)
+        rows = conn.execute(
+            "SELECT rev, pinned_until FROM snapshots ORDER BY rev DESC"
+        ).fetchall()
         if len(rows) <= self._retain_snapshots:
             return []
 
@@ -3400,7 +3961,11 @@ class SnapshotStore:
         pruned: list[int] = []
         for row in rows[self._retain_snapshots :]:
             candidate_rev = int(row["rev"])
-            if candidate_rev in keep_revs or candidate_rev in pinned:
+            raw_pinned_until = row["pinned_until"]
+            is_durably_pinned = (
+                raw_pinned_until is not None and float(raw_pinned_until) > now_ts
+            )
+            if candidate_rev in keep_revs or candidate_rev in pinned or is_durably_pinned:
                 continue
             ref_deltas: Counter[str] = Counter()
             # Legacy v1 rows (version_id IS NULL) own their blob refs directly.
@@ -3471,6 +4036,150 @@ class SnapshotStore:
             pruned.append(candidate_rev)
         return pruned
 
+    @staticmethod
+    def _fixed_4k_fingerprint(
+        spec: SnapshotFileSpec,
+    ) -> tuple[str, int, str, tuple[tuple[int, int, str], ...]]:
+        """Return an immutable verification key for a normalized ``fixed_4k``/``fixed_64k`` spec."""
+        return (
+            spec.path,
+            spec.size_bytes,
+            spec.blake3_hex,
+            tuple((c.slot_idx, c.payload_size, c.blob_hash) for c in spec.chunks),
+        )
+
+    @staticmethod
+    def _validate_commit_total_chunks(files: Sequence[SnapshotFileSpec]) -> None:
+        total_chunks = 0
+        for spec in files:
+            total_chunks += len(spec.chunks)
+            if total_chunks > MAX_COMMIT_TOTAL_CHUNKS:
+                raise SnapshotValidationError(
+                    f"Snapshot commit total chunk descriptors ({total_chunks}) exceeds "
+                    f"maximum allowed ({MAX_COMMIT_TOTAL_CHUNKS})."
+                )
+
+    def _verify_fixed_4k_spec_sync(
+        self,
+        spec: SnapshotFileSpec,
+        *,
+        blob_cache: OrderedDict[str, bytes] | None = None,
+        missing_cache: set[str] | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        """Stream-verify that concatenated ``fixed_4k``/``fixed_64k`` blobs match ``blake3_hex``."""
+        try:
+            import blake3
+        except ImportError as exc:  # pragma: no cover - required server dependency
+            raise RuntimeError("The 'blake3' package is required for BLAKE3 hashing.") from exc
+
+        local_cache: OrderedDict[str, bytes] = (
+            blob_cache if blob_cache is not None else OrderedDict()
+        )
+        local_missing: set[str] = missing_cache if missing_cache is not None else set()
+        max_cache_bytes = _VERIFY_FIXED_4K_BLOB_CACHE_MAX * FIXED_BLOCK_BYTES  # 1 MiB
+        cached_bytes = sum(len(v) for v in local_cache.values())
+
+        hasher = blake3.blake3()
+        missing: set[str] = set()
+        total_bytes = 0
+        for chunk in spec.chunks:
+            digest = chunk.blob_hash
+            if digest in local_missing:
+                missing.add(digest)
+                continue
+            cached = local_cache.get(digest)
+            if cached is not None:
+                local_cache.move_to_end(digest)
+                chunk_bytes = cached
+            else:
+                try:
+                    chunk_bytes = (
+                        self._read_blob_bytes_sync(digest)
+                        if conn is None
+                        else self._read_blob_bytes_sync(digest, conn=conn)
+                    )
+                except BlobNotFoundError:
+                    local_missing.add(digest)
+                    missing.add(digest)
+                    continue
+                if len(chunk_bytes) <= FIXED_64K_BLOCK_BYTES:
+                    local_cache[digest] = chunk_bytes
+                    cached_bytes += len(chunk_bytes)
+                    local_cache.move_to_end(digest)
+                    while len(local_cache) > _VERIFY_FIXED_4K_BLOB_CACHE_MAX or (
+                        cached_bytes > max_cache_bytes and len(local_cache) > 1
+                    ):
+                        _, evicted = local_cache.popitem(last=False)
+                        cached_bytes -= len(evicted)
+
+            if len(chunk_bytes) != chunk.payload_size:
+                raise SnapshotValidationError(
+                    f"{spec.mode} file {spec.path!r} block {chunk.slot_idx} blob "
+                    f"{digest} size mismatch: declared {chunk.payload_size}, "
+                    f"stored {len(chunk_bytes)}."
+                )
+            total_bytes += len(chunk_bytes)
+            if not missing:
+                hasher.update(chunk_bytes)
+
+        if missing:
+            raise MissingBlobsError(sorted(missing))
+        if total_bytes != spec.size_bytes:
+            raise SnapshotValidationError(
+                f"{spec.mode} file {spec.path!r} assembled byte count ({total_bytes}) "
+                f"!= size_bytes ({spec.size_bytes})."
+            )
+        actual_hex = hasher.hexdigest()
+        if not verify_blake3(actual_hex, spec.blake3_hex):
+            raise SnapshotValidationError(
+                f"{spec.mode} file {spec.path!r} blake3_hex mismatch: "
+                f"declared {spec.blake3_hex}, computed {actual_hex}."
+            )
+
+    async def verify_fixed_4k_specs(
+        self,
+        files: Sequence[SnapshotFileSpec],
+        *,
+        bypass_host_policy: bool = False,
+    ) -> frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]:
+        """Pre-verify ``fixed_4k``/``fixed_64k`` whole-file BLAKE3 outside ``_write_lock`` (F-07).
+
+        Must be called BEFORE acquiring ``.session.lock`` / ``_write_lock`` so streaming
+        disk reads never stall concurrent Host heartbeats or leases.
+        """
+        self._validate_commit_total_chunks(files)
+        fixed_raw = [spec for spec in files if spec.mode in ("fixed_4k", "fixed_64k")]
+        if not fixed_raw:
+            return frozenset()
+        await self.open()
+
+        def _verify_all() -> frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]:
+            verified: set[tuple[str, int, str, tuple[tuple[int, int, str], ...]]] = set()
+            all_missing: set[str] = set()
+            blob_cache: OrderedDict[str, bytes] = OrderedDict()
+            missing_cache: set[str] = set()
+            for raw_spec in fixed_raw:
+                norm_spec = self._validate_and_normalize_file_spec(
+                    raw_spec, bypass_host_policy=bypass_host_policy
+                )
+                try:
+                    self._verify_fixed_4k_spec_sync(
+                        norm_spec,
+                        blob_cache=blob_cache,
+                        missing_cache=missing_cache,
+                    )
+                except MissingBlobsError as exc:
+                    all_missing.update(exc.missing)
+                    continue
+                verified.add(self._fixed_4k_fingerprint(norm_spec))
+            if all_missing:
+                raise MissingBlobsError(sorted(all_missing))
+            return frozenset(verified)
+
+        async with self._verify_fixed_4k_semaphore:
+            return await anyio.to_thread.run_sync(_verify_all)
+
     def _prepare_commit_inputs(
         self,
         *,
@@ -3497,6 +4206,7 @@ class SnapshotStore:
             raise SnapshotValidationError("host_id must be a non-empty string.")
         if len(note) > 512:
             raise SnapshotValidationError("note must be at most 512 characters.")
+        self._validate_commit_total_chunks(files)
 
         prepared_files: list[_PreparedFileEntry] = []
         seen_file_folded: set[str] = set()
@@ -3590,6 +4300,8 @@ class SnapshotStore:
         prepared: _PreparedCommitInputs,
         *,
         include_files: bool = True,
+        verified_fixed_4k: frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]
+        | None = None,
     ) -> SnapshotDetailResponse:
         """Phase-2 atomic SQLite commit in ``O(dirty_files)`` with monotonic epoch check."""
         pruned_revs: list[int] = []
@@ -3622,6 +4334,23 @@ class SnapshotStore:
                             raise SnapshotValidationError(
                                 f"Blob {digest} size mismatch: descriptor says {expected_size}, "
                                 f"stored blob is {actual_size} bytes."
+                            )
+
+                # F-07 defense-in-depth: ensure every fixed_4k / fixed_64k whole-file BLAKE3
+                # digest was verified (either pre-lock via verify_fixed_4k_specs or here for
+                # direct callers, passing conn so _write_lock is never re-acquired).
+                fallback_blob_cache: OrderedDict[str, bytes] = OrderedDict()
+                fallback_missing_cache: set[str] = set()
+                for entry in prepared.files:
+                    spec = entry.spec
+                    if spec.mode in ("fixed_4k", "fixed_64k"):
+                        fp = self._fixed_4k_fingerprint(spec)
+                        if verified_fixed_4k is None or fp not in verified_fixed_4k:
+                            self._verify_fixed_4k_spec_sync(
+                                spec,
+                                blob_cache=fallback_blob_cache,
+                                missing_cache=fallback_missing_cache,
+                                conn=conn,
                             )
 
                 # Load lightweight parent path/size/version map (zero chunk decoding!).
@@ -3688,6 +4417,14 @@ class SnapshotStore:
                         f"max_world_bytes quota ({self._max_world_bytes} bytes)."
                     )
 
+                prev_meta = (
+                    conn.execute(
+                        "SELECT host_id, host_epoch, tree_digest FROM snapshots WHERE rev = ?",
+                        (head,),
+                    ).fetchone()
+                    if head > 0
+                    else None
+                )
                 new_rev = head + 1
                 created_at = _utc_now_iso()
                 conn.execute(
@@ -3713,7 +4450,6 @@ class SnapshotStore:
                         created_at,
                     ),
                 )
-
                 # Copy unchanged schema-v2 rows in SQL without touching chunks_zstd or blobs!
                 if head > 0:
                     conn.execute(
@@ -3852,7 +4588,42 @@ class SnapshotStore:
                     result_files = []
                 detail = SnapshotDetailResponse(summary=summary, files=result_files)
 
-                pruned_revs = self._prune_excess_snapshots_locked(conn, time.time())
+                now_ts = time.time()
+                # F-05: Epoch-boundary auto-pinning (24h TTL), deduplicated on tree_digest change.
+                if prev_meta is not None:
+                    prev_host_id = str(prev_meta["host_id"])
+                    prev_epoch = int(prev_meta["host_epoch"])
+                    prev_digest = str(prev_meta["tree_digest"])
+                    if (
+                        (
+                            prev_host_id != detail.summary.host_id
+                            or prev_epoch != prepared.host_epoch
+                        )
+                        and detail.summary.tree_digest != prev_digest
+                    ):
+                        self._pin_snapshot_durable_locked(
+                            conn,
+                            head,
+                            pinned_until=now_ts + DEFAULT_EPOCH_PIN_TTL_SECONDS,
+                            reason="epoch_boundary",
+                            now_ts=now_ts,
+                        )
+                # F-05: Daily anchor auto-pin (7d TTL, once/24h) when retain_snapshots >= 2.
+                if self._retain_snapshots >= 2 and detail.summary.file_count > 0:
+                    recent_anchor = conn.execute(
+                        "SELECT 1 FROM snapshots "
+                        "WHERE pin_reason = 'daily_anchor' AND pinned_until > ? LIMIT 1",
+                        (now_ts + (DEFAULT_DAILY_ANCHOR_TTL_SECONDS - 86_400.0),),
+                    ).fetchone()
+                    if recent_anchor is None:
+                        self._pin_snapshot_durable_locked(
+                            conn,
+                            new_rev,
+                            pinned_until=now_ts + DEFAULT_DAILY_ANCHOR_TTL_SECONDS,
+                            reason="daily_anchor",
+                            now_ts=now_ts,
+                        )
+                pruned_revs = self._prune_excess_snapshots_locked(conn, now_ts)
                 conn.execute("COMMIT")
                 self._maybe_checkpoint_locked(conn)
             except BaseException:
@@ -3881,6 +4652,8 @@ class SnapshotStore:
         uploaded_bytes: int = 0,
         bypass_host_policy: bool = False,
         include_files: bool = True,
+        verified_fixed_4k: frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]
+        | None = None,
     ) -> SnapshotDetailResponse:
         """Atomically commit a new snapshot revision synchronously under ``_write_lock``.
 
@@ -3901,7 +4674,11 @@ class SnapshotStore:
             uploaded_bytes=uploaded_bytes,
             bypass_host_policy=bypass_host_policy,
         )
-        return self._commit_prepared_sync(prepared, include_files=include_files)
+        return self._commit_prepared_sync(
+            prepared,
+            include_files=include_files,
+            verified_fixed_4k=verified_fixed_4k,
+        )
 
     async def commit_snapshot(
         self,
@@ -3919,6 +4696,8 @@ class SnapshotStore:
         bypass_host_policy: bool = False,
         commit_guard: CommitGuard | None = None,
         include_files: bool = True,
+        verified_fixed_4k: frozenset[tuple[str, int, str, tuple[tuple[int, int, str], ...]]]
+        | None = None,
     ) -> SnapshotDetailResponse:
         """2-phase async commit: validates/encodes outside ``commit_guard``, commits inside it."""
         prepared = await anyio.to_thread.run_sync(
@@ -3937,7 +4716,12 @@ class SnapshotStore:
                 bypass_host_policy=bypass_host_policy,
             )
         )
-        fn = functools.partial(self._commit_prepared_sync, prepared, include_files=include_files)
+        fn = functools.partial(
+            self._commit_prepared_sync,
+            prepared,
+            include_files=include_files,
+            verified_fixed_4k=verified_fixed_4k,
+        )
         if commit_guard is not None:
             result = await commit_guard(fn)
             if not isinstance(result, SnapshotDetailResponse):
@@ -5268,6 +6052,145 @@ class SnapshotStore:
             return assembled
         raise SnapshotValidationError(f"Unsupported snapshot file mode: {spec.mode!r}.")
 
+    async def read_snapshot_file_bytes(
+        self,
+        rel_path: str,
+        *,
+        rev: int | None = None,
+        max_bytes: int | None = None,
+    ) -> tuple[bytes, SnapshotFileSpec] | None:
+        """Assemble and return ``(raw_bytes, spec)`` for ``rel_path`` in snapshot ``rev`` (or head).
+
+        Returns ``None`` when no snapshots exist or ``rel_path`` is absent from the snapshot.
+        Raises :class:`BlobTooLargeError` when ``max_bytes`` is set and ``spec.size_bytes``
+        exceeds it before reading blobs from disk.
+        """
+        norm = normalize_rel_path(rel_path)
+        try:
+            detail, _ = await self.get_snapshot(rev)
+        except SnapshotNotFoundError:
+            return None
+        target_spec: SnapshotFileSpec | None = None
+        for spec in detail.files:
+            if spec.path == norm:
+                target_spec = spec
+                break
+        if target_spec is None:
+            return None
+        if max_bytes is not None and target_spec.size_bytes > max_bytes:
+            raise BlobTooLargeError(
+                f"Snapshot file '{norm}' ({target_spec.size_bytes} bytes) exceeds limit "
+                f"({max_bytes} bytes)."
+            )
+        raw = await anyio.to_thread.run_sync(self._assemble_file_bytes_sync, target_spec)
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise BlobTooLargeError(
+                f"Snapshot file '{norm}' ({len(raw)} bytes) exceeds limit ({max_bytes} bytes)."
+            )
+        return raw, target_spec
+
+    def iter_snapshot_file_chunks_sync(
+        self,
+        rel_path: str,
+        *,
+        rev: int | None = None,
+        piece_size: int = _STREAM_IO_CHUNK_SIZE,
+    ) -> Iterator[bytes]:
+        """Stream raw bytes of ``rel_path`` from head/target snapshot without full-file buffering.
+
+        Raises :class:`FileNotFoundError` when no snapshot exists or ``rel_path`` is absent.
+        Pins the snapshot revision across the iterator lifetime so concurrent pruning/GC cannot
+        reclaim blobs mid-stream.
+        """
+        norm = normalize_rel_path(rel_path)
+        if rev is not None:
+            _validate_int_bound(rev, name="rev", minimum=1)
+        _validate_int_bound(piece_size, name="piece_size", minimum=1)
+        try:
+            pinned_rev, detail = self._pin_and_load_snapshot_sync(rev)
+        except SnapshotNotFoundError as exc:
+            raise FileNotFoundError(f"Snapshot file not found: {norm!r}") from exc
+
+        target_spec: SnapshotFileSpec | None = None
+        for spec in detail.files:
+            if spec.path == norm:
+                target_spec = spec
+                break
+        if target_spec is None:
+            self._unpin_rev(pinned_rev)
+            raise FileNotFoundError(f"Snapshot file not found: {norm!r}")
+
+        try:
+            _expected_size, chunk_iter = self._prepare_spec_chunk_stream_sync(
+                target_spec, piece_size=piece_size
+            )
+        except BaseException:
+            self._unpin_rev(pinned_rev)
+            raise
+
+        store_ref = self
+
+        class _PinnedChunkIterator:
+            def __init__(self) -> None:
+                self._closed = False
+
+            def __iter__(self) -> Iterator[bytes]:
+                return self
+
+            def __next__(self) -> bytes:
+                if self._closed:
+                    raise StopIteration
+                try:
+                    return next(chunk_iter)
+                except BaseException:
+                    self.close()
+                    raise
+
+            def close(self) -> None:
+                if self._closed:
+                    return
+                self._closed = True
+                close_iter = getattr(chunk_iter, "close", None)
+                if callable(close_iter):
+                    with contextlib.suppress(Exception):
+                        close_iter()
+                store_ref._unpin_rev(pinned_rev)
+
+            def __del__(self) -> None:
+                with contextlib.suppress(Exception):
+                    self.close()
+
+        return _PinnedChunkIterator()
+
+    async def stream_snapshot_file_chunks(
+        self,
+        rel_path: str,
+        *,
+        rev: int | None = None,
+        piece_size: int = _STREAM_IO_CHUNK_SIZE,
+    ) -> AsyncIterator[bytes]:
+        """Async generator streaming raw bytes of ``rel_path`` without assembling in RAM."""
+        chunk_iter = await anyio.to_thread.run_sync(
+            functools.partial(
+                self.iter_snapshot_file_chunks_sync,
+                rel_path,
+                rev=rev,
+                piece_size=piece_size,
+            )
+        )
+        try:
+            while True:
+                piece: bytes | None = await anyio.to_thread.run_sync(next, chunk_iter, None)
+                if piece is None:
+                    break
+                if piece:
+                    yield piece
+        finally:
+            close_iter = getattr(chunk_iter, "close", None)
+            if callable(close_iter):
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
+                    await anyio.to_thread.run_sync(close_iter)
+
     def _prepare_spec_chunk_stream_sync(
         self,
         spec: SnapshotFileSpec,
@@ -5549,8 +6472,29 @@ class SnapshotStore:
             _MCA_HEADER_UINT32_STRUCT.pack_into(header_buf, SECTOR_BYTES, *timestamps)
             header_bytes = bytes(header_buf)
 
+            def _emit_slices(parts: Sequence[bytes]) -> Iterator[bytes]:
+                buf = bytearray()
+                for part in parts:
+                    if not part:
+                        continue
+                    if not buf and len(part) >= piece_size:
+                        pos = 0
+                        end = len(part)
+                        while end - pos >= piece_size:
+                            yield part[pos : pos + piece_size]
+                            pos += piece_size
+                        if pos < end:
+                            buf.extend(part[pos:])
+                        continue
+                    buf.extend(part)
+                    while len(buf) >= piece_size:
+                        yield bytes(buf[:piece_size])
+                        del buf[:piece_size]
+                if buf:
+                    yield bytes(buf)
+
             def _mca_iter() -> Iterator[bytes]:
-                yield header_bytes
+                yield from _emit_slices((header_bytes,))
                 recompute_lru: OrderedDict[tuple[str, int], bytes] = OrderedDict()
                 recompute_lru_bytes = 0
                 while plan:
@@ -5561,8 +6505,9 @@ class SnapshotStore:
                     )
                     prefix = _MCA_CHUNK_PREFIX_STRUCT.pack(1 + eff_payload_size, eff_comp_type)
                     pad_len = (sector_count * SECTOR_BYTES) - (5 + eff_payload_size)
+                    pad_bytes = b"\x00" * pad_len if pad_len > 0 else b""
                     if eff_payload_size == 0:
-                        yield prefix + (b"\x00" * pad_len)
+                        yield from _emit_slices((prefix, pad_bytes))
                         continue
                     if precomputed is not None:
                         payload = precomputed
@@ -5602,23 +6547,7 @@ class SnapshotStore:
                             raise BlobHashMismatchError(
                                 f"Blob BLAKE3 mismatch at slot {slot.slot_idx} in {spec.path!r}."
                             )
-                    # Emit prefix + payload + trailing sector padding in <= piece_size slices.
-                    if 5 + len(payload) + pad_len <= piece_size:
-                        yield prefix + payload + (b"\x00" * pad_len)
-                    else:
-                        first_take = piece_size - 5
-                        yield prefix + payload[:first_take]
-                        pos = first_take
-                        while pos < len(payload):
-                            nxt = pos + piece_size
-                            if nxt >= len(payload) and (len(payload) - pos) + pad_len <= piece_size:
-                                yield payload[pos:] + (b"\x00" * pad_len)
-                                pad_len = 0
-                                break
-                            yield payload[pos:nxt]
-                            pos = nxt
-                        if pad_len > 0:
-                            yield b"\x00" * pad_len
+                    yield from _emit_slices((prefix, payload, pad_bytes))
 
             return compacted_size, _mca_iter()
 
@@ -5776,41 +6705,87 @@ class SnapshotStore:
                                 skipped_files += 1
                                 continue
 
-                    data = self._assemble_file_bytes_sync(spec)
-                    cumulative_bytes += len(data)
-                    if eff_max_bytes is not None and cumulative_bytes > eff_max_bytes:
-                        raise BlobQuotaExceededError(
-                            f"Materializing rev {pinned_rev} exceeds configured "
-                            f"max_world_bytes quota ({eff_max_bytes} bytes)."
-                        )
-                    actual_sha256 = sha256_bytes(data)
-                    rel_parts = norm_path.split("/")
-                    _ensure_dir_no_symlinks(resolved_root, rel_parts[:-1])
-                    target = resolve_within(resolved_root, norm_path, reject_symlinks=True)
-                    if target.is_dir():
-                        raise SnapshotValidationError(
-                            f"Materialize target is an existing directory: {norm_path!r}."
-                        )
-
-                    tmp_path = _write_verified_temp_blob(target, data)
+                    expected_size, chunk_iter = self._prepare_spec_chunk_stream_sync(spec)
                     try:
-                        with world_store.quota_lock:
-                            target = resolve_within(resolved_root, norm_path, reject_symlinks=True)
-                            os.replace(tmp_path, target)
-                            tmp_path = None  # type: ignore[assignment]
-                            committed_stat = target.stat()
-                            world_store.stat_cache.set(
-                                norm_path,
-                                committed_stat.st_mtime_ns,
-                                committed_stat.st_size,
-                                actual_sha256,
+                        if (
+                            eff_max_bytes is not None
+                            and (cumulative_bytes + expected_size) > eff_max_bytes
+                        ):
+                            raise BlobQuotaExceededError(
+                                f"Materializing rev {pinned_rev} exceeds configured "
+                                f"max_world_bytes quota ({eff_max_bytes} bytes)."
                             )
-                    finally:
-                        if tmp_path is not None:
-                            unlink_quietly(tmp_path)
+                        rel_parts = norm_path.split("/")
+                        _ensure_dir_no_symlinks(resolved_root, rel_parts[:-1])
+                        target = resolve_within(resolved_root, norm_path, reject_symlinks=True)
+                        if target.is_dir():
+                            raise SnapshotValidationError(
+                                f"Materialize target is an existing directory: {norm_path!r}."
+                            )
 
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        fd, raw_name = tempfile.mkstemp(
+                            dir=target.parent,
+                            prefix=_TEMP_PREFIX,
+                            suffix=_TEMP_SUFFIX,
+                        )
+                        stage_path = Path(raw_name)
+                        tmp_path: Path | None = stage_path
+                        file_bytes = 0
+                        sha_hasher = hashlib.sha256()
+                        try:
+                            with os.fdopen(fd, "wb") as handle:
+                                fd = -1
+                                for piece in chunk_iter:
+                                    if not piece:
+                                        continue
+                                    file_bytes += len(piece)
+                                    if (
+                                        eff_max_bytes is not None
+                                        and (cumulative_bytes + file_bytes) > eff_max_bytes
+                                    ):
+                                        raise BlobQuotaExceededError(
+                                            f"Materializing rev {pinned_rev} exceeds configured "
+                                            f"max_world_bytes quota ({eff_max_bytes} bytes)."
+                                        )
+                                    sha_hasher.update(piece)
+                                    handle.write(piece)
+                                if file_bytes != expected_size:
+                                    raise SnapshotValidationError(
+                                        f"Streamed size mismatch for {norm_path!r}: "
+                                        f"expected {expected_size}, got {file_bytes}."
+                                    )
+                                handle.flush()
+                                os.fsync(handle.fileno())
+                            actual_sha256 = sha_hasher.hexdigest()
+                            with world_store.quota_lock:
+                                target = resolve_within(
+                                    resolved_root, norm_path, reject_symlinks=True
+                                )
+                                os.replace(stage_path, target)
+                                tmp_path = None
+                                committed_stat = target.stat()
+                                world_store.stat_cache.set(
+                                    norm_path,
+                                    committed_stat.st_mtime_ns,
+                                    committed_stat.st_size,
+                                    actual_sha256,
+                                )
+                        finally:
+                            if fd >= 0:
+                                with contextlib.suppress(OSError):
+                                    os.close(fd)
+                            if tmp_path is not None:
+                                unlink_quietly(tmp_path)
+                    finally:
+                        close_iter = getattr(chunk_iter, "close", None)
+                        if callable(close_iter):
+                            with contextlib.suppress(Exception):
+                                close_iter()
+
+                    cumulative_bytes += file_bytes
                     written_files += 1
-                    written_bytes += len(data)
+                    written_bytes += file_bytes
 
                 # Prune removed files ONLY when SyncPolicy.can_upload permits it
                 # (never touches restricted, readonly, ignored, meta, or credentials).
@@ -6132,6 +7107,7 @@ __all__ = [
     "DEFAULT_MAX_CACHED_SNAPSHOT_CHUNKS",
     "DEFAULT_MAX_CONCURRENT_MANIFEST_ZSTD",
     "DEFAULT_MAX_ORPHAN_BLOB_BYTES",
+    "DEFAULT_MAX_PINNED_SNAPSHOTS",
     "DEFAULT_MAX_STAGING_BLOB_BYTES",
     "DEFAULT_ORPHAN_STAGING_GRACE_SECONDS",
     "DEFAULT_PRESIGN_TTL_SECONDS",
@@ -6140,6 +7116,7 @@ __all__ = [
     "DEFAULT_ZSTD_LEVEL",
     "GcResult",
     "InvalidBlobHashError",
+    "MAX_COMMIT_TOTAL_CHUNKS",
     "ManifestStreamBusyError",
     "MaterializeResult",
     "MissingBlobsError",
@@ -6150,6 +7127,7 @@ __all__ = [
     "SnapshotStore",
     "SnapshotStoreError",
     "SnapshotValidationError",
+    "StorageBusyError",
     "ZSTD_MAX_EXPANSION_RATIO",
     "ZSTD_MAX_WINDOW_BYTES",
     "ZSTD_RATIO_FLOOR_BYTES",

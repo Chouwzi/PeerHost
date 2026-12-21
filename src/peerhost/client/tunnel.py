@@ -538,6 +538,7 @@ class ClientTunnelManager:
         auth_token: str = "",
         rathole_remote_public_key: str = "",
         trusted_ca_file: str | PurePath | None = None,
+        frp_require_trusted_ca: bool = True,
         host_id: str = "host",
         epoch: int = 0,
         slot_port: int | None = None,
@@ -573,6 +574,7 @@ class ClientTunnelManager:
         self._rathole_remote_public_key = rathole_remote_public_key.strip()
         if _CONTROL_CHAR_RE.search(self._rathole_remote_public_key):
             raise ValueError("rathole_remote_public_key must not contain control characters.")
+        self._frp_require_trusted_ca = bool(frp_require_trusted_ca)
         self._trusted_ca_file: Path | None = None
         if trusted_ca_file is not None:
             ca_str = (
@@ -983,6 +985,13 @@ class ClientTunnelManager:
                 if slot_port is not None
                 else _DEFAULT_SLOT_PORT_BASE + (epoch % _DEFAULT_SLOT_PORT_POOL_SIZE)
             )
+            if self._frp_require_trusted_ca and self._trusted_ca_file is None:
+                raise ValueError(
+                    "frp_tls_trusted_ca_file is required when frp_require_trusted_ca=True "
+                    "(refusing unverified opportunistic frpc TLS). Configure "
+                    "frp_tls_trusted_ca_file to your VPS ca.crt or set "
+                    "frp_require_trusted_ca=False explicitly for insecure testing."
+                )
             resolved_ca: Path | None = None
             if self._trusted_ca_file is not None:
                 resolved_ca = _ensure_outside_world_dir(

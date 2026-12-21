@@ -1293,8 +1293,20 @@ def _validate_mc_username(raw: Any) -> str:
     return cleaned
 
 
-def _validate_or_derive_uuid(raw_uuid: Any, username: str) -> str:
+def _validate_or_derive_uuid(
+    raw_uuid: Any,
+    username: str,
+    *,
+    allow_offline_uuid: bool = True,
+) -> str:
     if raw_uuid is None or (isinstance(raw_uuid, str) and not raw_uuid.strip()):
+        if not allow_offline_uuid:
+            raise AdminValidationError(
+                "Player UUID is required in online/proxy mode when the player cannot be "
+                "resolved from the live proxy or usercache.json (pass uuid explicitly or "
+                "set allow_offline_uuid=true).",
+                code="UUID_REQUIRED",
+            )
         return _offline_minecraft_uuid(username)
     if not isinstance(raw_uuid, str) or _CONTROL_CHAR_RE.search(raw_uuid):
         raise AdminValidationError("Invalid player UUID.")
@@ -2854,6 +2866,8 @@ class AdminFileStore:
         self,
         list_name: PlayerListName,
         entry: Mapping[str, Any],
+        *,
+        allow_offline_uuid: bool = True,
     ) -> list[dict[str, Any]]:
         """Validate and atomically add (or update by key) an entry in a player list."""
         typed_name, filename = self._player_list_filename(list_name)
@@ -2865,7 +2879,9 @@ class AdminFileStore:
 
         if typed_name == "whitelist":
             name = _validate_mc_username(entry.get("name"))
-            player_uuid = _validate_or_derive_uuid(entry.get("uuid"), name)
+            player_uuid = _validate_or_derive_uuid(
+                entry.get("uuid"), name, allow_offline_uuid=allow_offline_uuid
+            )
             record: dict[str, Any] = {"uuid": player_uuid, "name": name}
             updated = [
                 row
@@ -2878,7 +2894,9 @@ class AdminFileStore:
 
         if typed_name == "ops":
             name = _validate_mc_username(entry.get("name"))
-            player_uuid = _validate_or_derive_uuid(entry.get("uuid"), name)
+            player_uuid = _validate_or_derive_uuid(
+                entry.get("uuid"), name, allow_offline_uuid=allow_offline_uuid
+            )
             level = entry.get("level", 4)
             if isinstance(level, bool) or not isinstance(level, int) or not (1 <= level <= 4):
                 raise AdminValidationError("Operator level must be an integer between 1 and 4.")
@@ -2902,7 +2920,9 @@ class AdminFileStore:
 
         if typed_name == "banned-players":
             name = _validate_mc_username(entry.get("name"))
-            player_uuid = _validate_or_derive_uuid(entry.get("uuid"), name)
+            player_uuid = _validate_or_derive_uuid(
+                entry.get("uuid"), name, allow_offline_uuid=allow_offline_uuid
+            )
             reason = (
                 _clean_text(entry.get("reason"), max_chars=500) or "Banned by an operator."
             )

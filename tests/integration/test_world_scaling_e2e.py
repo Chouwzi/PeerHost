@@ -614,7 +614,15 @@ async def test_e2e_b_local_phpack_auto_gc_compaction_delta_static_and_setup_defa
     # them makes > 60% of the rev-1 pack dead, exceeding the 40% compaction threshold),
     # a 70 KiB non-.mca file (fixed_64k), level.dat, and a DistantHorizons.sqlite bloat trap.
     def _entropy_chunk(seed: str, size: int) -> bytes:
-        return hashlib.shake_256(seed.encode("ascii")).digest(size)
+        raw_bytes = hashlib.shake_256(seed.encode("ascii")).digest(size)
+        nbt = _nbt_root(
+            [
+                _nbt_string("Status", "minecraft:full"),
+                _nbt_long("InhabitedTime", 100),
+                _nbt_named(7, "EntropyData", struct.pack(">i", len(raw_bytes)) + raw_bytes),
+            ]
+        )
+        return zlib.compress(nbt, level=1)
 
     initial_slots = {
         0: (

@@ -56,6 +56,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_action_id ON audit_log (action, id DESC);
+CREATE TABLE IF NOT EXISTS admin_revoked_jtis (
+    jti TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_revoked_jtis_exp ON admin_revoked_jtis (expires_at);
 """
 
 
@@ -363,6 +368,46 @@ class AuditLogStore:
                 "SELECT DISTINCT action FROM audit_log ORDER BY action ASC"
             ).fetchall()
         return [str(row["action"]) for row in rows]
+
+    def record_revoked_jti(self, jti: str, expires_at: int) -> None:
+        """Persist a revoked Admin session ``jti`` until ``expires_at`` (F-19)."""
+        if not jti:
+            return
+        now_ts = int(datetime.now(UTC).timestamp())
+        with self._lock:
+            conn = self._ensure_open_locked()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM admin_revoked_jtis WHERE expires_at <= ?", (now_ts,))
+                conn.execute(
+                    "INSERT INTO admin_revoked_jtis (jti, expires_at) VALUES (?, ?) "
+                    "ON CONFLICT(jti) DO UPDATE "
+                    "SET expires_at = MAX(expires_at, excluded.expires_at)",
+                    (jti, int(expires_at)),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    def load_active_revoked_jtis(self, *, now_ts: int | None = None) -> list[tuple[str, int]]:
+        """Load unexpired revoked Admin session ``(jti, expires_at)`` tuples, pruning stale."""
+        cutoff = int(datetime.now(UTC).timestamp()) if now_ts is None else int(now_ts)
+        with self._lock:
+            conn = self._ensure_open_locked()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("DELETE FROM admin_revoked_jtis WHERE expires_at <= ?", (cutoff,))
+                rows = conn.execute(
+                    "SELECT jti, expires_at FROM admin_revoked_jtis WHERE expires_at > ? "
+                    "ORDER BY expires_at ASC",
+                    (cutoff,),
+                ).fetchall()
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        return [(str(r["jti"]), int(r["expires_at"])) for r in rows]
 
 
 __all__ = [

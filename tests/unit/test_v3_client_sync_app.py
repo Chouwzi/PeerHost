@@ -857,19 +857,21 @@ class TestSyncEngineBugFixes:
         (watch_dir / "level.dat").write_bytes(b"locked-then-ready")
 
         coord = FakeDeltaCoordinator()
-        real_hash = sync_mod.async_sha256_file
-        hash_attempts = 0
+        real_open = sync_mod.os.open
+        open_attempts = 0
+        target_str = str(watch_dir / "level.dat")
 
-        async def _flaky_hash(path: Path) -> str:
-            nonlocal hash_attempts
-            hash_attempts += 1
-            if hash_attempts <= 2:
-                err = PermissionError("sharing violation")
-                err.winerror = 32  # type: ignore[attr-defined]
-                raise err
-            return await real_hash(path)
+        def _flaky_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            nonlocal open_attempts
+            if str(path) == target_str:
+                open_attempts += 1
+                if open_attempts <= 2:
+                    err = PermissionError("sharing violation")
+                    err.winerror = 32  # type: ignore[attr-defined]
+                    raise err
+            return real_open(path, flags, *args, **kwargs)
 
-        monkeypatch.setattr(sync_mod, "async_sha256_file", _flaky_hash)
+        monkeypatch.setattr(sync_mod.os, "open", _flaky_open)
         engine = SyncEngine(
             coord,
             watch_dir,
@@ -877,7 +879,7 @@ class TestSyncEngineBugFixes:
             retry_base_delay_seconds=0.0,
         )
         assert await engine.upload_file("level.dat", "tok") is True
-        assert hash_attempts == 3
+        assert open_attempts == 3
         assert coord.files["level.dat"] == b"locked-then-ready"
 
     async def test_change_deleted_calls_delete_world_file_with_epoch_and_skips_recreated(
@@ -960,10 +962,10 @@ class TestSyncEngineBugFixes:
         assert flt(Change.modified, str(watch_dir / "session.lock")) is False
         assert flt(Change.modified, str(watch_dir / "server.properties")) is True
         assert flt(Change.added, str(watch_dir / "server.properties")) is True
-        assert flt(Change.deleted, str(watch_dir / "server.properties")) is False
+        assert flt(Change.deleted, str(watch_dir / "server.properties")) is True
         assert flt(Change.modified, str(watch_dir / "libraries" / "core.jar")) is True
         assert flt(Change.added, str(watch_dir / "libraries" / "core.jar")) is True
-        assert flt(Change.deleted, str(watch_dir / "libraries" / "core.jar")) is False
+        assert flt(Change.deleted, str(watch_dir / "libraries" / "core.jar")) is True
         assert flt(Change.modified, str(watch_dir / "rathole.toml")) is False
         assert flt(Change.modified, str(watch_dir / "meta" / "snapshots.db")) is False
         assert flt(Change.modified, str(sym)) is False
@@ -3585,8 +3587,9 @@ class TestDifferentialReviewClientSyncAppFixes:
                 await asyncio.sleep(0.01)
             assert props.read_bytes() == b"authoritative-props"
             assert jar.read_bytes() == b"authoritative-jar"
-            assert filtered_out == [(Change.deleted, str(props))]
+            assert filtered_out == []
             assert coord.upload_calls == []
+            assert coord.delete_calls == []
         finally:
             stop_event.set()
             await asyncio.wait_for(watcher, timeout=2.0)

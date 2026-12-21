@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -27,6 +30,9 @@ from peerhost.setup.models import (
     GeneratedSecrets,
     SetupPlan,
 )
+from peerhost.shared.files import is_valid_sha256, sha256_file
+
+logger = logging.getLogger(__name__)
 
 _COMPOSE_LOGGING: dict[str, Any] = {
     "driver": "json-file",
@@ -90,6 +96,26 @@ class RenderedSetup:
     velocity_secret_path: Path | None = None
 
 
+_FRPS_HOOK_SECRET_DOMAIN: bytes = b"peerhost-frps-hook-secret-v1"
+
+
+def _derive_frps_hook_secret(secrets: GeneratedSecrets) -> str:
+    """Return an explicit or deterministically derived 64-hex ``PEERHOST_FRPS_HOOK_SECRET``.
+
+    Derives strictly from the VPS-only ``secrets.secret_key`` (never client-distributed
+    ``secrets.frps_token``) so no compromised Host client can compute the secret offline.
+    """
+    explicit = getattr(secrets, "frps_hook_secret", "")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    key_material = secrets.secret_key
+    return hmac.new(
+        key_material.encode("utf-8"),
+        _FRPS_HOOK_SECRET_DOMAIN,
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def build_env_map(plan: SetupPlan, secrets: GeneratedSecrets) -> dict[str, str]:
     """Build the canonical ``PEERHOST_*`` environment dictionary for ``deploy/.env``."""
     env: dict[str, str] = {
@@ -112,6 +138,7 @@ def build_env_map(plan: SetupPlan, secrets: GeneratedSecrets) -> dict[str, str]:
         "PEERHOST_GAME_HOSTNAME": plan.game_hostname,
         "PEERHOST_SLOT_PORT_START": str(DEFAULT_SLOT_START),
         "PEERHOST_SLOT_PORT_COUNT": str(DEFAULT_SLOT_COUNT),
+        "PEERHOST_FRPS_HOOK_SECRET": _derive_frps_hook_secret(secrets),
         "PEERHOST_UID": str(plan.target_uid),
         "PEERHOST_GID": str(plan.target_gid),
     }
@@ -311,12 +338,21 @@ def render_caddyfile(plan: SetupPlan) -> str:
         "    admin off\n"
         "}\n\n"
         f"{plan.public_api_host} {{\n"
+        '    header Strict-Transport-Security "max-age=31536000; includeSubDomains"\n'
         "    encode zstd gzip\n"
-        f"    reverse_proxy 127.0.0.1:{plan.coordinator_port} {{\n"
-        "        flush_interval -1\n"
-        "        transport http {\n"
-        "            read_timeout 0\n"
-        "            write_timeout 0\n"
+        "    handle /internal/* {\n"
+        "        respond 404\n"
+        "    }\n"
+        "    handle /internal {\n"
+        "        respond 404\n"
+        "    }\n"
+        "    handle {\n"
+        f"        reverse_proxy 127.0.0.1:{plan.coordinator_port} {{\n"
+        "            flush_interval -1\n"
+        "            transport http {\n"
+        "                read_timeout 0\n"
+        "                write_timeout 0\n"
+        "            }\n"
         "        }\n"
         "    }\n"
         "}\n"
@@ -568,6 +604,61 @@ def render_client_settings_payload(
     return payload
 
 
+def render_participant_settings_payload(
+    plan: SetupPlan,
+    *,
+    participant_api_key: str = "",
+) -> dict[str, Any]:
+    """Build a least-privilege ``participant-settings.json`` omitting Host tunnel secrets."""
+    return {
+        "server_url": plan.public_api_url,
+        "allow_insecure_http": not plan.needs_caddy,
+        "api_key": participant_api_key,
+        "watch_dir": "./world",
+        "opt_in_host": False,
+    }
+
+
+def compute_launcher_sha256(repo_root: Path) -> str | None:
+    """Compute the SHA-256 digest of ``client_launcher/launcher.py`` when present (F-20)."""
+    launcher_path = repo_root.resolve() / "client_launcher" / "launcher.py"
+    if launcher_path.is_symlink() or not launcher_path.is_file():
+        return None
+    try:
+        return sha256_file(launcher_path)
+    except OSError:
+        return None
+
+
+def render_launcher_config_payload(
+    plan: SetupPlan,
+    repo_root: Path,
+    *,
+    api_key: str = "",
+    get_pip_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Render pinned ``launcher.json`` for client onboarding with supply-chain SHA-256 pins."""
+    payload: dict[str, Any] = {
+        "server_url": plan.public_api_url,
+        "allow_insecure_http": not plan.needs_caddy,
+        "api_key": api_key,
+    }
+    launcher_sha = compute_launcher_sha256(repo_root)
+    if launcher_sha is not None:
+        payload["launcher_sha256"] = launcher_sha
+        payload["require_pinned_launcher_hash"] = True
+    if get_pip_sha256 is not None:
+        cleaned_pip_sha = get_pip_sha256.strip().lower()
+        if cleaned_pip_sha:
+            if not is_valid_sha256(cleaned_pip_sha):
+                raise ValueError(
+                    "get_pip_sha256 must be a valid 64-character hexadecimal SHA-256 digest."
+                )
+            payload["get_pip_sha256"] = cleaned_pip_sha
+            payload["require_pinned_runtime_hashes"] = True
+    return payload
+
+
 def render_connect_guide(plan: SetupPlan, _secrets: GeneratedSecrets) -> str:
     """Render secret-free bilingual quick connect instructions (zero emojis)."""
     lang = plan.language
@@ -584,6 +675,16 @@ def render_connect_guide(plan: SetupPlan, _secrets: GeneratedSecrets) -> str:
         tr("guide_players_body", lang, addr=mc_addr),
         "",
     ]
+    if not plan.needs_caddy:
+        sections.extend(
+            [
+                "SECURITY WARNING (CLEARTEXT HTTP / LAN MODE):",
+                "Coordinator API uses cleartext HTTP (allow_insecure_http=true) without TLS.",
+                "Only use this profile on a trusted private LAN/VPN. For internet deployments,",
+                "re-run peerhost-setup with a public HTTPS domain + Caddy TLS termination.",
+                "",
+            ]
+        )
     if plan.enable_admin:
         sections.extend(
             [
@@ -651,6 +752,14 @@ def write_setup_files(
     """Render, validate, and atomically persist setup files without following symlinks."""
     resolved_root = repo_root.resolve()
     uid, gid = plan.target_uid, plan.target_gid
+
+    if not plan.needs_caddy:
+        logger.warning(
+            "SECURITY WARNING: Rendering setup in cleartext HTTP mode "
+            "(public_mode=%r, allow_insecure_http=True). Do not expose the Coordinator "
+            "API over untrusted networks without HTTPS TLS termination.",
+            plan.public_mode,
+        )
 
     env_map = build_env_map(plan, secrets)
     client_payload = render_client_settings_payload(plan, secrets)
@@ -744,6 +853,21 @@ def write_setup_files(
         gid=gid,
     )
     written.append(host_settings_path)
+
+    launcher_payload = render_launcher_config_payload(
+        plan,
+        resolved_root,
+        api_key=secrets.api_key,
+    )
+    launcher_json_path = safe_atomic_write_json(
+        onboarding_dir,
+        "launcher.json",
+        launcher_payload,
+        mode=0o600,
+        uid=uid,
+        gid=gid,
+    )
+    written.append(launcher_json_path)
 
     def _remove_stale_onboarding_file(filename: str) -> None:
         stale = onboarding_dir / filename

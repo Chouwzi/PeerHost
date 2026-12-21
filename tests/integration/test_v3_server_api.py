@@ -257,7 +257,7 @@ class TestV3ServerSettings:
         assert settings.tunnel_provider == "frp"
         assert settings.proxy_enabled is False
         assert settings.limbo_server == "limbo"
-        assert settings.retain_snapshots == 5
+        assert settings.retain_snapshots == 30
         assert settings.max_orphan_blob_bytes == 512 * 1024 * 1024
         assert settings.max_batch_wire_bytes == 64 * 1024 * 1024
         assert settings.max_batch_raw_bytes == 128 * 1024 * 1024
@@ -2154,37 +2154,54 @@ class TestWave7ServerApiHardening:
             )
             assert r_decl.status_code == 413
 
-            # 2) Unauthenticated streamed/chunked body > 4 MiB (no Content-Length) -> 413 pre-auth.
-            async def _gen_over_4m() -> AsyncIterator[bytes]:
-                chunk = b" " * (1024 * 1024)
-                for _ in range(4):
+            # 2) Unauthenticated streamed/chunked body (no Content-Length) is rejected BEFORE
+            #    reading the stream (F-06 / DRA-01 -> 401), while an authenticated oversized
+            #    stream is capped at 64 KiB -> 413.
+            async def _gen_over_cap() -> AsyncIterator[bytes]:
+                chunk = b" " * (32 * 1024)
+                for _ in range(3):
                     yield chunk
                 yield b"xx"
 
+            r_stream_unauth = await client.post(
+                ROUTE_WORLD_SESSION,
+                content=_gen_over_cap(),
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_stream_unauth.status_code == 401
+
             r_stream = await client.post(
                 ROUTE_WORLD_SESSION,
-                content=_gen_over_4m(),
-                headers={"Content-Type": "application/json"},
+                content=_gen_over_cap(),
+                headers={"Content-Type": "application/json", API_KEY_HEADER: TEST_API_KEY},
             )
             assert r_stream.status_code == 413
 
-            # 3) Unauthenticated PUT /admin/api/files/content > 3 MiB -> 413 PAYLOAD_TOO_LARGE.
+            # 3) Unauthenticated streamed PUT /admin/api/files/content -> 401 before body read;
+            #    authenticated streamed PUT > 3 MiB -> 413 PAYLOAD_TOO_LARGE.
             async def _gen_over_3m() -> AsyncIterator[bytes]:
                 chunk = b"a" * (1024 * 1024)
                 for _ in range(3):
                     yield chunk
                 yield b"bb"
 
-            r_admin = await client.put(
+            r_admin_unauth = await client.put(
                 f"{ROUTE_ADMIN_API_PREFIX}/files/content",
                 content=_gen_over_3m(),
                 headers={"Content-Type": "application/json"},
+            )
+            assert r_admin_unauth.status_code == 401
+
+            csrf = (await _admin_login(client))["csrf_token"]
+            r_admin = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                content=_gen_over_3m(),
+                headers={**_origin_headers(csrf=csrf), "Content-Type": "application/json"},
             )
             assert r_admin.status_code == 413
             assert r_admin.json().get("code") == "PAYLOAD_TOO_LARGE"
 
             # 4) AdminSaveFileContentRequest enforces 2 MiB max_length on content string.
-            csrf = (await _admin_login(client))["csrf_token"]
             r_field = await client.put(
                 f"{ROUTE_ADMIN_API_PREFIX}/files/content",
                 json={"path": "server.properties", "content": "a" * (2 * 1024 * 1024 + 1)},
@@ -2263,7 +2280,8 @@ class TestWave7ServerApiHardening:
             _, total_after_origin = app.state.audit_log.query(limit=200, offset=0)
             assert total_after_origin == 0
 
-            # 5 invalid-key logins are audited, then 15 repeated 429 hits add 0 rows.
+            # F-13: Neither unauthenticated 401 invalid-key logins nor repeated 429 hits
+            # pollute audit_log (tracked via warning logs + bounded admin_login_failures counter).
             for _ in range(5):
                 bad_key = await client.post(
                     f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
@@ -2272,7 +2290,8 @@ class TestWave7ServerApiHardening:
                 )
                 assert bad_key.status_code == 401
             _, total_after_5 = app.state.audit_log.query(limit=200, offset=0)
-            assert total_after_5 == 5
+            assert total_after_5 == 0
+            assert app.state.admin_login_failures == 5
 
             for _ in range(15):
                 limited = await client.post(
@@ -2282,7 +2301,7 @@ class TestWave7ServerApiHardening:
                 )
                 assert limited.status_code == 429
             _, total_after_429 = app.state.audit_log.query(limit=200, offset=0)
-            assert total_after_429 == 5
+            assert total_after_429 == 0
 
     async def test_slot_release_on_delete_session_admin_release_and_monitor_expiry(
         self, tmp_path: Path
@@ -2966,7 +2985,7 @@ class TestDifferentialReviewServerApiRegressions:
             assert c_on.status_code == 201
             body_on = c_on.json()
             assert body_on["slot_name"] == "host-node-1-e1"
-            assert body_on["slot_port"] == 25701
+            assert 25700 <= body_on["slot_port"] < 25708
 
             # DRS-04: wildcard If-None-Match: * 304 must NOT record last_synced_rev.
             tok = body_on["token"]

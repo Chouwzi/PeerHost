@@ -806,6 +806,27 @@ public final class SecuritySelfTest {
             }
         });
 
+        run("standby_idle_login_guard_present", () -> {
+            Path candidateA = Path.of("src/main/java/io/peerhost/standby/PeerHostStandbyPlugin.java");
+            Path candidateB = Path.of(
+                    "plugins/peerhost-standby/src/main/java/io/peerhost/standby/PeerHostStandbyPlugin.java");
+            Path pluginSrc = Files.isRegularFile(candidateA)
+                    ? candidateA
+                    : (Files.isRegularFile(candidateB) ? candidateB : null);
+            assertTrue(pluginSrc != null, "PeerHostStandbyPlugin.java source must be locatable");
+            String source = Files.readString(pluginSrc, StandardCharsets.UTF_8);
+            assertTrue(source.contains("import org.bukkit.event.player.PlayerLoginEvent;"),
+                    "must import PlayerLoginEvent");
+            assertTrue(source.contains("public void onPlayerLogin(PlayerLoginEvent event)"),
+                    "must define onPlayerLogin(PlayerLoginEvent) handler");
+            assertTrue(source.contains("if (this.activeWorldName == null)"),
+                    "must guard on activeWorldName == null");
+            assertTrue(source.contains("PlayerLoginEvent.Result.KICK_OTHER"),
+                    "must disallow login with KICK_OTHER when idle");
+            assertTrue(source.contains("PeerHost standby is idle and not accepting players."),
+                    "must include clear standby idle kick message");
+        });
+
         System.out.printf("SecuritySelfTest summary: %d passed, %d failed%n", passed, failed);
         if (failed > 0) {
             System.exit(1);
@@ -962,11 +983,15 @@ public final class SecuritySelfTest {
             head.append("Transfer-Encoding: chunked\r\n")
                     .append("Connection: close\r\n\r\n");
             out.write(head.toString().getBytes(StandardCharsets.US_ASCII));
-            String chunkSize = Integer.toHexString(body.length) + "\r\n";
-            out.write(chunkSize.getBytes(StandardCharsets.US_ASCII));
-            out.write(body);
-            out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
-            out.flush();
+            try {
+                String chunkSize = Integer.toHexString(body.length) + "\r\n";
+                out.write(chunkSize.getBytes(StandardCharsets.US_ASCII));
+                out.write(body);
+                out.write("\r\n0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+            } catch (IOException ignored) {
+                // Server may reject and close immediately on header/size errors before body completes.
+            }
             return readHttpResponse(socket.getInputStream());
         }
     }

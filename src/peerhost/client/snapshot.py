@@ -97,6 +97,9 @@ _default_logger = logging.getLogger(__name__)
 
 DEFAULT_DISK_MARGIN_MB: int = 256
 DEFAULT_UPLOAD_BATCH_TARGET_BYTES: int = 32 * 1024 * 1024  # 32 MiB
+DEFAULT_MAX_SNAPSHOT_FILE_BYTES: int = 512 * 1024 * 1024  # 512 MiB
+MAX_CONFLICT_BACKUP_DIRS: int = 5
+MAX_CONFLICT_BACKUP_TOTAL_BYTES: int = 512 * 1024 * 1024  # 512 MiB
 MASS_DELETE_MIN_PREVIOUS_FILES: int = 20
 MASS_DELETE_THRESHOLD_RATIO: float = 0.5
 VOLATILE_READ_MAX_ATTEMPTS: int = 3
@@ -199,21 +202,39 @@ def _is_within(path: Path, root: Path) -> bool:
     return path == root or path.is_relative_to(root)
 
 
-def _read_regular_nofollow(path: Path) -> tuple[bytes, os.stat_result]:
-    """Open ``path`` with ``O_NOFOLLOW``, verify regular file, and return ``(data, fstat)``."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+def _read_regular_nofollow(
+    path: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
+) -> tuple[bytes, os.stat_result]:
+    """Open ``path`` with ``O_NOFOLLOW | O_NONBLOCK``, verify regular & size, and read bounded."""
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer.")
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | nonblock_flag
     fd = os.open(path, flags)
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(f"Refusing non-regular file during snapshot: {path}")
+        if st.st_size > max_bytes:
+            raise SnapshotError(
+                f"File '{path.name}' ({st.st_size} bytes) exceeds snapshot file limit "
+                f"({max_bytes} bytes)."
+            )
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
         handle = os.fdopen(fd, "rb")
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(fd)
         raise
     with handle:
-        data = handle.read()
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise SnapshotError(
+            f"File '{path.name}' exceeded snapshot file limit ({max_bytes} bytes) while reading."
+        )
     return data, st
 
 
@@ -222,11 +243,16 @@ def _read_volatile_with_retry(
     *,
     rel_path: str,
     max_attempts: int = VOLATILE_READ_MAX_ATTEMPTS,
+    max_bytes: int = DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
     read_fn: Callable[[Path], tuple[bytes, os.stat_result]] | None = None,
     stat_fn: Callable[[Path], os.stat_result] | None = None,
 ) -> tuple[bytes, os.stat_result]:
     """Read a volatile ``MC-3208`` file up to ``max_attempts`` times until stable."""
-    reader = read_fn or _read_regular_nofollow
+    reader: Callable[[Path], tuple[bytes, os.stat_result]] = (
+        read_fn
+        if read_fn is not None
+        else (lambda p: _read_regular_nofollow(p, max_bytes=max_bytes))
+    )
     statter = stat_fn or os.lstat
     for _attempt in range(max_attempts):
         before = statter(path)
@@ -372,6 +398,9 @@ class SnapshotManager:
         upload_batch_target_bytes: int = DEFAULT_UPLOAD_BATCH_TARGET_BYTES,
         canonical_nbt_compression: bool = False,
         snapshot_meta_provider: Callable[[str], Any] | None = None,
+        max_file_bytes: int = DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
+        max_conflict_backups: int = MAX_CONFLICT_BACKUP_DIRS,
+        max_conflict_backup_bytes: int = MAX_CONFLICT_BACKUP_TOTAL_BYTES,
         flush_timeout: float = 30.0,
         base_rev: int = 0,
         probe_fn: Callable[[], Awaitable[Any]] | None = None,
@@ -403,6 +432,24 @@ class SnapshotManager:
             or upload_batch_target_bytes < 1024
         ):
             raise ValueError("upload_batch_target_bytes must be an integer >= 1024.")
+        if (
+            isinstance(max_file_bytes, bool)
+            or not isinstance(max_file_bytes, int)
+            or max_file_bytes <= 0
+        ):
+            raise ValueError("max_file_bytes must be a positive integer.")
+        if (
+            isinstance(max_conflict_backups, bool)
+            or not isinstance(max_conflict_backups, int)
+            or max_conflict_backups < 1
+        ):
+            raise ValueError("max_conflict_backups must be a positive integer.")
+        if (
+            isinstance(max_conflict_backup_bytes, bool)
+            or not isinstance(max_conflict_backup_bytes, int)
+            or max_conflict_backup_bytes <= 0
+        ):
+            raise ValueError("max_conflict_backup_bytes must be a positive integer.")
         if isinstance(base_rev, bool) or not isinstance(base_rev, int) or base_rev < 0:
             raise ValueError("base_rev must be a non-negative integer.")
 
@@ -425,6 +472,9 @@ class SnapshotManager:
         )
         self._canonical_nbt_compression = bool(canonical_nbt_compression)
         self._snapshot_meta_provider = snapshot_meta_provider
+        self._max_file_bytes = max_file_bytes
+        self._max_conflict_backups = max_conflict_backups
+        self._max_conflict_backup_bytes = max_conflict_backup_bytes
         self._flush_timeout = float(flush_timeout)
         self._base_rev = base_rev
         self._probe_fn = probe_fn
@@ -761,7 +811,7 @@ class SnapshotManager:
                         all_entries[rel_path] = cached
                         continue
 
-                    data, st = _read_regular_nofollow(abs_path)
+                    data, st = _read_regular_nofollow(abs_path, max_bytes=self._max_file_bytes)
                     file_blake3 = blake3_bytes(data) if data else EMPTY_BLAKE3
                     try:
                         split = split_mca_chunks(data)
@@ -946,11 +996,12 @@ class SnapshotManager:
                     data, st = _read_volatile_with_retry(
                         abs_path,
                         rel_path=rel_path,
+                        max_bytes=self._max_file_bytes,
                         read_fn=self._volatile_read_fn,
                         stat_fn=self._volatile_stat_fn,
                     )
                 else:
-                    data, st = _read_regular_nofollow(abs_path)
+                    data, st = _read_regular_nofollow(abs_path, max_bytes=self._max_file_bytes)
 
                 file_blake3 = blake3_bytes(data) if data else EMPTY_BLAKE3
                 if (
@@ -1033,15 +1084,77 @@ class SnapshotManager:
             _remove_dir_quietly(stage_dir)
             raise
 
+    @staticmethod
+    def _dir_size_nofollow(root: Path) -> int:
+        total = 0
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            dirnames[:] = [d for d in dirnames if not (current / d).is_symlink()]
+            for fname in filenames:
+                fpath = current / fname
+                try:
+                    st = os.lstat(fpath)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+        return total
+
+    def _prune_conflict_backups_sync(self, *, keep: Path) -> None:
+        if not self._conflict_backups_dir.is_dir() or self._conflict_backups_dir.is_symlink():
+            return
+        entries: list[tuple[int, str, int, Path]] = []
+        try:
+            children = list(self._conflict_backups_dir.iterdir())
+        except OSError:
+            return
+        for child in children:
+            try:
+                lst = os.lstat(child)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+                continue
+            size = self._dir_size_nofollow(child)
+            entries.append((lst.st_mtime_ns, child.name, size, child))
+
+        entries.sort(key=lambda item: (item[0], item[1]))
+        total_bytes = sum(item[2] for item in entries)
+        idx = 0
+        while (
+            len(entries) > self._max_conflict_backups
+            or total_bytes > self._max_conflict_backup_bytes
+        ) and idx < len(entries):
+            _, _, size, candidate = entries[idx]
+            if candidate == keep and len(entries) == 1:
+                break
+            if candidate == keep:
+                idx += 1
+                continue
+            _remove_dir_quietly(candidate)
+            total_bytes -= size
+            entries.pop(idx)
+
     def _archive_conflict_outbox_sync(self, stage_dir: Path, expected_epoch: int) -> Path:
+        if self._cache_dir.is_symlink() or self._conflict_backups_dir.is_symlink():
+            raise SnapshotError(
+                f"Refusing symlinked conflict_backups directory: {self._conflict_backups_dir}"
+            )
         self._conflict_backups_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if self._conflict_backups_dir.is_symlink():
+            raise SnapshotError(
+                f"Refusing symlinked conflict_backups directory: {self._conflict_backups_dir}"
+            )
         ts_ms = int(self._clock() * 1000)
         dest = self._conflict_backups_dir / f"epoch-{expected_epoch}-{ts_ms}"
-        if dest.exists():
+        if dest.exists() or dest.is_symlink():
             suffix = secrets.token_hex(3)
             dest = self._conflict_backups_dir / f"epoch-{expected_epoch}-{ts_ms}-{suffix}"
+        if dest.is_symlink():
+            raise SnapshotError(f"Refusing symlinked conflict backup destination: {dest}")
         shutil.move(str(stage_dir), str(dest))
         self._last_conflict_backup = dest
+        self._prune_conflict_backups_sync(keep=dest)
         return dest
 
     async def _stage_with_quiesce(
@@ -1103,8 +1216,20 @@ class SnapshotManager:
             save_off_attempted = False
             try:
                 save_off_attempted = True
-                await self._game_server.save_off()
-                await self._game_server.flush_save_via_stdin(timeout=self._flush_timeout)
+                save_off_ok = await self._game_server.save_off()
+                if not save_off_ok:
+                    raise SnapshotError(
+                        "Failed to disable Minecraft auto-save (save-off) via stdin "
+                        "before snapshot."
+                    )
+                flushed_ok = await self._game_server.flush_save_via_stdin(
+                    timeout=self._flush_timeout
+                )
+                if not flushed_ok:
+                    raise SnapshotError(
+                        "Failed to flush Minecraft world save (save-all flush) via stdin "
+                        "before snapshot."
+                    )
                 staged = await anyio.to_thread.run_sync(
                     lambda: self._stage_dirty_files_sync(
                         expected_epoch=expected_epoch,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
 from peerhost.server.api.deps import (
@@ -21,21 +21,26 @@ from peerhost.server.api.deps import (
     get_settings,
     get_snapshot_store,
     get_ws_hub,
+    parse_json_model,
     parse_optional_epoch_header,
+    parse_optional_json_model,
     raise_rate_limited,
     record_auth_failure,
+    record_peer_security_audit,
     record_recent_event,
-    require_api_key,
     require_bearer_token,
+    require_host_api_key,
     require_read_auth,
     utc_now_iso,
 )
 from peerhost.server.auth import VerifiedToken
 from peerhost.server.config import ServerSettings
 from peerhost.server.event_bus import EventBus
+from peerhost.server.peer_registry import AuthPrincipal
 from peerhost.server.proxy import ProxyError
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import (
+    AdminMaintenanceError,
     EpochStaleError,
     SessionConflictError,
     SessionStore,
@@ -72,22 +77,32 @@ router = APIRouter(tags=["session"])
     response_model=SessionClaimResponse,
     dependencies=[
         Depends(check_rate_limit("session_claim")),
-        Depends(require_api_key),
     ],
 )
 async def claim_session(
-    payload: SessionCreate,
     request: Request,
     response: Response,
+    principal: Annotated[AuthPrincipal, Depends(require_host_api_key)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     settings: Annotated[ServerSettings, Depends(get_settings)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     event_bus: Annotated[EventBus, Depends(get_event_bus)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
-) -> SessionClaimResponse:
+) -> SessionClaimResponse | JSONResponse:
     """Atomically claim the exclusive Host Lease Lock for the World."""
+    payload = await parse_json_model(request, SessionCreate)
+    if principal.peer_id is not None and payload.host_id != principal.peer_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="host_id must match authenticated peer_id.",
+        )
     try:
         result = await session_store.claim(payload.host_id, client_ip)
+    except AdminMaintenanceError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content=exc.to_response_body(),
+        )
     except SessionConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
@@ -119,6 +134,15 @@ async def claim_session(
     record_recent_event(
         request.app.state, event_id=event_id, event="session_claimed", data=event_payload
     )
+    await record_peer_security_audit(
+        request.app.state,
+        peer_id=payload.host_id,
+        action="peer_session_claim",
+        target=payload.host_id,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"epoch={result.host_epoch}",
+    )
     return result
 
 
@@ -128,6 +152,7 @@ async def claim_session(
     response_model=SessionHeartbeatResponse,
 )
 async def heartbeat_session(
+    request: Request,
     response: Response,
     token: Annotated[str, Depends(require_bearer_token)],
     client_ip: Annotated[str, Depends(get_client_ip)],
@@ -137,8 +162,15 @@ async def heartbeat_session(
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> SessionHeartbeatResponse:
     """Atomically verify the Host Bearer JWT and extend the active Lease Lock."""
+    revoked_jti_limiter: RateLimiter | None = getattr(
+        request.app.state, "revoked_jti_limiter", None
+    )
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
 
     def _check_jti_limit(active_claims: VerifiedToken) -> None:
@@ -156,10 +188,20 @@ async def heartbeat_session(
     except RateLimitExceededError as exc:
         raise_rate_limited(exc.retry_after)
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -176,21 +218,29 @@ async def heartbeat_session(
     response_model=HandoffStateResponse,
 )
 async def initiate_session_handoff(
+    request: Request,
     token: Annotated[str, Depends(require_bearer_token)],
     client_ip: Annotated[str, Depends(get_client_ip)],
     session_store: Annotated[SessionStore, Depends(get_session_store)],
     rate_limiter: Annotated[RateLimiter, Depends(get_rate_limiter)],
     auth_failure_limiter: Annotated[RateLimiter, Depends(get_auth_failure_limiter)],
     ws_hub: Annotated[WsHub, Depends(get_ws_hub)],
-    payload: Annotated[HandoffRequest | None, Body()] = None,
     header_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> HandoffStateResponse | JSONResponse:
     """Initiate a coordinated zero-data-loss Lease Lock handoff as the active Host."""
-    req = payload if payload is not None else HandoffRequest()
+    revoked_jti_limiter: RateLimiter | None = getattr(
+        request.app.state, "revoked_jti_limiter", None
+    )
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
     enforce_jti_rate_limit(rate_limiter, "session_handoff", verified.jti)
+    payload = await parse_optional_json_model(request, HandoffRequest)
+    req = payload if payload is not None else HandoffRequest()
 
     if (
         header_epoch is not None
@@ -204,7 +254,7 @@ async def initiate_session_handoff(
     effective_epoch = req.expected_epoch if req.expected_epoch is not None else header_epoch
 
     try:
-        return await ws_hub.initiate_handoff(
+        handoff_state = await ws_hub.initiate_handoff(
             target_host_id=req.target_host_id,
             reason=req.reason,
             expected_epoch=effective_epoch,
@@ -213,10 +263,20 @@ async def initiate_session_handoff(
             caller_verified=verified,
         )
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except HandoffUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -232,6 +292,17 @@ async def initiate_session_handoff(
             status_code=status.HTTP_409_CONFLICT,
             content={"detail": str(exc), "code": "HANDOFF_CONFLICT"},
         )
+
+    await record_peer_security_audit(
+        request.app.state,
+        peer_id=verified.subject,
+        action="peer_handoff_initiated",
+        target=req.target_host_id or "auto",
+        client_ip=client_ip,
+        result="ok",
+        detail=f"reason={req.reason}",
+    )
+    return handoff_state
 
 
 @router.get(
@@ -296,12 +367,21 @@ async def release_session(
     expected_epoch: Annotated[int | None, Depends(parse_optional_epoch_header)] = None,
 ) -> Response:
     """Atomically verify the Host Bearer JWT and release the active Lease Lock."""
+    revoked_jti_limiter: RateLimiter | None = getattr(
+        request.app.state, "revoked_jti_limiter", None
+    )
     verified = decode_and_check_revoked_bearer(
-        token, session_store, auth_failure_limiter, client_ip
+        token,
+        session_store,
+        auth_failure_limiter,
+        client_ip,
+        revoked_jti_limiter=revoked_jti_limiter,
     )
 
     def _check_release_limit(_active_claims: VerifiedToken) -> None:
-        allowed, retry_after = rate_limiter.allow(f"session_release:{client_ip}")
+        allowed, retry_after = rate_limiter.allow(
+            f"session_release:{normalize_rate_limit_ip(client_ip)}"
+        )
         if not allowed:
             raise RateLimitExceededError(retry_after)
 
@@ -315,10 +395,20 @@ async def release_session(
     except RateLimitExceededError as exc:
         raise_rate_limited(exc.retry_after)
     except EpochStaleError:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise
     except SessionUnauthorizedError as exc:
-        record_auth_failure(auth_failure_limiter, client_ip, revoked_jti=verified.jti)
+        record_auth_failure(
+            auth_failure_limiter,
+            client_ip,
+            revoked_jti=verified.jti,
+            revoked_jti_limiter=revoked_jti_limiter,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=str(exc),
@@ -337,6 +427,15 @@ async def release_session(
     event_id = event_bus.publish("session_released", event_payload, channel="world")
     record_recent_event(
         request.app.state, event_id=event_id, event="session_released", data=event_payload
+    )
+    await record_peer_security_audit(
+        request.app.state,
+        peer_id=verified.subject,
+        action="peer_session_release",
+        target=verified.subject,
+        client_ip=client_ip,
+        result="ok",
+        detail=f"epoch={released_epoch}",
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 

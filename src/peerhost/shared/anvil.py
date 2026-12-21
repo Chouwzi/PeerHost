@@ -9,6 +9,7 @@ internal sector holes on reassembly.
 from __future__ import annotations
 
 import os
+import stat
 import struct
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -139,8 +140,28 @@ def inspect_mca_header(path: Path) -> McaHeaderInfo:
     raises :class:`AnvilFormatError` when ``0 < size < 8192`` or if truncated mid-read.
     Reading the header directly defeats stale NTFS ``mtime`` reports on open files.
     """
-    with path.open("rb") as handle:
-        size = os.fstat(handle.fileno()).st_size
+    if path.is_symlink():
+        raise OSError(f"Refusing to open symlink .mca file: {path}")
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | nonblock_flag
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(os.fspath(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing to inspect non-regular .mca file: {path}")
+        if nonblock_flag and hasattr(os, "set_blocking"):
+            os.set_blocking(fd, True)
+    except BaseException:
+        os.close(fd)
+        raise
+
+    with os.fdopen(fd, "rb") as handle:
+        size = st.st_size
         if size == 0:
             return McaHeaderInfo(
                 size_bytes=0,

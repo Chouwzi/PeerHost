@@ -41,6 +41,7 @@ ROUTE_WORLD_BLOBS_PRESIGN: str = "/world/blobs/presign"
 ROUTE_WORLD_SNAPSHOTS: str = "/world/snapshots"
 ROUTE_WORLD_EVENTS: str = "/world/events"
 ROUTE_WORLD_WS_CONTROL: str = "/world/ws/control"
+ROUTE_WORLD_CLIENT_LOGS: str = "/world/client-logs"
 ROUTE_ADMIN_PREFIX: str = "/admin"
 ROUTE_ADMIN_API_PREFIX: str = "/admin/api"
 
@@ -49,6 +50,7 @@ API_KEY_HEADER: str = "X-API-Key"
 FILE_HASH_HEADER: str = "X-File-Hash"
 EPOCH_HEADER: str = "X-PeerHost-Epoch"
 NODE_ID_HEADER: str = "X-PeerHost-Node-Id"
+REQUEST_ID_HEADER: str = "X-Request-ID"
 CSRF_HEADER: str = "X-CSRF-Token"
 ADMIN_COOKIE_NAME: str = "ph_admin"
 
@@ -80,6 +82,7 @@ SSE_EVENT_NAMES: tuple[str, ...] = (
     "standby_ranked",
     "console_line",
     "audit_event",
+    "client_log",
     "resync_required",
 )
 
@@ -97,6 +100,7 @@ HandoffPhase = Literal[
 PeerRankRole = Literal["active", "standby", "fallback", "candidate", "ineligible"]
 StandbyMode = Literal["off", "warm", "hot_paper"]
 WsPeerRole = Literal["host", "participant", "standby"]
+ClientLogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
 def _reject_bool_number(value: Any) -> Any:
@@ -242,6 +246,7 @@ class WorldSyncConfigResponse(BaseModel):
     snapshot_interval_seconds: int = Field(default=60, ge=1)
     ws_heartbeat_interval: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     ws_lease_timeout: float = Field(default=5.0, gt=0.0, allow_inf_nan=False)
+    policy_profile: Literal["balanced", "strict_world_allowlist"] = "balanced"
 
 
 class ClientManifestFileEntry(BaseModel):
@@ -780,6 +785,105 @@ class WsHandoffAckMessage(BaseModel):
     error: str | None = Field(default=None, max_length=512)
 
 
+class ClientLogEntryIn(BaseModel):
+    """Single structured diagnostic/error log record shipped from a PeerHost client."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ts: str = Field(..., min_length=1, max_length=64)
+    level: ClientLogLevel
+    logger: str = Field(..., min_length=1, max_length=128)
+    message: str = Field(..., min_length=1, max_length=2000)
+    session_id: str = Field(default="", max_length=64)
+    request_id: str | None = Field(default=None, max_length=64)
+    exc_type: str | None = Field(default=None, max_length=128)
+    traceback: str | None = Field(default=None, max_length=4000)
+    component: str | None = Field(default=None, max_length=64)
+    state: str | None = Field(default=None, max_length=32)
+    epoch: int | None = Field(default=None, ge=0, le=MAX_SQLITE_INT64)
+    rev: int | None = Field(default=None, ge=0, le=MAX_SQLITE_INT64)
+    context: dict[str, Any] = Field(default_factory=dict)
+    breadcrumbs: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
+
+    @field_validator("level", mode="before")
+    @classmethod
+    def _normalize_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            upper = value.strip().upper()
+            if upper == "WARN":
+                return "WARNING"
+            return upper
+        return value
+
+
+class ClientLogBatchRequest(BaseModel):
+    """Batch of client error/diagnostic logs posted to ``POST /world/client-logs``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str | None = Field(default=None, max_length=128)
+    session_id: str = Field(..., min_length=1, max_length=64)
+    client_version: str = Field(default="", max_length=32)
+    os_info: str = Field(default="", max_length=128)
+    python_version: str = Field(default="", max_length=32)
+    entries: list[ClientLogEntryIn] = Field(..., min_length=1, max_length=50)
+
+    @field_validator("host_id")
+    @classmethod
+    def _validate_opt_host_id(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return validate_safe_identifier(value.strip(), name="host_id")
+
+
+class ClientLogBatchResponse(BaseModel):
+    """Acknowledgement returned by ``POST /world/client-logs``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    accepted: int = Field(..., ge=0)
+    dropped: int = Field(default=0, ge=0)
+
+
+class ClientLogRecordResponse(BaseModel):
+    """Persisted client diagnostic log record exposed by Admin Console APIs."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: int = Field(..., ge=1)
+    received_at: str
+    client_ts: str
+    peer_id: str
+    session_id: str
+    level: ClientLogLevel
+    logger: str
+    message: str
+    exc_type: str | None = None
+    traceback: str | None = None
+    request_id: str | None = None
+    client_version: str | None = None
+    os_info: str | None = None
+    state: str | None = None
+    epoch: int | None = None
+    rev: int | None = None
+    context: dict[str, Any] = Field(default_factory=dict)
+    breadcrumbs: list[dict[str, Any]] = Field(default_factory=list)
+    client_ip: str | None = None
+
+
+class ClientLogListResponse(BaseModel):
+    """Paginated response returned by ``GET /admin/api/client-logs``."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    items: list[ClientLogRecordResponse] = Field(default_factory=list)
+    total: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, ge=1)
+    offset: int = Field(default=0, ge=0)
+    peers: list[str] = Field(default_factory=list)
+    levels: list[str] = Field(default_factory=list)
+
+
 def encode_url_path(relative_path: str) -> str:
     """Validate, normalize, and percent-encode a relative path for URL path segments."""
     return urllib.parse.quote(normalize_rel_path(relative_path), safe="/")
@@ -800,6 +904,12 @@ __all__ = [
     "BlobsMissingRequest",
     "BlobsMissingResponse",
     "CSRF_HEADER",
+    "ClientLogBatchRequest",
+    "ClientLogBatchResponse",
+    "ClientLogEntryIn",
+    "ClientLogLevel",
+    "ClientLogListResponse",
+    "ClientLogRecordResponse",
     "ClientManifestFileEntry",
     "ClientManifestResponse",
     "EPOCH_HEADER",
@@ -826,6 +936,7 @@ __all__ = [
     "PeerRankRole",
     "PresignedPackEntry",
     "PresignedPackRange",
+    "REQUEST_ID_HEADER",
     "ROUTE_ADMIN_API_PREFIX",
     "ROUTE_ADMIN_PREFIX",
     "ROUTE_CLIENT_FILES",
@@ -836,6 +947,7 @@ __all__ = [
     "ROUTE_WORLD_BLOBS_FETCH",
     "ROUTE_WORLD_BLOBS_MISSING",
     "ROUTE_WORLD_BLOBS_PRESIGN",
+    "ROUTE_WORLD_CLIENT_LOGS",
     "ROUTE_WORLD_CONFIG",
     "ROUTE_WORLD_EVENTS",
     "ROUTE_WORLD_FILES",

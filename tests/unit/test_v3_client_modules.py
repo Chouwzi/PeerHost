@@ -866,6 +866,11 @@ while True:
 """,
         )
         pin = sha256_file(fake_bin)
+        ca_file = tmp_path / "ca.crt"
+        ca_file.write_text(
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            encoding="utf-8",
+        )
         mgr = ClientTunnelManager(
             world_dir,
             cache_dir=cache_dir,
@@ -875,6 +880,7 @@ while True:
             server_addr="vps.example.com:2333",
             auth_token="shared-secret-token",
             rathole_remote_public_key="noise-pubkey-value",
+            trusted_ca_file=ca_file if provider == "frp" else None,
             host_id="hostA",
             epoch=3,
             slot_port=25603,
@@ -2666,6 +2672,13 @@ class TestDifferentialReviewClientModuleFixes:
             clock=lambda: now_auth[0],
         )
         now_auth[0] = 55.0
+        # CLI-19: Unsolicited reauth_ok without pending send_reauth + session_token is ignored.
+        await auth_client.handle_server_message(json.dumps({"type": "reauth_ok", "epoch": 3}))
+        assert auth_client._session_authenticated is False
+
+        # Solicited reauth_ok (pending send_reauth with active session_token) marks authenticated.
+        auth_client._session_token = "tok"
+        auth_client._reauth_pending = True
         await auth_client.handle_server_message(json.dumps({"type": "reauth_ok", "epoch": 3}))
         assert auth_client._session_authenticated is True
         assert auth_client._last_server_activity_mono == 55.0

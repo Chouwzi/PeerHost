@@ -1037,7 +1037,7 @@ class TestPolicy:
             "world/level.dat",
             "world/region/r.0.0.mca",
             "world..dat",
-            "world/datapacks/pack.zip",
+            "world/playerdata/550e8400-e29b-41d4-a716-446655440000.dat",
             "plugins/myplugin/data.json",
         ],
     )
@@ -1193,10 +1193,11 @@ class TestPolicy:
         assert reason
 
     def test_default_policy_allows_plugin_data_and_keeps_jars_in_manifest(self) -> None:
-        for uploadable in ("plugins/myplugin/data.json", "mods/mymod/config.json"):
+        for uploadable in ("plugins/myplugin/data.json", "plugins/Essentials/userdata/u.yml"):
             allowed, reason = DEFAULT_SYNC_POLICY.can_upload(uploadable)
             assert allowed is True
             assert reason is None
+        assert DEFAULT_SYNC_POLICY.can_upload("mods/mymod/config.json")[0] is False
 
         for jar_path in (
             "server.jar",
@@ -1258,10 +1259,10 @@ class TestPolicy:
         assert with_jar.can_upload("jars/paper-1.21.jar")[0] is False
 
         without_jar = SyncPolicy.from_server_config({"restricted": []})
-        assert without_jar.restricted == ()
+        assert set(DEFAULT_RESTRICTED_PATTERNS).issubset(set(without_jar.restricted))
 
         blank_jar = SyncPolicy.from_server_config({"restricted": [], "server_jar": "   "})
-        assert blank_jar.restricted == ()
+        assert blank_jar.restricted == without_jar.restricted
 
         model_cfg = WorldSyncConfigResponse(
             restricted=[],
@@ -1468,19 +1469,20 @@ class TestProcess:
         )
         try:
             real_name = psutil.Process(proc.pid).name()
-            writer = ProcessTracker(state_file)
+            allowed_exes = frozenset({real_name.casefold().removesuffix(".exe")})
+            writer = ProcessTracker(state_file, allowed_exe_names=allowed_exes)
             entry = writer.register("orphan-game", proc.pid, real_name)
             assert writer.is_running(entry) is True
 
             # Simulate fresh restart reading the persisted state file.
-            restored = ProcessTracker(state_file)
+            restored = ProcessTracker(state_file, allowed_exe_names=allowed_exes)
             terminated = restored.cleanup_orphans(timeout=3.0)
             assert [item.name for item in terminated] == ["orphan-game"]
             assert [item.pid for item in terminated] == [proc.pid]
             proc.wait(timeout=5)
             assert proc.returncode is not None
             assert restored.tracked() == {}
-            assert ProcessTracker(state_file).tracked() == {}
+            assert ProcessTracker(state_file, allowed_exe_names=allowed_exes).tracked() == {}
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1671,8 +1673,8 @@ class TestProcess:
     ) -> None:
         state_file = tmp_path / "processes.json"
         tracker = ProcessTracker(state_file)
-        tracker.register("old-svc", 99991, "python", create_time=100.0)
-        tracker.register("reused-name", 99992, "python", create_time=100.0)
+        tracker.register("old-svc", 99991, "java", create_time=100.0)
+        tracker.register("reused-name", 99992, "java", create_time=100.0)
 
         registered_during_sweep = False
         new_reused: TrackedProcess | None = None
@@ -1682,8 +1684,8 @@ class TestProcess:
             nonlocal registered_during_sweep, new_reused, new_other
             if not registered_during_sweep and entry.name == "old-svc":
                 registered_during_sweep = True
-                new_other = tracker.register("new-svc", 99993, "python", create_time=200.0)
-                new_reused = tracker.register("reused-name", 99994, "python", create_time=200.0)
+                new_other = tracker.register("new-svc", 99993, "java", create_time=200.0)
+                new_reused = tracker.register("reused-name", 99994, "java", create_time=200.0)
             return False
 
         monkeypatch.setattr(tracker, "is_running", fake_is_running)

@@ -452,7 +452,7 @@ PeerHost/
 ├── client_launcher/                  # Bootstrapper, launcher.py độc lập & script build Windows
 ├── tests/                            # Bộ test unit & integration (pytest)
 ├── docs/adr/                         # Ghi chép quyết định kiến trúc (0001, 0002, 0003)
-├── .agents/                          # Cấu hình môi trường & 22 agent skills + SOURCES.md
+├── .agents/                          # Cấu hình môi trường & 23 agent skills + SOURCES.md
 ├── .github/workflows/ci.yml          # CI: Python, frontend Node 22, plugin Java 21
 ├── pyproject.toml                    # Cấu hình package, extras, wheel & công cụ QA
 ├── .env.example                      # Mẫu đầy đủ biến môi trường (để trống mọi khóa)
@@ -502,7 +502,7 @@ pytest -v
 
 ## Agent Skills đi kèm
 
-Kho mã lưu sẵn **22 AI agent skills** (20 MIT + 1 Apache-2.0 + 1 CC-BY-SA-4.0) dạng file thật (không dùng symlink) tại [`.agents/skills/`](.agents/skills/), ghi rõ commit SHA và giấy phép gốc trong [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
+Kho mã lưu sẵn **23 AI agent skills** (21 MIT + 1 Apache-2.0 + 1 CC-BY-SA-4.0) dạng file thật (không dùng symlink) tại [`.agents/skills/`](.agents/skills/), ghi rõ commit SHA và giấy phép gốc trong [`.agents/skills/SOURCES.md`](.agents/skills/SOURCES.md):
 
 | Skill / Bộ skill | Số lượng | Giấy phép | Nguồn gốc | Mục đích |
 | :--- | :---: | :--- | :--- | :--- |
@@ -514,6 +514,7 @@ Kho mã lưu sẵn **22 AI agent skills** (20 MIT + 1 Apache-2.0 + 1 CC-BY-SA-4.
 | **`security-audit`** | 1 | MIT | `cloudflare/security-audit-skill` | Rà soát bảo mật dựa trên mã nguồn kèm kiểm tra schema JSON |
 | **`frontend-design`** | 1 | Apache-2.0 | `anthropics/skills` | Hướng dẫn thiết kế giao diện rõ ràng, có chủ đích (giữ nguyên `LICENSE.txt`) |
 | **`differential-review`** | 1 | CC-BY-SA-4.0 | `trailofbits/skills` | Rà soát bảo mật vi sai kèm kiểm tra hồi quy `git blame`, phạm vi ảnh hưởng và mô hình đối kháng (giữ nguyên `LICENSE`) |
+| **`apple-design`** | 1 | MIT* | `dickwu/apple-design-skill` | Rà soát & xây dựng UI/UX theo Apple HIG, dịch thuật ngữ đa nền tảng, Liquid Glass và web build track (giữ nguyên `LICENSE` & `NOTICE.md`; `*` nội dung Apple HIG trong `references/hig/` không thuộc MIT) |
 
 ---
 

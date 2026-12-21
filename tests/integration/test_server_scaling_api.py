@@ -207,7 +207,8 @@ class TestServerSettingsScalingAndInvariants:
 
         # Frozen contract tuples untouched.
         assert len(ADMIN_MUTABLE_SETTING_KEYS) == 14
-        assert len(SSE_EVENT_NAMES) == 10
+        assert len(SSE_EVENT_NAMES) == 11
+        assert "client_log" in SSE_EVENT_NAMES
 
         async with _open_client(app) as client:
             # Even after lifespan startup, packs_dir stays lazy until first write.
@@ -677,9 +678,19 @@ class TestLifespanAutoGc:
             finally:
                 conn.close()
 
+            def _blob_exists(db_path: Path, digest: str) -> bool:
+                c = sqlite3.connect(db_path)
+                try:
+                    return (
+                        c.execute("SELECT 1 FROM blobs WHERE hash = ?", (digest,)).fetchone()
+                        is not None
+                    )
+                finally:
+                    c.close()
+
             await asyncio.sleep(0.05)
             # Still present because initial sleep is 60s.
-            assert await app_slow.state.snapshot_store.find_missing_blobs([oh]) == []
+            assert _blob_exists(app_slow.state.snapshot_store.db_path, oh) is True
 
         # 2) Short interval: automatically reclaims aged orphan & obsolete pack after initial sleep.
         settings_fast = _make_settings(tmp_path / "fast", auto_gc_interval_seconds=0.05)
@@ -707,7 +718,7 @@ class TestLifespanAutoGc:
             deadline = time.monotonic() + 2.0
             reclaimed = False
             while time.monotonic() < deadline:
-                if await app_fast.state.snapshot_store.find_missing_blobs([oh]) == [oh]:
+                if not _blob_exists(app_fast.state.snapshot_store.db_path, oh):
                     reclaimed = True
                     break
                 await asyncio.sleep(0.03)
@@ -739,18 +750,28 @@ class TestLifespanAutoGc:
             finally:
                 conn.close()
 
+            def _blob_exists(digest: str) -> bool:
+                c = sqlite3.connect(app.state.snapshot_store.db_path)
+                try:
+                    return (
+                        c.execute("SELECT 1 FROM blobs WHERE hash = ?", (digest,)).fetchone()
+                        is not None
+                    )
+                finally:
+                    c.close()
+
             await asyncio.sleep(0.15)
             # Still present while handoff is active!
-            assert await app.state.snapshot_store.find_missing_blobs([oh]) == []
+            assert _blob_exists(oh) is True
 
             # Return handoff to IDLE -> next cycle reclaims it.
             app.state.ws_hub._set_handoff_phase("IDLE")
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                if await app.state.snapshot_store.find_missing_blobs([oh]) == [oh]:
+                if not _blob_exists(oh):
                     break
                 await asyncio.sleep(0.03)
-            assert await app.state.snapshot_store.find_missing_blobs([oh]) == [oh]
+            assert _blob_exists(oh) is False
 
 
 # ---------------------------------------------------------------------------

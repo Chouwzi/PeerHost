@@ -769,16 +769,17 @@ class TestProxyAdaptersAndSlots:
         alloc = SlotAllocator(base_port=25600, pool_size=4)
         s0 = alloc.allocate("host-a", 0)
         assert s0.slot_name == "host-host-a-e0"
-        assert s0.port == 25600
-        assert s0.address == "127.0.0.1:25600"
+        assert 25600 <= s0.port <= 25603
+        assert s0.address == f"127.0.0.1:{s0.port}"
 
         # Idempotent for identical (host_id, epoch).
         assert alloc.allocate("host-a", 0) == s0
 
-        # Epoch wrap (4 % 4 == 0) MUST NOT collide with occupied port 25600!
+        # Epoch wrap (4 % 4 == 0) MUST NOT collide with s0's occupied port!
         s4 = alloc.allocate("host-b", 4)
         assert s4.slot_name == "host-host-b-e4"
-        assert s4.port == 25601
+        assert 25600 <= s4.port <= 25603
+        assert s4.port != s0.port
 
         s8 = alloc.allocate("host-c", 8)
         s12 = alloc.allocate("host-d", 12)
@@ -787,10 +788,10 @@ class TestProxyAdaptersAndSlots:
         with pytest.raises(SlotExhaustedError):
             alloc.allocate("host-e", 16)
 
-        # Releasing s0 frees 25600 for epoch 32.
+        # Releasing s0 frees s0.port as the sole remaining slot for epoch 32.
         alloc.release(s0.slot_name)
         s32 = alloc.allocate("host-e", 32)
-        assert s32.port == 25600
+        assert s32.port == s0.port
 
         assert format_slot_name("node_1", 7) == "host-node_1-e7"
         with pytest.raises(ValueError):
@@ -2111,14 +2112,20 @@ class TestDifferentialReviewFailoverRegressions:
         await ws_a.wait_sent_type("handoff_flush")
         ws_a.push_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
         promote2 = await ws_b.wait_sent_type("promote")
+        # F-01/F-16: Atomic handoff reservation blocks unauthorized sniping while active.
+        with pytest.raises(SessionConflictError):
+            await store.claim("host-c", "127.0.0.3")
+        # Simulate reservation expiry to still verify DRS-01 fallback slot cleanup on ABORT.
+        await store.clear_reservation()
         intruder_claim = await store.claim("host-c", "127.0.0.3")
         intruder_slot = await hub.register_host_slot("host-c", intruder_claim.host_epoch)
         ws_b.push_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
         res2 = await asyncio.wait_for(h2, timeout=2.0)
         assert res2.phase == "ABORT"
         assert hub.slot_allocator.get(promote2["slot_name"]) is None
-        assert hub.slot_allocator.get(intruder_slot.slot_name) is None
-        assert ("unregister_server", (intruder_slot.slot_name,)) in proxy.calls
+        # CR-S-04: Scoped abort fencing preserves unrelated active host-c session & slot.
+        assert hub.slot_allocator.get(intruder_slot.slot_name) is not None
+        assert ("unregister_server", (intruder_slot.slot_name,)) not in proxy.calls
 
         ws_a.push_disconnect()
         ws_b.push_disconnect()

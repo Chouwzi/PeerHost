@@ -31,7 +31,7 @@ import math
 import secrets
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -43,6 +43,12 @@ from pydantic import ValidationError
 
 from peerhost.server.auth import TokenService, VerifiedToken
 from peerhost.server.election import StandbyElection
+from peerhost.server.peer_registry import (
+    AuthPrincipal,
+    PeerRegistryStore,
+    PeerRole,
+    is_peer_token_format,
+)
 from peerhost.server.proxy import (
     DEFAULT_LIMBO_SERVER,
     AllocatedSlot,
@@ -52,7 +58,7 @@ from peerhost.server.proxy import (
     SlotAllocator,
     format_slot_name,
 )
-from peerhost.server.rate_limit import RateLimiter
+from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import (
     EpochStaleError,
     SessionStore,
@@ -80,9 +86,9 @@ from peerhost.shared.protocol import (
 logger = logging.getLogger(__name__)
 
 WS_MAX_CONNECTIONS: int = 64
-WS_MAX_PREAUTH_PER_IP: int = 16
+WS_MAX_PREAUTH_PER_IP: int = 4
 WS_MAX_POSTAUTH_PER_IP: int = 16
-WS_AUTH_TIMEOUT_SECONDS: float = 5.0
+WS_AUTH_TIMEOUT_SECONDS: float = 2.0
 WS_MAX_FRAME_BYTES: int = 65_536
 WS_INBOUND_RATE_LIMIT: int = 30
 WS_INBOUND_RATE_WINDOW_SECONDS: float = 1.0
@@ -228,6 +234,7 @@ class _PeerConnection:
     session_jti: str | None
     last_pong_at: float
     queue: asyncio.Queue[dict[str, Any]]
+    auth_role: PeerRole = "host"
     ping_seq: int = 0
     pending_pings: dict[int, float] = field(default_factory=dict)
     inbound_timestamps: deque[float] = field(default_factory=deque)
@@ -262,7 +269,10 @@ class WsHub:
         slot_allocator: SlotAllocator | None = None,
         api_key: str = "",
         require_api_key: bool = True,
+        peer_registry: PeerRegistryStore | None = None,
+        legacy_api_key_role: Literal["host", "participant", "disabled"] = "host",
         auth_failure_limiter: RateLimiter | None = None,
+        revoked_jti_limiter: RateLimiter | None = None,
         get_head_rev: Callable[[], int] | None = None,
         get_head_world_bytes: Callable[[], int] | None = None,
         limbo_server: str = DEFAULT_LIMBO_SERVER,
@@ -317,7 +327,12 @@ class WsHub:
         self._slot_allocator = slot_allocator if slot_allocator is not None else SlotAllocator()
         self._api_key = api_key
         self._require_api_key = require_api_key
+        self._peer_registry = peer_registry
+        self._legacy_api_key_role = legacy_api_key_role
         self._auth_failure_limiter = auth_failure_limiter
+        self._revoked_jti_limiter = (
+            revoked_jti_limiter if revoked_jti_limiter is not None else auth_failure_limiter
+        )
         self._get_head_rev_cb = get_head_rev
         self._get_head_world_bytes_cb = get_head_world_bytes
         self._limbo_server = validate_safe_identifier(limbo_server, name="limbo_server")
@@ -325,6 +340,8 @@ class WsHub:
         self._max_connections = max_connections
         self._max_preauth_global = max(4, max_connections // 2)
         self._max_preauth_per_ip = max_preauth_per_ip
+        self._max_preauth_authed_per_ip = max(4, max_preauth_per_ip)
+        self._max_preauth_authed_global = max(1, min(16, max(1, max_connections // 2)))
         self._max_postauth_per_ip = max_postauth_per_ip
         self._auth_timeout_seconds = auth_timeout_seconds
         self._max_frame_bytes = max_frame_bytes
@@ -345,9 +362,17 @@ class WsHub:
         self._clock = clock if clock is not None else time.monotonic
 
         self._connections: dict[str, _PeerConnection] = {}
+        self._known_peer_ids: set[str] = set()
         self._total_connections: int = 0
         self._preauth_by_ip: dict[str, int] = {}
+        self._preauth_authed_by_ip: dict[str, int] = {}
+        self._preauth_authed_total: int = 0
         self._postauth_by_ip: dict[str, int] = {}
+        self._duplicate_host_limiter = RateLimiter(
+            max_requests=20,
+            window_seconds=60.0,
+            clock=self._clock,
+        )
         self._disconnect_timers: dict[str, asyncio.Task[None]] = {}
         self._close_tasks: set[asyncio.Task[None]] = set()
         self._pending_console: dict[
@@ -392,6 +417,30 @@ class WsHub:
     def is_connected(self, host_id: str) -> bool:
         """Return ``True`` if ``host_id`` currently holds an active authenticated WS socket."""
         return host_id in self._connections
+
+    async def disconnect_peer(
+        self,
+        host_id: str,
+        *,
+        code: int = 4403,
+        reason: str = "Peer disconnected by administrator.",
+    ) -> bool:
+        """Immediately disconnect, unregister, and close an active peer WebSocket (F-01/F-16)."""
+        timer = self._disconnect_timers.pop(host_id, None)
+        if timer is not None and not timer.done():
+            timer.cancel()
+        conn = self._connections.pop(host_id, None)
+        self._election.remove_peer(host_id)
+        if conn is None:
+            return False
+        conn.replaced = True
+        conn.closing = True
+        conn.is_host = False
+        conn.host_epoch = None
+        conn.session_jti = None
+        self._fail_pending_futures_for_peer(host_id, reason=reason)
+        await _safe_close(conn.websocket, code=code, reason=reason)
+        return True
 
     def demote_host(
         self,
@@ -462,9 +511,32 @@ class WsHub:
             priority_peer_id=priority_peer_id,
         )
 
-    def record_synced_rev(self, host_id: str, rev: int) -> None:
-        """Record a server-verified snapshot revision synced by ``host_id``."""
-        self._election.record_synced_rev(host_id, rev)
+    def seed_known_peers(self, peer_ids: Iterable[str]) -> None:
+        """Replace the in-memory set of active registered peer IDs (seeded off-loop at startup)."""
+        self._known_peer_ids = {pid for pid in peer_ids if isinstance(pid, str) and pid}
+
+    def register_known_peer(self, peer_id: str) -> None:
+        """Record an active registered peer ID in memory without event-loop disk I/O."""
+        if isinstance(peer_id, str) and peer_id:
+            self._known_peer_ids.add(peer_id)
+
+    def unregister_known_peer(self, peer_id: str) -> None:
+        """Remove a revoked peer ID from the in-memory known peer set."""
+        if isinstance(peer_id, str) and peer_id:
+            self._known_peer_ids.discard(peer_id)
+
+    def record_synced_rev(
+        self,
+        host_id: str,
+        rev: int,
+        *,
+        known_peer: bool = False,
+    ) -> None:
+        """Record a server-verified snapshot revision synced by ``host_id`` without sync I/O."""
+        known_peers: set[str] | None = None
+        if known_peer or host_id in self._known_peer_ids:
+            known_peers = {host_id}
+        self._election.record_synced_rev(host_id, rev, known_peer_ids=known_peers)
 
     def rank_peers(
         self,
@@ -499,6 +571,85 @@ class WsHub:
         except ProxyError as exc:
             logger.warning("Proxy unregister_server(%r) failed: %s", slot_name, exc)
         self._slot_allocator.release(slot_name)
+
+    async def reconcile_stale_slots(
+        self,
+        active_host_id: str | None,
+        active_epoch: int,
+    ) -> int:
+        """Unregister and release ``SlotAllocator`` slots not owned by active host or handoff."""
+        slots = self._slot_allocator.active_slots()
+        if not slots:
+            return 0
+
+        handoff = self._handoff_state
+        in_flight_handoff = handoff.phase in (
+            "DRAINING",
+            "FLUSHING",
+            "PROMOTING",
+            "TRANSFERRING",
+        )
+
+        def _is_protected(
+            slot: AllocatedSlot,
+            cur_host: str | None,
+            cur_epoch: int,
+            cur_handoff: HandoffStateResponse,
+            cur_in_flight: bool,
+        ) -> bool:
+            if cur_host is not None and slot.host_id == cur_host and slot.epoch == cur_epoch:
+                return True
+            if cur_in_flight:
+                if (
+                    cur_handoff.target_host_id is not None
+                    and slot.host_id == cur_handoff.target_host_id
+                    and (cur_handoff.target_epoch is None or slot.epoch == cur_handoff.target_epoch)
+                ):
+                    return True
+                if (
+                    cur_handoff.phase in ("DRAINING", "FLUSHING")
+                    and cur_handoff.source_host_id is not None
+                    and slot.host_id == cur_handoff.source_host_id
+                    and (cur_handoff.source_epoch is None or slot.epoch == cur_handoff.source_epoch)
+                ):
+                    return True
+            return False
+
+        candidates = [
+            s
+            for s in slots
+            if not _is_protected(s, active_host_id, active_epoch, handoff, in_flight_handoff)
+        ]
+        if not candidates:
+            return 0
+
+        live_host = active_host_id
+        live_epoch = active_epoch
+        live_handoff = handoff
+        live_in_flight = in_flight_handoff
+        if any(s.epoch > active_epoch for s in candidates):
+            fresh = await self._session_store.get_active_session_detail()
+            live_host = (
+                fresh["host_id"]
+                if fresh["is_locked"] and isinstance(fresh["host_id"], str)
+                else None
+            )
+            live_epoch = int(fresh["host_epoch"])
+            live_handoff = self._handoff_state
+            live_in_flight = live_handoff.phase in (
+                "DRAINING",
+                "FLUSHING",
+                "PROMOTING",
+                "TRANSFERRING",
+            )
+
+        released = 0
+        for slot in candidates:
+            if _is_protected(slot, live_host, live_epoch, live_handoff, live_in_flight):
+                continue
+            await self.release_host_slot(slot.host_id, slot.epoch)
+            released += 1
+        return released
 
     async def start(self) -> None:
         """Start the periodic 1s heartbeat and suspect/dead failover monitor."""
@@ -633,11 +784,25 @@ class WsHub:
         return "unknown"
 
     def _record_auth_failure(self, client_ip: str, *, revoked_jti: str | None = None) -> None:
-        if self._auth_failure_limiter is None:
-            return
-        if revoked_jti:
-            self._auth_failure_limiter.allow(f"revoked_jti:{revoked_jti}")
-        self._auth_failure_limiter.allow(f"auth_failure:{client_ip}")
+        if revoked_jti and self._revoked_jti_limiter is not None:
+            self._revoked_jti_limiter.allow(f"revoked_jti:{revoked_jti}")
+        if self._auth_failure_limiter is not None:
+            self._auth_failure_limiter.allow(f"auth_failure:{normalize_rate_limit_ip(client_ip)}")
+
+    async def _has_valid_upgrade_api_key(self, websocket: WebSocket) -> bool:
+        """Return ``True`` when the WS HTTP upgrade already carries a valid ``X-API-Key`` (F-12)."""
+        header_key = websocket.headers.get(API_KEY_HEADER.lower()) or websocket.headers.get(
+            API_KEY_HEADER
+        )
+        if not header_key:
+            return False
+        if is_peer_token_format(header_key):
+            if self._peer_registry is None:
+                return False
+            return (await self._peer_registry.authenticate_token(header_key)) is not None
+        if self._legacy_api_key_role != "disabled" and self._api_key:
+            return TokenService.verify_api_key(header_key, self._api_key)
+        return False
 
     async def handle_connection(
         self,
@@ -669,37 +834,12 @@ class WsHub:
             return
 
         resolved_ip = self._extract_client_ip(websocket, client_ip)
+        norm_ip = normalize_rate_limit_ip(resolved_ip)
 
-        # Pre-accept guard 3: global, global pre-auth, and per-IP pre-auth connection caps (SEC-03).
-        if self._total_connections >= self._max_connections:
-            await _reject_before_accept(
-                websocket,
-                status_code=503,
-                close_code=WS_CLOSE_TRY_AGAIN_LATER,
-                reason="Server connection cap reached.",
-            )
-            return
-        total_preauth = sum(self._preauth_by_ip.values())
-        if total_preauth >= self._max_preauth_global:
-            await _reject_before_accept(
-                websocket,
-                status_code=503,
-                close_code=WS_CLOSE_TRY_AGAIN_LATER,
-                reason="Server pre-auth connection cap reached.",
-            )
-            return
-        current_preauth = self._preauth_by_ip.get(resolved_ip, 0)
-        if current_preauth >= self._max_preauth_per_ip:
-            await _reject_before_accept(
-                websocket,
-                status_code=429,
-                close_code=WS_CLOSE_TRY_AGAIN_LATER,
-                reason="Too many pending connections from IP.",
-            )
-            return
-
+        # Pre-accept guard 3: check auth-failure and duplicate-host rate limits before
+        # reserving slots or touching the peer registry.
         if self._auth_failure_limiter is not None:
-            allowed, _ = self._auth_failure_limiter.check(f"auth_failure:{resolved_ip}")
+            allowed, _ = self._auth_failure_limiter.check(f"auth_failure:{norm_ip}")
             if not allowed:
                 await _reject_before_accept(
                     websocket,
@@ -708,17 +848,87 @@ class WsHub:
                     reason="Too many authentication failures.",
                 )
                 return
+        dup_allowed, _ = self._duplicate_host_limiter.check(f"dup_host:{norm_ip}")
+        if not dup_allowed:
+            await _reject_before_accept(
+                websocket,
+                status_code=429,
+                close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                reason="Too many duplicate host attempts.",
+            )
+            return
+
+        # Pre-accept guard 4 (SRV-04): atomically check and reserve _total_connections BEFORE
+        # awaiting async credential verification so concurrent upgrades cannot race past cap.
+        if self._total_connections >= self._max_connections:
+            await _reject_before_accept(
+                websocket,
+                status_code=503,
+                close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                reason="Server connection cap reached.",
+            )
+            return
 
         self._total_connections += 1
-        self._preauth_by_ip[resolved_ip] = current_preauth + 1
-        preauth_active = True
+        preauth_active = False
+        preauth_authed_active = False
         conn: _PeerConnection | None = None
 
         try:
+            upgrade_authed = await self._has_valid_upgrade_api_key(websocket)
+            if upgrade_authed:
+                # Authenticated upgrades bypass the unauthenticated pre-auth pool (F-12)
+                # while still enforcing dedicated per-IP and global caps (SRV-04).
+                current_authed = self._preauth_authed_by_ip.get(norm_ip, 0)
+                if self._preauth_authed_total >= self._max_preauth_authed_global:
+                    await _reject_before_accept(
+                        websocket,
+                        status_code=503,
+                        close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                        reason="Server authenticated pre-auth connection cap reached.",
+                    )
+                    return
+                if current_authed >= self._max_preauth_authed_per_ip:
+                    await _reject_before_accept(
+                        websocket,
+                        status_code=429,
+                        close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                        reason="Too many pending authenticated connections from IP.",
+                    )
+                    return
+                self._preauth_authed_by_ip[norm_ip] = current_authed + 1
+                self._preauth_authed_total += 1
+                preauth_authed_active = True
+            else:
+                current_preauth = self._preauth_by_ip.get(norm_ip, 0)
+                total_preauth = sum(self._preauth_by_ip.values())
+                if total_preauth >= self._max_preauth_global:
+                    await _reject_before_accept(
+                        websocket,
+                        status_code=503,
+                        close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                        reason="Server pre-auth connection cap reached.",
+                    )
+                    return
+                if current_preauth >= self._max_preauth_per_ip:
+                    await _reject_before_accept(
+                        websocket,
+                        status_code=429,
+                        close_code=WS_CLOSE_TRY_AGAIN_LATER,
+                        reason="Too many pending connections from IP.",
+                    )
+                    return
+                self._preauth_by_ip[norm_ip] = current_preauth + 1
+                preauth_active = True
+
             await websocket.accept()
             conn = await self._authenticate_first_frame(websocket, resolved_ip)
-            self._decrement_preauth(resolved_ip)
-            preauth_active = False
+            if preauth_active:
+                self._decrement_preauth(norm_ip)
+                preauth_active = False
+            if preauth_authed_active:
+                self._decrement_preauth_authed(norm_ip)
+                preauth_authed_active = False
 
             if conn is None:
                 return
@@ -733,7 +943,9 @@ class WsHub:
             pass
         finally:
             if preauth_active:
-                self._decrement_preauth(resolved_ip)
+                self._decrement_preauth(norm_ip)
+            if preauth_authed_active:
+                self._decrement_preauth_authed(norm_ip)
             self._total_connections = max(0, self._total_connections - 1)
             if conn is not None:
                 await self._cleanup_connection(conn)
@@ -745,17 +957,26 @@ class WsHub:
         else:
             self._preauth_by_ip[client_ip] = remaining
 
-    def _decrement_postauth(self, client_ip: str) -> None:
-        remaining = self._postauth_by_ip.get(client_ip, 0) - 1
+    def _decrement_preauth_authed(self, client_ip: str) -> None:
+        self._preauth_authed_total = max(0, self._preauth_authed_total - 1)
+        remaining = self._preauth_authed_by_ip.get(client_ip, 0) - 1
         if remaining <= 0:
-            self._postauth_by_ip.pop(client_ip, None)
+            self._preauth_authed_by_ip.pop(client_ip, None)
         else:
-            self._postauth_by_ip[client_ip] = remaining
+            self._preauth_authed_by_ip[client_ip] = remaining
+
+    def _decrement_postauth(self, client_ip: str) -> None:
+        norm_ip = normalize_rate_limit_ip(client_ip)
+        remaining = self._postauth_by_ip.get(norm_ip, 0) - 1
+        if remaining <= 0:
+            self._postauth_by_ip.pop(norm_ip, None)
+        else:
+            self._postauth_by_ip[norm_ip] = remaining
 
     def _is_jti_rate_limited(self, jti: str) -> bool:
-        if self._auth_failure_limiter is None:
+        if self._revoked_jti_limiter is None:
             return False
-        allowed, _ = self._auth_failure_limiter.check(f"revoked_jti:{jti}")
+        allowed, _ = self._revoked_jti_limiter.check(f"revoked_jti:{jti}")
         return not allowed
 
     async def _authenticate_first_frame(
@@ -832,13 +1053,42 @@ class WsHub:
             )
             return None
 
-        # Verify shared API key via constant-time comparison when required/configured.
-        if self._require_api_key or self._api_key:
-            header_key = websocket.headers.get(API_KEY_HEADER.lower()) or websocket.headers.get(
-                API_KEY_HEADER
+        # Verify per-peer token (phk_<id>.<secret>) or legacy shared API key (F-01).
+        auth_principal = AuthPrincipal(peer_id=None, role="host", is_legacy=True)
+        header_key = websocket.headers.get(API_KEY_HEADER.lower()) or websocket.headers.get(
+            API_KEY_HEADER
+        )
+        supplied_key = auth_msg.api_key if auth_msg.api_key is not None else header_key
+        if is_peer_token_format(supplied_key):
+            resolved_principal = (
+                await self._peer_registry.authenticate_token(supplied_key)
+                if self._peer_registry is not None
+                else None
             )
-            supplied_key = auth_msg.api_key if auth_msg.api_key is not None else header_key
-            if not TokenService.verify_api_key(supplied_key, self._api_key):
+            if resolved_principal is None:
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=WS_CLOSE_AUTH_FAILED,
+                    reason="Invalid or revoked peer token.",
+                )
+                return None
+            if (
+                resolved_principal.peer_id is not None
+                and auth_msg.host_id != resolved_principal.peer_id
+            ):
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=4403,
+                    reason="host_id does not match authenticated peer_id.",
+                )
+                return None
+            auth_principal = resolved_principal
+        elif self._require_api_key or self._api_key:
+            if self._legacy_api_key_role == "disabled" or not TokenService.verify_api_key(
+                supplied_key, self._api_key
+            ):
                 self._record_auth_failure(client_ip)
                 await _safe_close(
                     websocket,
@@ -846,10 +1096,23 @@ class WsHub:
                     reason="Invalid API key.",
                 )
                 return None
+            auth_principal = AuthPrincipal(
+                peer_id=None,
+                role=self._legacy_api_key_role,
+                is_legacy=True,
+            )
 
         # Decode and pre-check revoked_jti before acquiring _auth_lock / SessionStore lock (SEC-30).
         decoded_token: VerifiedToken | None = None
         if auth_msg.session_token is not None:
+            if auth_principal.role != "host":
+                self._record_auth_failure(client_ip)
+                await _safe_close(
+                    websocket,
+                    code=4403,
+                    reason="Participant role cannot authenticate as Host.",
+                )
+                return None
             try:
                 decoded_token = self._session_store.decode_token(auth_msg.session_token)
             except SessionUnauthorizedError:
@@ -940,22 +1203,32 @@ class WsHub:
                     # Amendment #6 anti-eviction: never allow an unprivileged Participant claiming
                     # an occupied or currently leased host_id to evict or hijack the socket.
                     if existing is not None:
+                        self._record_auth_failure(client_ip)
+                        self._duplicate_host_limiter.allow(
+                            f"dup_host:{normalize_rate_limit_ip(client_ip)}"
+                        )
                         reject_code = WS_CLOSE_DUPLICATE_HOST
                         reject_reason = (
                             "Duplicate host_id rejected without active session ownership."
                         )
                     elif active_locked and active_host_id == auth_msg.host_id:
+                        self._record_auth_failure(client_ip)
+                        self._duplicate_host_limiter.allow(
+                            f"dup_host:{normalize_rate_limit_ip(client_ip)}"
+                        )
                         reject_code = WS_CLOSE_DUPLICATE_HOST
                         reject_reason = "Active host_id requires valid session_token."
 
+                norm_client_ip = normalize_rate_limit_ip(client_ip)
                 if reject_code is None:
-                    # SEC-03: Per-IP post-auth cap (do not penalize verified Host self-replace).
+                    # SEC-03 / SRV-08: Per-IP (/64-normalized) post-auth cap
+                    # (do not penalize verified Host self-replace).
                     replacing_same_ip = (
                         existing is not None
                         and existing.postauth_counted
-                        and existing.client_ip == client_ip
+                        and normalize_rate_limit_ip(existing.client_ip) == norm_client_ip
                     )
-                    current_postauth = self._postauth_by_ip.get(client_ip, 0) - (
+                    current_postauth = self._postauth_by_ip.get(norm_client_ip, 0) - (
                         1 if replacing_same_ip else 0
                     )
                     if current_postauth >= self._max_postauth_per_ip:
@@ -998,16 +1271,22 @@ class WsHub:
                         session_jti=session_jti if is_verified_host else None,
                         last_pong_at=now,
                         queue=asyncio.Queue(maxsize=self._outbound_queue_size),
+                        auth_role=auth_principal.role,
                         postauth_counted=True,
                     )
                     self._connections[conn.host_id] = conn
-                    self._postauth_by_ip[client_ip] = self._postauth_by_ip.get(client_ip, 0) + 1
+                    self._postauth_by_ip[norm_client_ip] = (
+                        self._postauth_by_ip.get(norm_client_ip, 0) + 1
+                    )
+                    can_host = auth_principal.role == "host"
                     self._election.register_peer(
                         conn.host_id,
-                        opt_in_host=auth_msg.opt_in_host,
-                        java_ready=auth_msg.java_ready,
+                        opt_in_host=auth_msg.opt_in_host if can_host else False,
+                        java_ready=auth_msg.java_ready if can_host else False,
                         standby_mode=(
-                            auth_msg.standby_mode if auth_msg.standby_mode is not None else "off"
+                            (auth_msg.standby_mode if auth_msg.standby_mode is not None else "off")
+                            if can_host
+                            else "off"
                         ),
                     )
 
@@ -1140,7 +1419,9 @@ class WsHub:
     async def _handle_reauth(self, conn: _PeerConnection, msg: WsReauthMessage) -> None:
         """Upgrade an existing authenticated peer socket to active Host upon JWT proof."""
         if self._auth_failure_limiter is not None:
-            ip_allowed, _ = self._auth_failure_limiter.check(f"auth_failure:{conn.client_ip}")
+            ip_allowed, _ = self._auth_failure_limiter.check(
+                f"auth_failure:{normalize_rate_limit_ip(conn.client_ip)}"
+            )
             if not ip_allowed:
                 conn.closing = True
                 await _safe_close(
@@ -1268,10 +1549,17 @@ class WsHub:
                 self._handle_pong(conn, pong, now)
             elif frame_type == "metrics":
                 metrics_msg = WsMetricsMessage.model_validate(data)
+                effective_metrics = (
+                    metrics_msg.metrics
+                    if conn.auth_role == "host"
+                    else metrics_msg.metrics.model_copy(
+                        update={"opt_in_host": False, "standby_mode": "off"}
+                    )
+                )
                 self._election.update_peer_metrics(
                     conn.host_id,
-                    metrics_msg.metrics,
-                    standby_mode=metrics_msg.metrics.standby_mode,
+                    effective_metrics,
+                    standby_mode=effective_metrics.standby_mode,
                 )
                 if (
                     conn.last_metrics_publish_at is None
@@ -1587,22 +1875,25 @@ class WsHub:
             ):
                 return False
 
-            released_epoch = await self._session_store.force_release(
-                reason,
-                expected_epoch=epoch,
-                expected_host_id=host_id,
-            )
-            if released_epoch != epoch:
-                return False
-
-            self.demote_host(host_id, expected_epoch=epoch)
-            now = self._clock()
-            self._election.record_cooldown(host_id, self._failover_cooldown_seconds, now=now)
-
             head_rev = self._get_head_rev()
+            now = self._clock()
             promoted_id = self._pick_connected_candidate(
                 exclude_host_id=host_id, head_rev=head_rev, now=now
             )
+
+            released, released_epoch = await self._session_store.force_release_checked(
+                reason,
+                expected_epoch=epoch,
+                expected_host_id=host_id,
+                reserve_for_host_id=promoted_id,
+                reserve_ttl_seconds=self._promote_timeout_seconds + 10.0,
+            )
+            if not released or released_epoch != epoch:
+                return False
+
+            self.demote_host(host_id, expected_epoch=epoch)
+            self._election.record_cooldown(host_id, self._failover_cooldown_seconds, now=now)
+
             if promoted_id is not None:
                 next_epoch_hint = released_epoch + 1
                 promote_payload: dict[str, Any] = {
@@ -1750,6 +2041,7 @@ class WsHub:
         target_slot_name: str | None,
         cooldown_target: bool,
         source_epoch: int | None = None,
+        target_epoch: int | None = None,
         release_source_slot: bool = False,
         extra_slots: Sequence[tuple[str, int]] = (),
     ) -> HandoffStateResponse:
@@ -1769,7 +2061,9 @@ class WsHub:
         slots_to_release: list[tuple[str, int]] = []
         if release_source_slot and source_epoch is not None:
             slots_to_release.append((source_host_id, source_epoch))
-        slots_to_release.extend(extra_slots)
+        for slot_host_id, slot_epoch in extra_slots:
+            if slot_host_id in (source_host_id, target_host_id):
+                slots_to_release.append((slot_host_id, slot_epoch))
 
         for slot_host_id, slot_epoch in slots_to_release:
             try:
@@ -1787,20 +2081,6 @@ class WsHub:
             released_slots.add(slot_name)
             await self.release_host_slot(slot_host_id, slot_epoch)
 
-        # Release any currently allocated slot held by an active session before fencing it.
-        active_before_fence = await self._session_store.get_active_session_detail()
-        if active_before_fence["is_locked"] and isinstance(active_before_fence["host_id"], str):
-            active_host = active_before_fence["host_id"]
-            active_epoch = int(active_before_fence["host_epoch"])
-            with contextlib.suppress(ValueError):
-                active_slot_name = format_slot_name(active_host, active_epoch)
-                if (
-                    active_slot_name not in released_slots
-                    and self._slot_allocator.get(active_slot_name) is not None
-                ):
-                    released_slots.add(active_slot_name)
-                    await self.release_host_slot(active_host, active_epoch)
-
         if cooldown_target:
             self._election.record_cooldown(
                 target_host_id,
@@ -1808,11 +2088,62 @@ class WsHub:
                 now=self._clock(),
             )
 
-        # Amendment #7: atomically release any lease held by A or B AND increment
-        # host_epoch in a single locked operation to fence late-starting Host B.
-        fenced_epoch = await self._session_store.force_release_and_bump_epoch("handoff_abort")
-        # SEC-12: Clear host privileges on all WS sockets after force-releasing and fencing.
-        self.demote_host()
+        # CR-S-04: Scope slot cleanup, fencing, and demotion strictly to the handoff's
+        # source_host_id (at source_epoch) or target_host_id (at target_epoch), or an
+        # unlocked session at active_epoch — NEVER an unrelated Host C.
+        active_before_fence = await self._session_store.get_active_session_detail()
+        active_locked = bool(active_before_fence["is_locked"])
+        active_host = (
+            active_before_fence["host_id"]
+            if isinstance(active_before_fence["host_id"], str)
+            else None
+        )
+        active_epoch = int(active_before_fence["host_epoch"])
+
+        if active_locked and active_host is not None:
+            owns_source = (
+                active_host == source_host_id
+                and source_epoch is not None
+                and active_epoch == source_epoch
+            )
+            owns_target = active_host == target_host_id and (
+                target_epoch is None or active_epoch == target_epoch
+            )
+            if owns_source or owns_target:
+                with contextlib.suppress(ValueError):
+                    active_slot_name = format_slot_name(active_host, active_epoch)
+                    if (
+                        active_slot_name not in released_slots
+                        and self._slot_allocator.get(active_slot_name) is not None
+                    ):
+                        released_slots.add(active_slot_name)
+                        await self.release_host_slot(active_host, active_epoch)
+                fenced_epoch = await self._session_store.force_release_and_bump_epoch(
+                    "handoff_abort",
+                    expected_epoch=active_epoch,
+                    expected_host_id=active_host,
+                )
+                self.demote_host(active_host, expected_epoch=active_epoch)
+                if source_epoch is not None:
+                    self.demote_host(source_host_id, expected_epoch=source_epoch)
+            else:
+                # Unrelated Host C owns the active lock: leave its slot, lease, and socket intact.
+                fenced_epoch = active_epoch
+                if source_epoch is not None:
+                    self.demote_host(source_host_id, expected_epoch=source_epoch)
+                if target_epoch is not None:
+                    self.demote_host(target_host_id, expected_epoch=target_epoch)
+        else:
+            # Session is unlocked: bump epoch conditionally at active_epoch to fence late Host B
+            # (safe no-op if another host concurrently claimed active_epoch + 1).
+            fenced_epoch = await self._session_store.force_release_and_bump_epoch(
+                "handoff_abort",
+                expected_epoch=active_epoch,
+            )
+            if source_epoch is not None:
+                self.demote_host(source_host_id, expected_epoch=source_epoch)
+            if target_epoch is not None:
+                self.demote_host(target_host_id, expected_epoch=target_epoch)
 
         abort_payload = {
             "type": "handoff_abort",
@@ -1906,6 +2237,10 @@ class WsHub:
                 if resolved_target not in self._connections:
                     raise HandoffConflictError(
                         f"Target host {resolved_target!r} is not connected on control WebSocket."
+                    )
+                if self._connections[resolved_target].auth_role != "host":
+                    raise HandoffConflictError(
+                        f"Target peer {resolved_target!r} does not have 'host' privileges."
                     )
                 # SEC-30: Refuse explicit handoff to a peer with opt_in_host=False.
                 self.sync_head_world_bytes()
@@ -2050,17 +2385,31 @@ class WsHub:
             # SEC-01: Derive target_rev strictly from server head_rev, never client flush_ack.rev.
             target_rev = self._get_head_rev()
 
-            # Demote source Host BEFORE promoting target Host (prevents dual-active Hosts).
+            # Demote source Host BEFORE promoting target Host (prevents dual-active Hosts) and
+            # atomically reserve the unlocked window for resolved_target (F-01 / F-16 / CR-S-04).
             await self.release_host_slot(source_host_id, source_epoch)
-            await self._session_store.force_release(
+            released, released_epoch = await self._session_store.force_release_checked(
                 "handoff_flush_complete",
                 expected_epoch=source_epoch,
                 expected_host_id=source_host_id,
+                reserve_for_host_id=resolved_target,
+                reserve_ttl_seconds=self._promote_timeout_seconds + 10.0,
             )
             self.demote_host(source_host_id, expected_epoch=source_epoch)
+            if not released or released_epoch != source_epoch:
+                return await self._abort_handoff_and_fence(
+                    f"Source Host lease changed during FLUSHING (expected epoch {source_epoch}, "
+                    f"current epoch {released_epoch}).",
+                    source_host_id=source_host_id,
+                    target_host_id=resolved_target,
+                    target_slot_name=None,
+                    cooldown_target=False,
+                    source_epoch=source_epoch,
+                    release_source_slot=False,
+                )
 
             # Phase 3: PROMOTING
-            next_epoch_hint = (await self._session_store.get_epoch()) + 1
+            next_epoch_hint = released_epoch + 1
             try:
                 target_slot = self._slot_allocator.allocate(resolved_target, next_epoch_hint)
             except (ProxyError, ValueError) as exc:
@@ -2070,6 +2419,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=None,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    target_epoch=next_epoch_hint,
                 )
 
             self._set_handoff_phase(
@@ -2096,6 +2447,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=True,
+                    source_epoch=source_epoch,
+                    target_epoch=next_epoch_hint,
                 )
 
             try:
@@ -2111,6 +2464,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=True,
+                    source_epoch=source_epoch,
+                    target_epoch=next_epoch_hint,
                 )
             if not promote_ack.ok:
                 return await self._abort_handoff_and_fence(
@@ -2121,6 +2476,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=True,
+                    source_epoch=source_epoch,
+                    target_epoch=next_epoch_hint,
                 )
 
             post_detail = await self._session_store.get_active_session_detail()
@@ -2128,16 +2485,14 @@ class WsHub:
             post_host = post_detail["host_id"]
             actual_epoch = int(post_detail["host_epoch"])
             if post_locked and post_host != resolved_target:
-                unexpected_slots = (
-                    ((post_host, actual_epoch),) if isinstance(post_host, str) else ()
-                )
                 return await self._abort_handoff_and_fence(
                     f"Unexpected lease owner {post_host!r} detected during PROMOTING.",
                     source_host_id=source_host_id,
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=False,
-                    extra_slots=unexpected_slots,
+                    source_epoch=source_epoch,
+                    target_epoch=next_epoch_hint,
                 )
             if post_locked and post_host == resolved_target and actual_epoch != next_epoch_hint:
                 return await self._abort_handoff_and_fence(
@@ -2147,6 +2502,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    target_epoch=actual_epoch,
                     extra_slots=((resolved_target, actual_epoch),),
                 )
             if require_target_claim and (not post_locked or post_host != resolved_target):
@@ -2156,6 +2513,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=True,
+                    source_epoch=source_epoch,
+                    target_epoch=next_epoch_hint,
                 )
 
             try:
@@ -2167,6 +2526,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    target_epoch=actual_epoch,
                 )
 
             # Phase 4: TRANSFERRING
@@ -2186,6 +2547,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    target_epoch=actual_epoch,
                 )
 
             # Phase 5: COMPLETE (SEC-01 / DRS-02: re-query active session under _auth_lock;
@@ -2193,6 +2556,7 @@ class WsHub:
             # promote session_jti=None or overwrite concurrent WsReauthMessage / demote_host()).
             phase5_abort_reason: str | None = None
             phase5_extra_slots: tuple[tuple[str, int], ...] = ()
+            phase5_target_epoch = actual_epoch
             effective_epoch = actual_epoch
             async with self._auth_lock:
                 final_detail = await self._session_store.get_active_session_detail()
@@ -2203,8 +2567,6 @@ class WsHub:
                     phase5_abort_reason = (
                         f"Unexpected lease owner {final_host!r} detected after player transfer."
                     )
-                    if isinstance(final_host, str):
-                        phase5_extra_slots = ((final_host, final_epoch),)
                 elif require_target_claim and (not final_locked or final_host != resolved_target):
                     phase5_abort_reason = "Target Host lost session lease during player transfer."
                 elif (
@@ -2217,6 +2579,7 @@ class WsHub:
                         f"({actual_epoch} -> {final_epoch})."
                     )
                     phase5_extra_slots = ((resolved_target, final_epoch),)
+                    phase5_target_epoch = final_epoch
                 else:
                     effective_epoch = (
                         final_epoch
@@ -2283,6 +2646,8 @@ class WsHub:
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
                     cooldown_target=False,
+                    source_epoch=source_epoch,
+                    target_epoch=phase5_target_epoch,
                     extra_slots=phase5_extra_slots,
                 )
 

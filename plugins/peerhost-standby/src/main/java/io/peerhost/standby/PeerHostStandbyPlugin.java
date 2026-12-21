@@ -38,7 +38,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Paper 1.21+ hot-standby plugin for PeerHost v3.
+ * Paper 1.21+ / 26.x hot-standby plugin for PeerHost v3 (Java 21 / 25 LTS).
  *
  * <p>Keeps a lightweight empty void world loaded while idling as a standby host, then accepts
  * HMAC-SHA256 authenticated loopback requests on {@code 127.0.0.1:<port>} (default {@code 25590})
@@ -198,10 +198,22 @@ public final class PeerHostStandbyPlugin extends JavaPlugin implements Listener,
                 );
             }
 
-            // Validate optional Nether/End sibling directories under Bukkit's world container
-            // (matching WorldCreator's resolution root and strictly rejecting symlinks).
-            boolean hasNether = existsAsSafeDirectory(this.worldContainerReal, worldName + "_nether");
-            boolean hasEnd = existsAsSafeDirectory(this.worldContainerReal, worldName + "_the_end");
+            // Validate optional Nether/End dimensions under Bukkit's world container, supporting
+            // both legacy sibling dirs (<world>_nether, <world>_the_end) and Minecraft 26.1+
+            // unified layout (<world>/dimensions/minecraft/{overworld,the_nether,the_end}),
+            // strictly rejecting symlinks and path escapes.
+            // Only load sibling <world>_nether / <world>_the_end via WorldCreator when those
+            // legacy sibling directories actually exist — on MC 26.1+ unified layouts, calling
+            // WorldCreator(<world>_nether) would create a bogus empty legacy folder.
+            PathGuards.DimensionLayout layout = PathGuards.discoverDimensions(
+                    this.worldContainerReal, worldName);
+            boolean loadLegacyNether = layout.hasLegacyNether();
+            boolean loadLegacyEnd = layout.hasLegacyEnd();
+            if (layout.unifiedLayout()) {
+                getLogger().info("Detected MC 26.1+ unified dimensions/minecraft layout for '"
+                        + worldName + "' (nether=" + layout.hasUnifiedNether()
+                        + ", end=" + layout.hasUnifiedEnd() + ")");
+            }
 
             PathGuards.CopyResult copiedPlayerData = null;
             if (syncPlayerData) {
@@ -213,8 +225,8 @@ public final class PeerHostStandbyPlugin extends JavaPlugin implements Listener,
                 }
             }
 
-            final boolean loadNether = hasNether;
-            final boolean loadEnd = hasEnd;
+            final boolean loadNether = loadLegacyNether;
+            final boolean loadEnd = loadLegacyEnd;
             List<String> dimensions = runOnMainThread(() -> {
                 List<String> loaded = new ArrayList<>();
                 World main = loadOrGetWorld(worldName, World.Environment.NORMAL);
@@ -233,6 +245,20 @@ public final class PeerHostStandbyPlugin extends JavaPlugin implements Listener,
                     World end = loadOrGetWorld(worldName + "_the_end", World.Environment.THE_END);
                     if (end != null) {
                         loaded.add(end.getName());
+                    }
+                }
+                if (layout.unifiedLayout()) {
+                    if (layout.hasUnifiedNether() && !loaded.contains(worldName + "_nether")) {
+                        World existingNether = Bukkit.getWorld(worldName + "_nether");
+                        if (existingNether != null) {
+                            loaded.add(existingNether.getName());
+                        }
+                    }
+                    if (layout.hasUnifiedEnd() && !loaded.contains(worldName + "_the_end")) {
+                        World existingEnd = Bukkit.getWorld(worldName + "_the_end");
+                        if (existingEnd != null) {
+                            loaded.add(existingEnd.getName());
+                        }
                     }
                 }
 
@@ -581,15 +607,6 @@ public final class PeerHostStandbyPlugin extends JavaPlugin implements Listener,
             return existing;
         }
         return Bukkit.createWorld(new WorldCreator(name).environment(environment));
-    }
-
-    private boolean existsAsSafeDirectory(Path root, String childName) throws IOException {
-        Path candidate = root.resolve(childName);
-        if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
-            return false;
-        }
-        PathGuards.resolveSafeDirectory(root, childName);
-        return true;
     }
 
     private Path resolveOrCreatePlayerDataDir(String targetWorldName) throws IOException {

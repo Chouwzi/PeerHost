@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/admin%20ui-Preact%20SPA-673AB8?style=flat-square" alt="Preact SPA" />
   <img src="https://img.shields.io/badge/tunnels-cloudflared%20%7C%20rathole%20%7C%20frp-F38020?style=flat-square" alt="Pluggable Tunnels" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4?style=flat-square" alt="Platform" />
-  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-python%20%7C%20frontend%20%7C%20java21-2EA44F?style=flat-square" alt="CI Checks" /></a>
+  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-python%20%7C%20frontend%20%7C%20java21%2F25-2EA44F?style=flat-square" alt="CI Checks" /></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-MIT-red?style=flat-square" alt="License: MIT" /></a>
 </p>
 
@@ -45,8 +45,8 @@ Xem thêm từ điển thuật ngữ tại [GLOSSARY.md](GLOSSARY.md), ghi chép
    - Thêm lệnh CLI `/handoff [target_peer_id]` (nhường Host chủ động) và `/snapshot [note]` (tạo mốc lưu thủ công).
    - Chọn loại **Tunnel** tùy nhu cầu: `cloudflared`, `rathole` (mã hóa Noise NK, ~8 MB RAM), `frp` (bắt buộc TLS, cổng động theo epoch), hoặc `none`. Hỗ trợ ghim mã băm SHA-256 của file thực thi qua `PEERHOST_TUNNEL_BIN_SHA256`.
    - Bộ **Game Proxy** chạy sẵn trên VPS trong [`deploy/`](deploy/README.md) (`minekube/gate` + `Quozul/PicoLimbo`): người chơi vào thẳng `mc.example.com:25565` bằng Minecraft gốc, không cần cài `cloudflared`, và không bị văng ra menu khi đổi Host (được giữ tạm trong phòng chờ trống PicoLimbo).
-3. **Plugin Paper 1.21+ Hot-Standby (Giai đoạn 3)**
-   - Tùy chọn `standby_mode = "hot_paper"` với plugin trong [`plugins/peerhost-standby/`](plugins/peerhost-standby/README.md): giữ sẵn JVM Paper trên một map void rỗng và nạp map sinh tồn trong khoảng ~2–5 giây qua API loopback `127.0.0.1:25590` có ký HMAC-SHA256 (nhanh hơn nhiều so với mở JVM từ đầu ~8–15 giây).
+3. **Plugin Paper 1.21+ / 26.x Hot-Standby (Giai đoạn 3)**
+   - Tùy chọn `standby_mode = "hot_paper"` với plugin trong [`plugins/peerhost-standby/`](plugins/peerhost-standby/README.md): giữ sẵn JVM Paper trên một map void rỗng và nạp map sinh tồn (hỗ trợ cả cấu trúc `<world>_nether`/`<world>_the_end` lẫn cấu trúc hợp nhất `dimensions/minecraft/...` của Minecraft `26.1+`) trong khoảng ~2–5 giây qua API loopback `127.0.0.1:25590` có ký HMAC-SHA256 (nhanh hơn nhiều so với mở JVM từ đầu ~8–15 giây).
 4. **Trang quản trị VPS (`/admin`)**
    - Giao diện web gọn nhẹ (Preact 10 + TypeScript + Vite, ~52.4 KiB gzipped JS+CSS), đã build sẵn trong `src/peerhost/server/static/` nên **không cần cài Node.js trên VPS**.
    - Gồm 8 màn hình song ngữ **Anh / Việt** (`Overview`, `Failover`, `Snapshots`, `Files`, `Addons`, `Players`, `Console`, `Settings`), phím tắt `Ctrl/Cmd+K`, chế độ Sáng/Tối/Theo hệ thống đạt chuẩn tương phản WCAG 2.1 AA/AAA, CSP chặt (không có inline `style=` hay `<script>`) và không dùng emoji.
@@ -95,7 +95,7 @@ VPS không chạy logic game hay tải chunk Minecraft nên không cần cấu h
 | :--- | :--- | :--- |
 | **CPU** | 4 nhân 3.0 GHz | 6 nhân 3.5 GHz+ |
 | **RAM** | **8 GB** (cấp 4 GB cho Java `-Xmx4G`) | **16 GB** (cấp 8 GB cho Java `-Xmx8G`; thêm ~400–700 MB nếu bật `hot_paper`) |
-| **Java** | **JDK 17** (Minecraft 1.20+) | **JDK 21 LTS** (cần cho Minecraft 1.20.5+/1.21+ và `PeerHostStandby`) |
+| **Java** | **JDK 17** (Minecraft 1.20+) | **JDK 21 LTS** (Minecraft 1.20.5+/1.21+) hoặc **JDK 25 LTS** (Minecraft 26.x); tự tải từ Adoptium (`PEERHOST_JAVA_VERSION=17\|21\|25`) |
 | **Ổ cứng** | 10 GB SSD / NVMe | 30 GB+ NVMe |
 | **Tốc độ Upload** | **10 Mbps** (2–4 người chơi) | **50 Mbps+** (8+ người chơi) |
 | **Hệ điều hành** | Windows 10/11 64-bit hoặc Linux | Windows 11 64-bit hoặc Ubuntu Linux |
@@ -238,19 +238,28 @@ Trên Coordinator, bật `PEERHOST_PROXY_ENABLED=true`, `PEERHOST_GATE_API_URL=h
 
 Máy **Host** chọn loại tunnel qua `PEERHOST_TUNNEL_PROVIDER=frp | rathole | none | cloudflared`:
 
-- **`frp`** (mặc định — độ trễ thấp đi thẳng về VPS, mở cổng động theo từng lượt đổi Host với Gate, được bảo trì và vá bảo mật thường xuyên): điền `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN` và bật xác thực CA qua `PEERHOST_FRP_TLS_TRUSTED_CA_FILE`. Có thể ghim mã băm file chạy qua `PEERHOST_TUNNEL_BIN_SHA256`.
+- **`frp`** (mặc định — độ trễ thấp đi thẳng về VPS, mở cổng động theo từng lượt đổi Host với Gate, được bảo trì và vá bảo mật thường xuyên): điền `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN` và bật xác thực CA qua `PEERHOST_FRP_TLS_TRUSTED_CA_FILE`. Có thể ghim mã băm file chạy qua `PEERHOST_TUNNEL_BIN_SHA256` và tùy chỉnh cổng Minecraft cục bộ qua `PEERHOST_LOCAL_GAME_PORT` (tự đọc `server-port` trong `server.properties`, mặc định `25565`).
 - **`rathole`** (cực nhẹ ~3–5 MB RAM trên VPS yếu `<= 512 MB`, mã hóa Noise bằng khóa công khai không cần tạo chứng chỉ TLS): điền `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN` và `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` (dùng 32 slot cố định `slot-0`..`slot-31`).
 - **`none`**: không tự mở tunnel (độ trễ thấp nhất nếu máy Host kết nối sẵn với VPS qua WireGuard/Tailscale hoặc mạng LAN).
 - **`cloudflared`** (giữ tương thích ngược v2): dùng token riêng cấp cho Host qua `PEERHOST_TUNNEL_TOKEN` (truyền bằng biến môi trường, không hiện trên dòng lệnh) hoặc file cấu hình nằm ngoài `PEERHOST_WATCH_DIR`. Có thể ghim SHA-256 qua `PEERHOST_CLOUDFLARED_SHA256`. Mặc định chặn chạy file `cloudflared` nằm trong `watch_dir/cloudflared-tunnel/` (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`).
 
+> [!NOTE]
+> **Xử lý cảnh báo nhầm PUA của Windows Defender (`WinError 225` với `frpc.exe` / `rathole.exe`):** Windows 11 Defender mặc định thường chặn nhầm file thực thi nguồn mở (`frpc.exe`, `rathole.exe`) là PUA. Không tắt toàn bộ Defender:
+> 1. Tải bản phát hành chính thức vào `<base_dir>/runtime/` và kiểm tra mã băm bằng PowerShell (`Get-FileHash .\runtime\frpc.exe -Algorithm SHA256`), hoặc chạy `peerhost-launcher --check-tunnel --tunnel-provider frp` để kiểm tra SHA-256 và chẩn đoán `WinError 225`.
+> 2. Ghim mã băm đã xác minh bằng `PEERHOST_TUNNEL_BIN_SHA256=<64-hex>` để PeerHost chặn mọi file bị sửa đổi, sau đó thêm ngoại lệ đúng phạm vi cho file đó (hoặc thư mục `runtime/`) trong **Windows Security -> Protection history / Exclusions**.
+> 3. Hoặc đặt `PEERHOST_TUNNEL_PROVIDER=none` nếu máy Host đã nối sẵn qua Tailscale, WireGuard hoặc mạng LAN.
+
+> [!NOTE]
+> **Tương thích Minecraft `26.4.1` & Java 25 LTS:** PeerHost hỗ trợ Java `17`, `21` và `25` LTS (`PEERHOST_JAVA_VERSION=25`), tự loại bỏ cờ `-XX:+ZGenerational` đã bị gỡ trên JDK 24+/25 (JEP 490), và hỗ trợ cấu trúc thư mục `dimensions/minecraft/...` của Minecraft `26.1+` trong cả đồng bộ delta Anvil lẫn `PeerHostStandby`. Khi dùng Game Proxy trên VPS (`deploy/`), lưu ý bản `minekube/gate` `v0.84.17` hiện hỗ trợ tới Minecraft `26.4` (cập nhật tag Gate khi upstream phát hành hỗ trợ giao thức `26.4.1`).
+
 > [!IMPORTANT]
 > Tuyệt đối không đặt `cert.pem`, `config.yaml`, `forwarding.secret`, `paper-global.yml`, `rathole*.toml`, `frp*.toml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*` hay `<tunnel-uuid>.json` vào trong `app/storage/world_data/` hoặc `watch_dir`. `SyncPolicy` của server sẽ chặn các file khóa này khỏi danh sách đồng bộ để người chơi khác không tải được.
 
-### 4. Plugin Paper 1.21+ Hot-Standby (`plugins/peerhost-standby/`)
+### 4. Plugin Paper 1.21+ / 26.x Hot-Standby (`plugins/peerhost-standby/`)
 
-Nếu máy dự phòng chạy Paper 1.21+ và dư khoảng ~400–700 MB RAM, bạn có thể giảm thời gian lên làm Host xuống còn ~2–5 giây:
+Nếu máy dự phòng chạy Paper 1.21+ / 26.x và dư khoảng ~400–700 MB RAM, bạn có thể giảm thời gian lên làm Host xuống còn ~2–5 giây:
 
-1. Build plugin bằng Java 21 + Maven (`mvn -B clean package` tạo ra `target/peerhost-standby-3.0.0.jar`) và chép vào thư mục `plugins/` của server Paper dự phòng.
+1. Build plugin bằng Java 21 hoặc 25 LTS + Maven (`mvn -B clean package` tạo ra `target/peerhost-standby-3.0.0.jar`) và chép vào thư mục `plugins/` của server Paper dự phòng.
 2. Cấu hình `generator: PeerHostStandby` cho map rỗng dự phòng `peerhost_void_standby` trong `bukkit.yml` (giữ `server.properties` ở map sinh tồn thật `level-name=world`), giữ khóa Velocity bên ngoài `world_dir`, và đặt `PEERHOST_STANDBY_MODE=hot_paper` trên client dự phòng.
 3. Khi khởi chạy, `ClientApp` tự tạo khóa ngẫu nhiên tạm thời 32 byte (`PEERHOST_STANDBY_SECRET`) và truyền thẳng vào biến môi trường của tiến trình Paper để xác thực HMAC-SHA256 trên `127.0.0.1:25590`.
 

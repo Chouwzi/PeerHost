@@ -152,11 +152,12 @@ def _decompress_zstd_tar(payload: bytes) -> dict[str, bytes]:
 
 
 class _FakeProxy:
-    """In-memory ProxyPort stub recording Gate ConnectRPC calls."""
+    """In-memory ProxyPort stub enforcing Gate v0.84.17 409 already_exists on duplicates."""
 
     def __init__(self, *, limbo_server: str = "limbo") -> None:
         self.limbo_server = limbo_server
         self.registered: list[tuple[str, str]] = []
+        self.active_servers: dict[str, str] = {}
         self.unregistered: list[str] = []
         self.connected: list[tuple[str, str]] = []
         self.disconnected: list[tuple[str, str]] = []
@@ -167,9 +168,18 @@ class _FakeProxy:
         self.closed = False
 
     async def register_server(self, name: str, address: str) -> None:
+        if name in self.active_servers:
+            from peerhost.server.proxy import ProxyUnavailableError
+
+            raise ProxyUnavailableError(
+                "Gate API RegisterServer failed: HTTP 409 - already_exists - "
+                f'server "{name}" already exists'
+            )
+        self.active_servers[name] = address
         self.registered.append((name, address))
 
     async def unregister_server(self, name: str) -> None:
+        self.active_servers.pop(name, None)
         self.unregistered.append(name)
 
     async def connect_player(self, player_id: str, server_name: str) -> None:
@@ -1731,11 +1741,10 @@ class TestV3AdminDashboardApis:
                 headers=hdr,
             )
             assert comp.status_code == 200
-            assert comp.json() == {
-                "path": "world/uploaded.bin",
-                "size_bytes": len(payload),
-                "rev": None,
-            }
+            comp_body = comp.json()
+            assert comp_body["path"] == "world/uploaded.bin"
+            assert comp_body["size_bytes"] == len(payload)
+            assert isinstance(comp_body["rev"], int) and comp_body["rev"] >= 1
 
             manifest = await client.get(ROUTE_WORLD_MANIFEST, headers=api_hdr)
             assert any(f["path"] == "world/uploaded.bin" for f in manifest.json()["files"])
@@ -3030,7 +3039,8 @@ class TestDifferentialReviewServerApiRegressions:
             )
             assert entry_x.last_synced_rev == 0
 
-            # DRS-05: locked over-quota rollback returns 507 and leaves head_rev unchanged at 1!
+            # BUG-V3-04 + DRS-05: rollback is blocked with 409 SESSION_LOCKED while Host holds
+            # the lock; once released, over-quota rollback returns 507 leaving head_rev at 1!
             csrf = (await _admin_login(client))["csrf_token"]
             assert (
                 await client.patch(
@@ -3039,6 +3049,19 @@ class TestDifferentialReviewServerApiRegressions:
                     headers=_origin_headers(csrf=csrf),
                 )
             ).status_code == 200
+            rb_locked = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                json={"confirm_rev": 1},
+                headers=_origin_headers(csrf=csrf),
+            )
+            assert rb_locked.status_code == 409
+            assert rb_locked.json()["code"] == "SESSION_LOCKED"
+            assert await app_on.state.snapshot_store.head_rev() == 1
+            assert app_on.state.head_rev == 1
+
+            assert (
+                await client.delete(ROUTE_WORLD_SESSION, headers=hdr)
+            ).status_code == 204
             rb = await client.post(
                 f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
                 json={"confirm_rev": 1},
@@ -3135,4 +3158,634 @@ class TestDifferentialReviewServerApiRegressions:
                 assert bad.status_code == 422, (
                     f"Expected 422 for {bad_val!r}, got {bad.status_code}"
                 )
+
+    def test_bug_v3_13_14_qa05_strict_gate_handoff_live_players_and_target_console(
+        self, tmp_path: Path
+    ) -> None:
+        """Integration: strict Gate v0.84.17 + /players/live + /handoff + target console."""
+        import concurrent.futures
+
+        from peerhost.server.proxy import GateConnectRpcAdapter
+
+        gate_servers: dict[str, str] = {"limbo": "127.0.0.1:25570"}
+        player_locations: dict[str, str] = {"uuid-alice": "limbo", "uuid-bob": "limbo"}
+        player_names: dict[str, str] = {"uuid-alice": "Alice", "uuid-bob": "Bob"}
+        register_calls: list[tuple[str, str]] = []
+
+        def strict_v084_gate(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            body = json.loads(request.content.decode("utf-8"))
+            if method == "RegisterServer":
+                name, addr = body["name"], body["address"]
+                register_calls.append((name, addr))
+                if name in gate_servers:
+                    return httpx.Response(
+                        409,
+                        json={
+                            "code": "already_exists",
+                            "message": f'server "{name}" already exists',
+                        },
+                    )
+                gate_servers[name] = addr
+                return httpx.Response(200, json={})
+            if method == "UnregisterServer":
+                name = body["name"]
+                if name not in gate_servers:
+                    return httpx.Response(
+                        404, json={"code": "not_found", "message": "server not found by name"}
+                    )
+                del gate_servers[name]
+                return httpx.Response(200, json={})
+            if method == "ListServers":
+                counts: dict[str, int] = {}
+                for srv in player_locations.values():
+                    counts[srv] = counts.get(srv, 0) + 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "servers": [
+                            {"name": n, "address": a, "players": counts.get(n, 0)}
+                            for n, a in gate_servers.items()
+                        ]
+                    },
+                )
+            if method == "ListPlayers":
+                # Mimic real Gate v0.84.17: omit server and ping fields!
+                filter_srvs = body.get("servers") or []
+                out = []
+                for pid, srv in player_locations.items():
+                    if not filter_srvs or srv in filter_srvs:
+                        out.append({"id": pid, "username": player_names[pid]})
+                return httpx.Response(200, json={"players": out})
+            if method == "ConnectPlayer":
+                pid, srv = body["player"], body["server"]
+                if pid not in player_locations or srv not in gate_servers:
+                    return httpx.Response(404, json={"code": "not_found"})
+                player_locations[pid] = srv
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={})
+
+        settings = _make_settings(
+            tmp_path,
+            proxy_enabled=True,
+            gate_api_url="http://127.0.0.1:8080",
+            ws_heartbeat_interval=5.0,
+            ws_lease_timeout=20.0,
+        )
+        app = create_app(settings)
+        gate_adapter = GateConnectRpcAdapter(
+            "http://127.0.0.1:8080",
+            transport=httpx.MockTransport(strict_v084_gate),
+        )
+        app.state.proxy = gate_adapter
+        app.state.ws_hub._proxy = gate_adapter
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+
+        with TestClient(app) as tc:
+            claim_a = tc.post(ROUTE_WORLD_SESSION, json={"host_id": "host-a"}, headers=api_hdr)
+            assert claim_a.status_code == 201
+            tok_a = claim_a.json()["token"]
+            slot_a = claim_a.json()["slot_name"]
+            assert slot_a == "host-host-a-e1"
+            player_locations["uuid-alice"] = slot_a
+
+            login = tc.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/auth/login",
+                json={"admin_key": TEST_ADMIN_KEY},
+                headers=_origin_headers(str(tc.base_url)),
+            )
+            assert login.status_code == 200
+            csrf = login.json()["csrf_token"]
+
+            # BUG-V3-14: /admin/api/players/live populates accurate server & in_limbo!
+            live = tc.get(f"{ROUTE_ADMIN_API_PREFIX}/players/live")
+            assert live.status_code == 200
+            by_name = {p["name"]: p for p in live.json()["players"]}
+            assert by_name["Alice"]["server"] == slot_a
+            assert by_name["Alice"]["in_limbo"] is False
+            assert by_name["Bob"]["server"] == "limbo"
+            assert by_name["Bob"]["in_limbo"] is True
+
+            with (
+                tc.websocket_connect(ROUTE_WORLD_WS_CONTROL) as ws_a,
+                tc.websocket_connect(ROUTE_WORLD_WS_CONTROL) as ws_b,
+            ):
+                ws_a.send_json(
+                    {
+                        "type": "auth",
+                        "host_id": "host-a",
+                        "api_key": TEST_API_KEY,
+                        "session_token": tok_a,
+                        "opt_in_host": True,
+                        "java_ready": True,
+                    }
+                )
+                assert ws_a.receive_json()["role"] == "host"
+
+                ws_b.send_json(
+                    {
+                        "type": "auth",
+                        "host_id": "host-b",
+                        "api_key": TEST_API_KEY,
+                        "opt_in_host": True,
+                        "java_ready": True,
+                    }
+                )
+                assert ws_b.receive_json()["role"] == "participant"
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_ho = pool.submit(
+                        lambda: tc.post(
+                            f"{ROUTE_ADMIN_API_PREFIX}/failover/handoff",
+                            json={"target_host_id": "host-b", "reason": "bug13-live"},
+                            headers=_origin_headers(str(tc.base_url), csrf),
+                        )
+                    )
+                    assert ws_a.receive_json()["type"] == "handoff_drain"
+                    ws_a.send_json({"type": "handoff_ack", "phase": "DRAINING", "ok": True})
+                    assert ws_a.receive_json()["type"] == "handoff_flush"
+                    ws_a.send_json({"type": "handoff_ack", "phase": "FLUSHING", "ok": True})
+
+                    promote = ws_b.receive_json()
+                    assert promote["type"] == "promote"
+                    # Real POST /world/session claims epoch 2 and registers host-host-b-e2 on Gate!
+                    claim_b = tc.post(
+                        ROUTE_WORLD_SESSION, json={"host_id": "host-b"}, headers=api_hdr
+                    )
+                    assert claim_b.status_code == 201
+                    tok_b = claim_b.json()["token"]
+                    ws_b.send_json({"type": "reauth", "session_token": tok_b})
+                    assert ws_b.receive_json() == {"type": "reauth_ok", "epoch": 2}
+                    ws_b.send_json({"type": "handoff_ack", "phase": "PROMOTING", "ok": True})
+
+                    ho_resp = fut_ho.result(timeout=5)
+                    assert ho_resp.status_code == 200, ho_resp.text
+                    assert ho_resp.json()["state"] == "COMPLETE", ho_resp.json()
+                    expected_b_addr = f"127.0.0.1:{promote['slot_port']}"
+                    assert register_calls.count(("host-host-b-e2", expected_b_addr)) == 1
+                    assert len([n for n, _ in register_calls if n == "host-host-b-e2"]) == 1
+                    assert player_locations == {
+                        "uuid-alice": "host-host-b-e2",
+                        "uuid-bob": "host-host-b-e2",
+                    }
+                    assert ws_b.receive_json()["type"] == "handoff_complete"
+
+                    # QA-05: Immediate /admin/api/console/command succeeds on promoted Host B!
+                    fut_cmd = pool.submit(
+                        lambda: tc.post(
+                            f"{ROUTE_ADMIN_API_PREFIX}/console/command",
+                            json={"command": "list"},
+                            headers=_origin_headers(str(tc.base_url), csrf),
+                        )
+                    )
+                    exec_frame = ws_b.receive_json()
+                    assert exec_frame["type"] == "console_exec"
+                    assert exec_frame["epoch"] == 2
+                    ws_b.send_json(
+                        {
+                            "type": "console_result",
+                            "req_id": exec_frame["req_id"],
+                            "ok": True,
+                            "output": "2 players online",
+                        }
+                    )
+                    cmd_resp = fut_cmd.result(timeout=5)
+                    assert cmd_resp.status_code == 200, cmd_resp.text
+                    assert cmd_resp.json()["host_id"] == "host-b"
+                    assert cmd_resp.json()["output"] == "2 players online"
+
+    async def test_bug_v3_04_admin_split_state_locked_rollback_and_auto_snapshot_commit(
+        self, tmp_path: Path
+    ) -> None:
+        """BUG-V3-04: Block locked rollback/writes (409 SESSION_LOCKED) & auto-commit mutations."""
+        settings = _make_settings(tmp_path)
+        app = create_app(settings)
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+
+        async with _open_client(app) as client:
+            csrf = (await _admin_login(client))["csrf_token"]
+            hdr = _origin_headers(csrf=csrf)
+
+            # 1. Host claims lock & commits V3 snapshot rev 1 with world/data/snap_only.txt.
+            claim = await client.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "host-live"}, headers=api_hdr
+            )
+            assert claim.status_code == 201
+            tok = claim.json()["token"]
+            host_hdr = {
+                "Authorization": f"Bearer {tok}",
+                EPOCH_HEADER: str(claim.json()["host_epoch"]),
+            }
+
+            snap_bytes = b"from-v3-snapshot-rev-1\n"
+            snap_b3 = blake3_bytes(snap_bytes)
+            wire = encode_blob_batch([(snap_b3, snap_bytes, False)])
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=wire,
+                    headers={**host_hdr, "Content-Type": "application/octet-stream"},
+                )
+            ).status_code == 201
+            commit1 = await client.post(
+                ROUTE_WORLD_SNAPSHOTS,
+                json={
+                    "expected_epoch": 1,
+                    "base_rev": 0,
+                    "files": [
+                        SnapshotFileSpec(
+                            path="world/data/snap_only.txt",
+                            mode="whole",
+                            size_bytes=len(snap_bytes),
+                            mtime_ns=1_700_000_000_000_000_000,
+                            blake3_hex=snap_b3,
+                            blob_hash=snap_b3,
+                            chunks=[],
+                        ).model_dump()
+                    ],
+                    "deleted": [],
+                },
+                headers=host_hdr,
+            )
+            assert commit1.status_code == 201
+            assert commit1.json()["rev"] == 1
+
+            # 2. Admin Files immediately reads V3 snapshot file (HTTP 200, not 404).
+            ls_resp = await client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/files", params={"path": "world/data"}
+            )
+            assert ls_resp.status_code == 200
+            assert any(e["name"] == "snap_only.txt" for e in ls_resp.json()["entries"])
+
+            read_resp = await client.get(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                params={"path": "world/data/snap_only.txt"},
+            )
+            assert read_resp.status_code == 200
+            assert read_resp.json()["content"] == "from-v3-snapshot-rev-1\n"
+
+            # 3. While active Host holds lock, Admin rollback is blocked with 409 SESSION_LOCKED
+            #    so head_rev stays at 1 and Host's next commit (base_rev=1) succeeds!
+            locked_rb = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                json={"confirm_rev": 1},
+                headers=hdr,
+            )
+            assert locked_rb.status_code == 409, locked_rb.text
+            assert locked_rb.json()["code"] == "SESSION_LOCKED"
+            assert await app.state.snapshot_store.head_rev() == 1
+
+            # Locked Admin text edit (without force) is also cleanly fenced with 409 SESSION_LOCKED.
+            locked_write = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                json={"path": "server.properties", "content": "motd=LockedEdit\n"},
+                headers=hdr,
+            )
+            assert locked_write.status_code == 409, locked_write.text
+            assert locked_write.json()["code"] == "SESSION_LOCKED"
+
+            # Host's next snapshot commit at base_rev=1 succeeds (no silent BASE_REV_MISMATCH)!
+            snap2_bytes = b"from-v3-snapshot-rev-2\n"
+            snap2_b3 = blake3_bytes(snap2_bytes)
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch([(snap2_b3, snap2_bytes, False)]),
+                    headers={**host_hdr, "Content-Type": "application/octet-stream"},
+                )
+            ).status_code == 201
+            commit2 = await client.post(
+                ROUTE_WORLD_SNAPSHOTS,
+                json={
+                    "expected_epoch": 1,
+                    "base_rev": 1,
+                    "files": [
+                        SnapshotFileSpec(
+                            path="world/data/snap_only.txt",
+                            mode="whole",
+                            size_bytes=len(snap2_bytes),
+                            mtime_ns=1_700_000_000_000_000_001,
+                            blake3_hex=snap2_b3,
+                            blob_hash=snap2_b3,
+                            chunks=[],
+                        ).model_dump()
+                    ],
+                    "deleted": [],
+                },
+                headers=host_hdr,
+            )
+            assert commit2.status_code == 201
+            assert commit2.json()["rev"] == 2
+
+            # 4. Release Host lock -> Admin mutations now auto-commit snapshots & emit SSE!
+            assert (
+                await client.delete(ROUTE_WORLD_SESSION, headers=host_hdr)
+            ).status_code == 204
+
+            app.state.recent_events.clear()
+            save_props = await client.put(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                json={"path": "server.properties", "content": "motd=UnifiedV3\n"},
+                headers=hdr,
+            )
+            assert save_props.status_code == 200, save_props.text
+            rev_after_props = save_props.json()["rev"]
+            assert isinstance(rev_after_props, int) and rev_after_props == 3
+            events_props = [ev["event"] for ev in app.state.recent_events]
+            assert "snapshot_committed" in events_props
+            assert "resync_required" in events_props
+
+            # Latest snapshot includes BOTH server.properties & preserved world/data/snap_only.txt!
+            snap3, _ = await app.state.snapshot_store.get_snapshot(rev_after_props)
+            snap3_paths = {f.path for f in snap3.files}
+            assert "world/data/snap_only.txt" in snap3_paths
+            assert "server.properties" in snap3_paths
+
+            # Chunked upload auto-commits rev 4.
+            up_data = b"uploaded-admin-asset"
+            init_r = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/init",
+                json={
+                    "path": "world/admin_note.bin",
+                    "total_bytes": len(up_data),
+                    "chunk_size": 64,
+                },
+                headers=hdr,
+            )
+            assert init_r.status_code == 201
+            uid = init_r.json()["upload_id"]
+            assert (
+                await client.post(
+                    f"{ROUTE_ADMIN_API_PREFIX}/files/upload/chunk",
+                    content=up_data,
+                    headers={
+                        **hdr,
+                        "Content-Type": "application/octet-stream",
+                        "X-Upload-Id": uid,
+                        "X-Chunk-Index": "0",
+                    },
+                )
+            ).status_code == 200
+            comp_r = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete",
+                json={"upload_id": uid, "blake3_hex": blake3_bytes(up_data)},
+                headers=hdr,
+            )
+            assert comp_r.status_code == 200
+            assert comp_r.json()["rev"] == 4
+
+            # Addon upload + toggle + delete each auto-commit snapshots.
+            jar_bytes = _build_plugin_jar(name="UnifiedPlugin", version="1.0.0")
+            addon_up = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/addons/plugins/upload",
+                content=jar_bytes,
+                headers={
+                    **hdr,
+                    "Content-Type": "application/octet-stream",
+                    "X-Filename": "UnifiedPlugin-1.0.0.jar",
+                },
+            )
+            assert addon_up.status_code == 201
+            assert addon_up.json()["rev"] == 5
+
+            # Player list mutation auto-commits snapshot rev 6.
+            wl_resp = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/players/whitelist",
+                json={"name": "Notch"},
+                headers=hdr,
+            )
+            assert wl_resp.status_code == 200
+            assert await app.state.snapshot_store.head_rev() == 6
+
+            # 5. Unlocked rollback to rev 1 succeeds, commits rev 7, and materializes world_data!
+            rb_ok = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/snapshots/1/rollback",
+                json={"confirm_rev": 1},
+                headers=hdr,
+            )
+            assert rb_ok.status_code == 200, rb_ok.text
+            assert rb_ok.json()["new_rev"] == 7
+            assert (
+                settings.resolved_world_dir / "world" / "data" / "snap_only.txt"
+            ).read_bytes() == snap_bytes
+
+    async def test_round2_audit_fixes_dr01_dr02_dr03_dr04_admin_lock_fencing_and_64k_chunks(
+        self, tmp_path: Path
+    ) -> None:
+        """FIX-R1-01..04: fixed_64k chunks, upload/complete TOCTOU, dir tombstones, mkdir lock."""
+        from unittest.mock import patch
+
+        from peerhost.server.snapshot_store import SnapshotValidationError
+
+        settings = _make_settings(tmp_path)
+        app = create_app(settings)
+        api_hdr = {API_KEY_HEADER: TEST_API_KEY}
+
+        async with _open_client(app) as client:
+            csrf = (await _admin_login(client))["csrf_token"]
+            hdr = _origin_headers(csrf=csrf)
+
+            # Seed V3 commit history (rev 1) with a nested folder containing uploadable files.
+            claim = await client.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "host-r2"}, headers=api_hdr
+            )
+            assert claim.status_code == 201
+            tok = claim.json()["token"]
+            host_hdr = {
+                "Authorization": f"Bearer {tok}",
+                EPOCH_HEADER: str(claim.json()["host_epoch"]),
+            }
+            a_bytes = b"nested-a"
+            b_bytes = b"nested-b"
+            a_b3 = blake3_bytes(a_bytes)
+            b_b3 = blake3_bytes(b_bytes)
+            assert (
+                await client.post(
+                    ROUTE_WORLD_BLOBS_BATCH,
+                    content=encode_blob_batch([(a_b3, a_bytes, False), (b_b3, b_bytes, False)]),
+                    headers={**host_hdr, "Content-Type": "application/octet-stream"},
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    ROUTE_WORLD_SNAPSHOTS,
+                    json={
+                        "expected_epoch": 1,
+                        "base_rev": 0,
+                        "files": [
+                            SnapshotFileSpec(
+                                path="world/dir_del/a.txt",
+                                mode="whole",
+                                size_bytes=len(a_bytes),
+                                mtime_ns=1_700_000_000_000_000_000,
+                                blake3_hex=a_b3,
+                                blob_hash=a_b3,
+                                chunks=[],
+                            ).model_dump(),
+                            SnapshotFileSpec(
+                                path="world/dir_ren/b.txt",
+                                mode="whole",
+                                size_bytes=len(b_bytes),
+                                mtime_ns=1_700_000_000_000_000_000,
+                                blake3_hex=b_b3,
+                                blob_hash=b_b3,
+                                chunks=[],
+                            ).model_dump(),
+                        ],
+                        "deleted": [],
+                    },
+                    headers=host_hdr,
+                )
+            ).status_code == 201
+
+            # FIX-R1-04 (DR-04): POST /admin/api/files/mkdir blocked with 409 SESSION_LOCKED.
+            locked_mkdir = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/mkdir",
+                json={"path": "locked_dir"},
+                headers=hdr,
+            )
+            assert locked_mkdir.status_code == 409, locked_mkdir.text
+            assert locked_mkdir.json()["code"] == "SESSION_LOCKED"
+            assert not (settings.resolved_world_dir / "locked_dir").exists()
+
+            # Release lock so upload/init + upload/chunk succeed.
+            assert (
+                await client.delete(ROUTE_WORLD_SESSION, headers=host_hdr)
+            ).status_code == 204
+
+            # FIX-R1-02 (DR-02 / SEC-R1-01): TOCTOU upload/init (unlocked) -> Host claims lock
+            # -> upload/complete MUST fail with 409 SESSION_LOCKED without mutating world_data!
+            toctou_data = b"toctou-payload"
+            init_r = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/init",
+                json={
+                    "path": "world/toctou.txt",
+                    "total_bytes": len(toctou_data),
+                    "chunk_size": 64,
+                },
+                headers=hdr,
+            )
+            assert init_r.status_code == 201
+            uid = init_r.json()["upload_id"]
+            assert (
+                await client.post(
+                    f"{ROUTE_ADMIN_API_PREFIX}/files/upload/chunk",
+                    content=toctou_data,
+                    headers={
+                        **hdr,
+                        "Content-Type": "application/octet-stream",
+                        "X-Upload-Id": uid,
+                        "X-Chunk-Index": "0",
+                    },
+                )
+            ).status_code == 200
+
+            # Host claims lock between upload/chunk and upload/complete!
+            claim2 = await client.post(
+                ROUTE_WORLD_SESSION, json={"host_id": "host-r2"}, headers=api_hdr
+            )
+            assert claim2.status_code == 201
+            host_hdr2 = {
+                "Authorization": f"Bearer {claim2.json()['token']}",
+                EPOCH_HEADER: str(claim2.json()["host_epoch"]),
+            }
+            comp_locked = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete",
+                json={"upload_id": uid, "blake3_hex": blake3_bytes(toctou_data)},
+                headers=hdr,
+            )
+            assert comp_locked.status_code == 409, comp_locked.text
+            assert comp_locked.json()["code"] == "SESSION_LOCKED"
+            assert not (settings.resolved_world_dir / "world" / "toctou.txt").exists()
+
+            # Release lock; completing the upload now succeeds and auto-commits a snapshot!
+            assert (
+                await client.delete(ROUTE_WORLD_SESSION, headers=host_hdr2)
+            ).status_code == 204
+            comp_ok = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete",
+                json={"upload_id": uid, "blake3_hex": blake3_bytes(toctou_data)},
+                headers=hdr,
+            )
+            assert comp_ok.status_code == 200, comp_ok.text
+            assert isinstance(comp_ok.json()["rev"], int)
+
+            # FIX-R1-03 (DR-03): Recursive dir delete & dir rename tombstone nested v3 children!
+            (settings.resolved_world_dir / "world" / "dir_del").mkdir(parents=True, exist_ok=True)
+            (settings.resolved_world_dir / "world" / "dir_del" / "a.txt").write_bytes(a_bytes)
+            (settings.resolved_world_dir / "world" / "dir_ren").mkdir(parents=True, exist_ok=True)
+            (settings.resolved_world_dir / "world" / "dir_ren" / "b.txt").write_bytes(b_bytes)
+
+            del_dir = await client.delete(
+                f"{ROUTE_ADMIN_API_PREFIX}/files",
+                params={"path": "world/dir_del", "recursive": "true"},
+                headers=hdr,
+            )
+            assert del_dir.status_code == 200, del_dir.text
+            snap_after_del, _ = await app.state.snapshot_store.get_snapshot(None)
+            assert "world/dir_del/a.txt" not in {f.path for f in snap_after_del.files}
+
+            ren_dir = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/rename",
+                json={"source": "world/dir_ren", "destination": "world/dir_renamed"},
+                headers=hdr,
+            )
+            assert ren_dir.status_code == 200, ren_dir.text
+            snap_after_ren, _ = await app.state.snapshot_store.get_snapshot(None)
+            ren_paths = {f.path for f in snap_after_ren.files}
+            assert "world/dir_ren/b.txt" not in ren_paths
+            assert "world/dir_renamed/b.txt" in ren_paths
+
+            # FIX-R1-01 (DR-01 / SEC-R1-02): Large non-.mca uses fixed_64k (16x fewer chunks),
+            # SnapshotStore max_file_assembly_bytes >= settings.max_upload_bytes, and
+            # SnapshotValidationError returns clean 400 (never unhandled HTTP 500).
+            assert app.state.snapshot_store._max_file_assembly_bytes >= settings.max_upload_bytes
+            big_payload = b"Z" * (140 * 1024 + 17)
+            init_big = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/init",
+                json={
+                    "path": "world/large_asset.bin",
+                    "total_bytes": len(big_payload),
+                    "chunk_size": 256 * 1024,
+                },
+                headers=hdr,
+            )
+            assert init_big.status_code == 201
+            uid_big = init_big.json()["upload_id"]
+            assert (
+                await client.post(
+                    f"{ROUTE_ADMIN_API_PREFIX}/files/upload/chunk",
+                    content=big_payload,
+                    headers={
+                        **hdr,
+                        "Content-Type": "application/octet-stream",
+                        "X-Upload-Id": uid_big,
+                        "X-Chunk-Index": "0",
+                    },
+                )
+            ).status_code == 200
+            comp_big = await client.post(
+                f"{ROUTE_ADMIN_API_PREFIX}/files/upload/complete",
+                json={"upload_id": uid_big, "blake3_hex": blake3_bytes(big_payload)},
+                headers=hdr,
+            )
+            assert comp_big.status_code == 200, comp_big.text
+            snap_big, _ = await app.state.snapshot_store.get_snapshot(comp_big.json()["rev"])
+            big_spec = next(f for f in snap_big.files if f.path == "world/large_asset.bin")
+            assert big_spec.mode == "fixed_64k"
+            assert len(big_spec.chunks) == 3  # 64K + 64K + 12K+17 (instead of 36 fixed_4k chunks)
+
+            # Simulated SnapshotValidationError inside commit returns structured 400, never 500!
+            with patch.object(
+                app.state.snapshot_store,
+                "commit_snapshot",
+                side_effect=SnapshotValidationError("simulated chunk cap exceeded"),
+            ):
+                bad_snap = await client.put(
+                    f"{ROUTE_ADMIN_API_PREFIX}/files/content",
+                    json={"path": "server.properties", "content": "motd=ValidationErr\n"},
+                    headers=hdr,
+                )
+            assert bad_snap.status_code == 400, bad_snap.text
+            assert bad_snap.json()["code"] == "VALIDATION_ERROR"
 

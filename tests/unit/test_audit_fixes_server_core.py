@@ -961,7 +961,7 @@ class TestCrS03AndDrC06BodyLimitsAndStreaming:
             "big.dat", large_file, st, max_upload_bytes=1024 * 1024
         )
         assert total_len == len(payload)
-        assert spec.mode == "fixed_4k"
+        assert spec.mode == "fixed_64k"
         assert spec.size_bytes == len(payload)
         assert spec.blake3_hex == blake3_bytes(payload)
         reassembled = b"".join(blobs[c.blob_hash] for c in spec.chunks)

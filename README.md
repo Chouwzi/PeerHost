@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/admin%20ui-Preact%20SPA-673AB8?style=flat-square" alt="Preact SPA" />
   <img src="https://img.shields.io/badge/tunnels-cloudflared%20%7C%20rathole%20%7C%20frp-F38020?style=flat-square" alt="Pluggable Tunnels" />
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4?style=flat-square" alt="Platform" />
-  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-python%20%7C%20frontend%20%7C%20java21-2EA44F?style=flat-square" alt="CI Checks" /></a>
+  <a href=".github/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-python%20%7C%20frontend%20%7C%20java21%2F25-2EA44F?style=flat-square" alt="CI Checks" /></a>
   <a href="LICENSE.md"><img src="https://img.shields.io/badge/license-MIT-red?style=flat-square" alt="License: MIT" /></a>
 </p>
 
@@ -45,8 +45,8 @@ Core domain terminology lives in [GLOSSARY.md](GLOSSARY.md), architectural decis
    - Coordinated `/handoff [target_peer_id]` and `/snapshot [note]` CLI commands.
    - Pluggable reverse **Tunnel** providers: `cloudflared`, `rathole` (Noise NK, ~8 MB RSS), `frp` (forced TLS, dynamic per-epoch ports), or `none`, with optional SHA-256 binary pinning (`PEERHOST_TUNNEL_BIN_SHA256`).
    - Ready-to-run VPS **Game Proxy** stack under [`deploy/`](deploy/README.md) (`minekube/gate` + `Quozul/PicoLimbo`), removing the need for players to run `cloudflared access tcp`.
-3. **Paper 1.21+ Hot-Standby Plugin (Phase 3)**
-   - Optional `standby_mode = "hot_paper"` companion plugin under [`plugins/peerhost-standby/`](plugins/peerhost-standby/README.md) keeps a Paper JVM warm on an empty void dummy world and loads the synced survival world in ~2–5s over an HMAC-SHA256 authenticated loopback control endpoint (`127.0.0.1:25590`).
+3. **Paper 1.21+ / 26.x Hot-Standby Plugin (Phase 3)**
+   - Optional `standby_mode = "hot_paper"` companion plugin under [`plugins/peerhost-standby/`](plugins/peerhost-standby/README.md) keeps a Paper JVM warm on an empty void dummy world and loads the synced survival world (both legacy `<world>_nether`/`<world>_the_end` and Minecraft `26.1+` `dimensions/minecraft/...` layouts) in ~2–5s over an HMAC-SHA256 authenticated loopback control endpoint (`127.0.0.1:25590`).
 4. **Fail-Closed VPS Admin Console (`/admin`)**
    - Prebuilt Preact 10 + TypeScript + Vite SPA (~52.4 KiB gzipped JS+CSS, committed under `src/peerhost/server/static/` — zero Node.js required on the VPS).
    - 8 bilingual (**EN / VI**) views (`Overview`, `Failover`, `Snapshots`, `Files`, `Addons`, `Players`, `Console`, `Settings`) plus `Ctrl/Cmd+K` jump palette, Light/Dark/System flat WCAG 2.1 AA/AAA palette, strict CSP (zero inline `style=` or `<script>`), and zero emojis.
@@ -95,7 +95,7 @@ The Coordinator Server does not run Minecraft game logic or chunk ticking.
 | :--- | :--- | :--- |
 | **Processor (CPU)** | Quad-Core 3.0 GHz | Hexa-Core 3.5 GHz+ |
 | **System Memory (RAM)** | **8 GB RAM** (4 GB Java heap `-Xmx4G`) | **16 GB RAM** (8 GB Java heap `-Xmx8G`; +400–700 MB idle if `hot_paper`) |
-| **Java Runtime** | **JDK 17** (Minecraft 1.20+) | **JDK 21 LTS** (required for Minecraft 1.20.5+/1.21+ & `PeerHostStandby`) |
+| **Java Runtime** | **JDK 17** (Minecraft 1.20+) | **JDK 21 LTS** (Minecraft 1.20.5+/1.21+) or **JDK 25 LTS** (Minecraft 26.x); auto-provisioned from Adoptium (`PEERHOST_JAVA_VERSION=17\|21\|25`) |
 | **Storage Media** | 10 GB SSD / NVMe | 30 GB+ NVMe |
 | **Upload Speed** | **10 Mbps** (2–4 players) | **50 Mbps+** (8+ players) |
 | **Operating System** | Windows 10/11 64-bit or Linux | Windows 11 64-bit or Ubuntu Linux |
@@ -238,19 +238,28 @@ Set `PEERHOST_PROXY_ENABLED=true`, `PEERHOST_GATE_API_URL=http://127.0.0.1:8080`
 
 Active **Host** clients support `PEERHOST_TUNNEL_PROVIDER=frp | rathole | none | cloudflared`:
 
-- **`frp`** (default — best balance of direct low latency, dynamic per-epoch Gate failover slots, active security maintenance, and CA-verified TLS/mTLS): configure `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, and `PEERHOST_FRP_TLS_TRUSTED_CA_FILE`. Optionally pin the binary digest via `PEERHOST_TUNNEL_BIN_SHA256`.
+- **`frp`** (default — best balance of direct low latency, dynamic per-epoch Gate failover slots, active security maintenance, and CA-verified TLS/mTLS): configure `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, and `PEERHOST_FRP_TLS_TRUSTED_CA_FILE`. Optionally pin the binary digest via `PEERHOST_TUNNEL_BIN_SHA256` and customize the forwarded Minecraft port via `PEERHOST_LOCAL_GAME_PORT` (auto-reads `server.properties` `server-port`, fallback `25565`).
 - **`rathole`** (ultra-low ~3–5 MB VPS RAM, Noise X25519 pinned public key without TLS certs): configure `PEERHOST_TUNNEL_SERVER_ADDR`, `PEERHOST_TUNNEL_AUTH_TOKEN`, and `PEERHOST_RATHOLE_REMOTE_PUBLIC_KEY` (uses static `slot-0`..`slot-31` in `deploy/rathole-server.toml.example`).
 - **`none`**: skips spawning a reverse-tunnel daemon (lowest possible latency when Host PCs connect over WireGuard/Tailscale or LAN).
 - **`cloudflared`** (legacy v2 compatibility): supply a narrow-scoped run token via `PEERHOST_TUNNEL_TOKEN` (passed via env var, never CLI argv) or external config files strictly outside `PEERHOST_WATCH_DIR`. Optionally pin a binary hash with `PEERHOST_CLOUDFLARED_SHA256`. Synced `watch_dir/cloudflared-tunnel/` binaries are disabled by default (`PEERHOST_ALLOW_WORLD_CLOUDFLARED=false`).
 
+> [!NOTE]
+> **Windows Defender PUA False Positives (`WinError 225` on `frpc.exe` / `rathole.exe`):** Stock Windows 11 Defender frequently flags official open-source reverse-tunnel binaries (`frpc.exe`, `rathole.exe`) as PUA. Never disable Defender globally:
+> 1. Download the official release into `<base_dir>/runtime/` and verify its checksum in PowerShell (`Get-FileHash .\runtime\frpc.exe -Algorithm SHA256`), or run `peerhost-launcher --check-tunnel --tunnel-provider frp` to compute/verify the SHA-256 digest and diagnose `WinError 225`.
+> 2. Pin the verified digest with `PEERHOST_TUNNEL_BIN_SHA256=<64-hex>` so PeerHost refuses any tampered binary, then add a scoped exclusion for that exact binary (or `runtime/` folder) in **Windows Security -> Protection history / Exclusions**.
+> 3. Alternatively, set `PEERHOST_TUNNEL_PROVIDER=none` when hosting over Tailscale, WireGuard, or LAN.
+
+> [!NOTE]
+> **Minecraft `26.4.1` & Java 25 LTS Compatibility:** PeerHost supports Java `17`, `21`, and `25` LTS (`PEERHOST_JAVA_VERSION=25`), automatically strips removed `-XX:+ZGenerational` on JDK 24+/25 (JEP 490), and supports Minecraft `26.1+` `dimensions/minecraft/...` world layouts in both Anvil delta sync and `PeerHostStandby`. When using the optional VPS Game Proxy (`deploy/`), note that upstream `minekube/gate` `v0.84.17` currently supports up to Minecraft `26.4` (update the pinned Gate tag once upstream ships `26.4.1` protocol support).
+
 > [!IMPORTANT]
 > Never place `cert.pem`, `config.yaml`, `forwarding.secret`, `paper-global.yml`, `rathole*.toml`, `frp*.toml`, `*.key`, `*.p12`/`*.pfx`/`*.jks`, `.env*`, or `<tunnel-uuid>.json` inside `app/storage/world_data/` or `watch_dir`. `SyncPolicy` blocks host credentials from manifests and downloads.
 
-### 4. Paper 1.21+ Hot-Standby Plugin (`plugins/peerhost-standby/`)
+### 4. Paper 1.21+ / 26.x Hot-Standby Plugin (`plugins/peerhost-standby/`)
 
-For ~2–5s world promotion on Paper 1.21+ standby machines (~400–700 MB idle RAM):
+For ~2–5s world promotion on Paper 1.21+ / 26.x standby machines (~400–700 MB idle RAM):
 
-1. Build `plugins/peerhost-standby` with Java 21 + Maven (`mvn -B clean package` -> `target/peerhost-standby-3.0.0.jar`) and copy the JAR into the standby Paper server's `plugins/` folder.
+1. Build `plugins/peerhost-standby` with Java 21 or 25 LTS + Maven (`mvn -B clean package` -> `target/peerhost-standby-3.0.0.jar`) and copy the JAR into the standby Paper server's `plugins/` folder.
 2. Configure the empty void generator (`generator: PeerHostStandby`) for the standby dummy world (`peerhost_void_standby` by default) in `bukkit.yml`, keep `server.properties` pointing at your real survival world (`level-name=world`), keep Velocity forwarding secrets outside `world_dir`, and set `PEERHOST_STANDBY_MODE=hot_paper` on the standby client.
 3. On startup, `ClientApp` automatically injects an ephemeral 32-byte random `PEERHOST_STANDBY_SECRET` into the Paper child process environment for HMAC-SHA256 loopback authentication (`127.0.0.1:25590`).
 

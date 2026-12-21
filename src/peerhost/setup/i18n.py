@@ -63,6 +63,16 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "backend_opt_vanilla": (
             "  [2] Pure Vanilla server.jar (khong ho tro Velocity forwarding, UUID offline)"
         ),
+        "online_mode_header": "Che do xac thuc tai khoan Minecraft (Minekube Gate):",
+        "online_mode_prompt": (
+            "Bat xac thuc Mojang chinh hang (onlineMode=true, khuyen nghi)? [Y/n]: "
+        ),
+        "offline_mode_warning": (
+            "CANH BAO BAO MAT (Offline Mode): onlineMode=false va forceKeyAuthentication=false "
+            "se tat xac thuc Mojang. Bat ky ai ket noi duoc toi cong 25565 deu co the gia mao ten "
+            "nguoi choi (bao gom ca OP). Chi dung tren mang LAN/Tailscale/VPN tin cay hoac cai "
+            "them plugin xac thuc."
+        ),
         "admin_header": "Buoc 5/6 -- Trang web quan tri VPS (/admin):",
         "admin_prompt": "Bat trang web quan tri /admin va tu sinh mat khau? [Y/n]: ",
         "runtime_header": "Buoc 6/6 -- Cach chay PeerHost Coordinator (.venv):",
@@ -72,6 +82,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "Tu dong mo dung cac cong can thiet bang UFW (luon giu cong SSH {ssh_port}/tcp)? "
             "[y/N]: "
         ),
+        "ufw_interface_prompt": (
+            "Gioi han cac quy tac UFW theo card mang tuy chon "
+            "(vi du: tailscale0, wg0; bo trong de ap dung moi card mang)"
+        ),
         "review_header": "Tom tat cau hinh truoc khi thuc hien:",
         "review_api_url": "  Dia chi API / Sync   : {url}",
         "review_admin_url": "  Web quan tri /admin  : {url}",
@@ -79,8 +93,11 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "review_antikick": "  Chong vang game      : {val}",
         "review_tunnel": "  Tunnel               : {val}",
         "review_backend": "  Loai server MC       : {val}",
+        "review_online_mode": "  Xac thuc Mojang      : {val}",
+        "review_gate_quota": "  Gioi han ket noi Gate: {val}",
         "review_runtime": "  Chay Coordinator     : {val}",
         "review_ufw": "  Tuong lua UFW        : {val}",
+        "review_ufw_interface": "  Card mang UFW        : {iface}",
         "review_ports": "  Cac cong cong cong   : {ports}",
         "confirm_apply": "Xac nhan ghi cau hinh va khoi chay? [Y/n]: ",
         "cancelled": "Da huy cai dat. Khong co thay doi nao duoc ap dung.",
@@ -93,6 +110,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "Che do --dry-run: Da ghi & kiem chung file cau hinh, khong khoi dong dich vu that."
         ),
         "done_header": "Hoan tat cai dat PeerHost!",
+        "failed_header": "Cai dat PeerHost THAT BAI -- hay khac phuc cac loi o tren va chay lai!",
+        "failed_files_note": (
+            "  Cac tep cau hinh da duoc ghi tai {path}, nhung co buoc khoi chay dich vu that bai."
+        ),
         "done_mc": "  Vao Minecraft (ban be chi can nhap): {addr}",
         "done_admin": "  Trang quan tri /admin              : {url}",
         "done_admin_key": "  Mat khau /admin (hien 1 lan, luu tai deploy/.env): {key}",
@@ -115,6 +136,7 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "health_gate": "  Gate ConnectRPC (127.0.0.1:8080)     : {status}",
         "health_https": "  HTTPS public ({url}/health)          : {status}",
         "port_conflict_warn": "CANH BAO: Phat hien cong dang bi tien trinh khac chiem: {ports}",
+        "port_conflict_detail": "  - {detail}",
         "no_existing_install": (
             "Chua tim thay deploy/.env. Hay chay ./setup.sh de cai dat lan dau."
         ),
@@ -150,6 +172,22 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "   - Paper/Purpur: config/paper-global.yml -> proxies.velocity.enabled: true,\n"
             "     online-mode: true, secret: <noi-dung-velocity-forwarding.secret>\n"
             "   - Fabric: cai mod FabricProxy-Lite va dien cung secret do."
+        ),
+        "guide_velocity_offline_body": (
+            "   Trong server.properties: dat online-mode=false VA server-ip=127.0.0.1\n"
+            "   (tranh de cong backend mo ra mang LAN).\n"
+            "   Doc khoa bi mat trong tep velocity-forwarding.secret (chmod 600, "
+            "TUYET DOI khong bo vao world_dir hay gui cho nguoi choi thuong).\n"
+            "   - Paper/Purpur (Che do Offline): config/paper-global.yml ->\n"
+            "     proxies.velocity.enabled: true, proxies.velocity.online-mode: false,\n"
+            "     secret: <noi-dung-velocity-forwarding.secret>\n"
+            "   - Fabric: cai mod FabricProxy-Lite va dien cung secret do.\n"
+            "   CANH BAO BAO MAT: Che do Offline tat xac thuc Mojang; chi su dung tren\n"
+            "   mang LAN/Tailscale/VPN tin cay hoac voi plugin dang nhap."
+        ),
+        "guide_offline_warning": (
+            "   CANH BAO BAO MAT: Che do Offline (onlineMode: false) da duoc bat tren Gate.\n"
+            "   Khong mo cong 25565 cong khai khi chua co VPN/Tailscale hoac plugin xac thuc."
         ),
         "guide_vanilla_note": (
             "4. Ban da chon Pure Vanilla: dat online-mode=false va server-ip=127.0.0.1 "
@@ -215,6 +253,16 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "backend_opt_vanilla": (
             "  [2] Pure Vanilla server.jar (no Velocity forwarding, offline UUIDs)"
         ),
+        "online_mode_header": "Minecraft account authentication (Minekube Gate):",
+        "online_mode_prompt": (
+            "Require Mojang online authentication (onlineMode=true, recommended)? [Y/n]: "
+        ),
+        "offline_mode_warning": (
+            "SECURITY WARNING (Offline Mode): onlineMode=false and forceKeyAuthentication=false "
+            "disable Mojang authentication. Anyone who can reach port 25565 can impersonate any "
+            "username (including server OPs). Use ONLY on trusted LAN/Tailscale/VPN networks or "
+            "with a dedicated authentication plugin."
+        ),
         "admin_header": "Step 5/6 -- VPS Admin Web Dashboard (/admin):",
         "admin_prompt": "Enable /admin dashboard and auto-generate admin password? [Y/n]: ",
         "runtime_header": "Step 6/6 -- Coordinator runtime (.venv):",
@@ -224,6 +272,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "Automatically configure UFW for required ports only "
             "(always allows SSH {ssh_port}/tcp)? [y/N]: "
         ),
+        "ufw_interface_prompt": (
+            "Optional UFW network interface scope "
+            "(e.g., tailscale0, wg0; leave empty for all interfaces)"
+        ),
         "review_header": "Review configuration before applying:",
         "review_api_url": "  Coordinator API URL  : {url}",
         "review_admin_url": "  Admin dashboard URL  : {url}",
@@ -231,8 +283,11 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "review_antikick": "  Zero-kick failover   : {val}",
         "review_tunnel": "  Reverse tunnel       : {val}",
         "review_backend": "  Minecraft backend    : {val}",
+        "review_online_mode": "  Mojang online mode   : {val}",
+        "review_gate_quota": "  Gate quota profile   : {val}",
         "review_runtime": "  Coordinator runtime  : {val}",
         "review_ufw": "  UFW firewall         : {val}",
+        "review_ufw_interface": "  UFW interface scope  : {iface}",
         "review_ports": "  Public ports         : {ports}",
         "confirm_apply": "Write configuration and start services? [Y/n]: ",
         "cancelled": "Setup cancelled. No changes were applied.",
@@ -245,6 +300,10 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "Dry-run mode: configuration files written and validated; no live services started."
         ),
         "done_header": "PeerHost setup complete!",
+        "failed_header": "PeerHost setup FAILED -- resolve the errors above and re-run!",
+        "failed_files_note": (
+            "  Config files were written under {path}, but one or more setup steps failed."
+        ),
         "done_mc": "  Minecraft join address             : {addr}",
         "done_admin": "  Admin dashboard (/admin)           : {url}",
         "done_admin_key": "  Admin password (shown once, saved in deploy/.env): {key}",
@@ -267,6 +326,7 @@ MESSAGES: dict[Language, dict[str, str]] = {
         "health_gate": "  Gate ConnectRPC (127.0.0.1:8080)     : {status}",
         "health_https": "  Public HTTPS ({url}/health)          : {status}",
         "port_conflict_warn": "WARNING: Required ports already in use by another process: {ports}",
+        "port_conflict_detail": "  - {detail}",
         "no_existing_install": (
             "No deploy/.env found yet. Run ./setup.sh to perform initial setup."
         ),
@@ -302,6 +362,22 @@ MESSAGES: dict[Language, dict[str, str]] = {
             "   - Paper/Purpur: config/paper-global.yml -> proxies.velocity.enabled: true,\n"
             "     online-mode: true, secret: <contents of velocity-forwarding.secret>\n"
             "   - Fabric: install FabricProxy-Lite and configure the same secret."
+        ),
+        "guide_velocity_offline_body": (
+            "   In server.properties: set online-mode=false AND server-ip=127.0.0.1\n"
+            "   (prevents exposing the unauthenticated backend on your Host LAN).\n"
+            "   Read the secret from velocity-forwarding.secret (chmod 600; NEVER store "
+            "in world_dir or share with regular players).\n"
+            "   - Paper/Purpur (Offline Mode): config/paper-global.yml ->\n"
+            "     proxies.velocity.enabled: true, proxies.velocity.online-mode: false,\n"
+            "     secret: <contents of velocity-forwarding.secret>\n"
+            "   - Fabric: install FabricProxy-Lite and configure the same secret.\n"
+            "   SECURITY WARNING: Offline mode disables Mojang authentication; use ONLY\n"
+            "   on trusted LAN/Tailscale/VPN networks or with an authentication plugin."
+        ),
+        "guide_offline_warning": (
+            "   SECURITY WARNING: Offline mode (onlineMode: false) is enabled on Gate.\n"
+            "   Do not expose port 25565 publicly without VPN/Tailscale or an auth plugin."
         ),
         "guide_vanilla_note": (
             "4. Pure Vanilla mode selected: set online-mode=false and server-ip=127.0.0.1 "

@@ -731,8 +731,8 @@ class TestTask6CliAndBootstrap:
         )
 
         # First interactive run (Vietnamese default, IP-only mode 2, accept detected IP,
-        # anti-kick Y, frp 1, velocity 1, admin Y, systemd 1, confirm Y).
-        answers_1 = iter(["1", "2", "", "y", "1", "1", "y", "1", "y"])
+        # anti-kick Y, frp 1, velocity 1, online_mode Y, admin Y, systemd 1, confirm Y).
+        answers_1 = iter(["1", "2", "", "y", "1", "1", "y", "y", "1", "y"])
         out_1: list[str] = []
         rc1 = cli.main(
             ["--dry-run", "--repo-root", str(tmp_path)],
@@ -748,7 +748,7 @@ class TestTask6CliAndBootstrap:
         assert env_1["PEERHOST_GAME_HOSTNAME"] == "203-0-113-99.sslip.io"
 
         # Second interactive run: keep secrets [1], switch to domain mc.demo.test
-        answers_2 = iter(["1", "1", "1", "mc.demo.test", "", "y", "1", "1", "y", "1", "y"])
+        answers_2 = iter(["1", "1", "1", "mc.demo.test", "", "y", "1", "1", "y", "y", "1", "y"])
         out_2: list[str] = []
         rc2 = cli.main(
             ["--dry-run", "--repo-root", str(tmp_path)],
@@ -1553,4 +1553,812 @@ class TestDifferentialReviewV2Hardening:
         link_env = tmp_path / "link.env"
         link_env.symlink_to(outside_secret)
         assert parse_env_file(link_env) == {}
+
+
+class TestV3SetupDeployTuningRegressions:
+    """TDD regression suite for Track 2 defects (BUG-V3-02, 09, 10, 11, 18, 19, 20)."""
+
+    def test_bug_v3_09_pinned_immutable_compose_images_no_latest(self) -> None:
+        import yaml
+
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import (
+            CADDY_IMAGE,
+            FRPS_IMAGE,
+            GATE_IMAGE,
+            PICOLIMBO_IMAGE,
+            RATHOLE_IMAGE,
+            render_docker_compose,
+        )
+
+        expected_images = {
+            "gate": "ghcr.io/minekube/gate:v0.84.17",
+            "picolimbo": "ghcr.io/quozul/picolimbo:v1.16.1-mc26.4.1",
+            "frps": "ghcr.io/fatedier/frps:v0.72.1",
+            "rathole": "rapiz1/rathole:v0.5.0",
+            "caddy": "caddy:2.11.9-alpine",
+        }
+        assert expected_images["gate"] == GATE_IMAGE
+        assert expected_images["picolimbo"] == PICOLIMBO_IMAGE
+        assert expected_images["frps"] == FRPS_IMAGE
+        assert expected_images["rathole"] == RATHOLE_IMAGE
+        assert expected_images["caddy"] == CADDY_IMAGE
+
+        frp_plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            tunnel_provider="frp",
+        )
+        frp_compose_text = render_docker_compose(frp_plan)
+        assert frp_compose_text is not None
+        assert ":latest" not in frp_compose_text
+        frp_doc = yaml.safe_load(frp_compose_text)
+        assert frp_doc["services"]["gate"]["image"] == expected_images["gate"]
+        assert frp_doc["services"]["picolimbo"]["image"] == expected_images["picolimbo"]
+        assert frp_doc["services"]["frps"]["image"] == expected_images["frps"]
+        assert frp_doc["services"]["caddy"]["image"] == expected_images["caddy"]
+
+        rh_plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            tunnel_provider="rathole",
+        )
+        rh_compose_text = render_docker_compose(rh_plan)
+        assert rh_compose_text is not None
+        assert ":latest" not in rh_compose_text
+        rh_doc = yaml.safe_load(rh_compose_text)
+        assert rh_doc["services"]["rathole"]["image"] == expected_images["rathole"]
+
+        repo_root = Path(__file__).resolve().parents[2]
+        manual_compose_text = (repo_root / "deploy" / "docker-compose.yml").read_text("utf-8")
+        manual_doc = yaml.safe_load(manual_compose_text)
+        for svc_name, svc_cfg in manual_doc["services"].items():
+            img = svc_cfg["image"]
+            assert ":latest" not in img, (
+                f"Floating :latest tag in deploy/docker-compose.yml:{svc_name}"
+            )
+        assert manual_doc["services"]["gate"]["image"] == expected_images["gate"]
+        assert manual_doc["services"]["picolimbo"]["image"] == expected_images["picolimbo"]
+        assert manual_doc["services"]["frps"]["image"] == expected_images["frps"]
+        assert manual_doc["services"]["rathole"]["image"] == expected_images["rathole"]
+        assert manual_doc["services"]["coordinator"]["image"] == "python:3.12.16-slim"
+
+        readme_text = (repo_root / "deploy" / "README.md").read_text("utf-8")
+        assert "ghcr.io/fatedier/frps:latest" not in readme_text
+        assert "ghcr.io/minekube/gate:latest" not in readme_text
+        assert "ghcr.io/quozul/picolimbo:latest" not in readme_text
+        assert "rapiz1/rathole:latest" not in readme_text
+
+    def test_bug_v3_10_picolimbo_command_includes_executable(self) -> None:
+        import yaml
+
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import render_docker_compose
+
+        expected_cmd = ["pico_limbo", "-c", "/etc/picolimbo/server.toml", "--skip-banner"]
+
+        plan = SetupPlan(
+            public_mode="lan",
+            lan_host="100.64.0.10",
+            anti_kick=True,
+            tunnel_provider="frp",
+        )
+        rendered = render_docker_compose(plan)
+        assert rendered is not None
+        doc = yaml.safe_load(rendered)
+        assert doc["services"]["picolimbo"]["command"] == expected_cmd
+
+        repo_root = Path(__file__).resolve().parents[2]
+        manual_doc = yaml.safe_load(
+            (repo_root / "deploy" / "docker-compose.yml").read_text("utf-8")
+        )
+        assert manual_doc["services"]["picolimbo"]["command"] == expected_cmd
+
+    def test_bug_v3_02_online_mode_flag_persistence_gate_yml_and_guide(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import yaml
+
+        from peerhost.setup import cli
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan, SystemProbe
+        from peerhost.setup.probe import parse_env_file
+        from peerhost.setup.render import (
+            build_env_map,
+            render_connect_guide,
+            render_gate_yml,
+        )
+
+        # Default stays secure (online_mode=True).
+        online_plan = SetupPlan(
+            public_mode="lan",
+            lan_host="100.64.0.10",
+            anti_kick=True,
+            tunnel_provider="frp",
+            backend_kind="velocity",
+            language="en",
+        )
+        assert online_plan.online_mode is True
+        sec = generate_secrets(online_plan)
+        assert build_env_map(online_plan, sec)["PEERHOST_GATE_ONLINE_MODE"] == "true"
+        gate_online = yaml.safe_load(render_gate_yml(online_plan, sec))
+        assert gate_online["config"]["onlineMode"] is True
+        assert gate_online["config"]["forceKeyAuthentication"] is True
+        guide_online = render_connect_guide(online_plan, sec)
+        assert "online-mode: true" in guide_online
+
+        # Explicit offline mode updates gate.yml, .env, and CONNECT_GUIDE.txt (EN + VI).
+        for lang in ("en", "vi"):
+            offline_plan = SetupPlan(
+                public_mode="lan",
+                lan_host="100.64.0.10",
+                anti_kick=True,
+                tunnel_provider="frp",
+                backend_kind="velocity",
+                online_mode=False,
+                language=lang,
+            )
+            assert build_env_map(offline_plan, sec)["PEERHOST_GATE_ONLINE_MODE"] == "false"
+            gate_offline = yaml.safe_load(render_gate_yml(offline_plan, sec))
+            assert gate_offline["config"]["onlineMode"] is False
+            assert gate_offline["config"]["forceKeyAuthentication"] is False
+            guide_offline = render_connect_guide(offline_plan, sec)
+            assert "online-mode: false" in guide_offline
+            assert (
+                "WARNING" in guide_offline.upper()
+                or "CANH BAO" in guide_offline.upper()
+            )
+
+        # Non-interactive CLI: --no-online-mode persists to .env and survives re-run without flag.
+        out_off: list[str] = []
+        rc_off = cli.main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "lan",
+                "--lan-host",
+                "100.64.0.10",
+                "--anti-kick",
+                "--tunnel",
+                "frp",
+                "--backend",
+                "velocity",
+                "--no-online-mode",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path),
+            ],
+            print_fn=out_off.append,
+        )
+        assert rc_off == 0
+        assert any("offline" in line.lower() and "warning" in line.lower() for line in out_off)
+        env_off = parse_env_file(tmp_path / "deploy" / ".env")
+        assert env_off["PEERHOST_GATE_ONLINE_MODE"] == "false"
+        gate_doc_off = yaml.safe_load((tmp_path / "deploy" / "gate.yml").read_text("utf-8"))
+        assert gate_doc_off["config"]["onlineMode"] is False
+        assert gate_doc_off["config"]["forceKeyAuthentication"] is False
+
+        # Re-run WITHOUT --online-mode/--no-online-mode preserves persisted offline mode.
+        out_rerun: list[str] = []
+        rc_rerun = cli.main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "lan",
+                "--lan-host",
+                "100.64.0.10",
+                "--anti-kick",
+                "--tunnel",
+                "frp",
+                "--backend",
+                "velocity",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path),
+            ],
+            print_fn=out_rerun.append,
+        )
+        assert rc_rerun == 0
+        env_rerun = parse_env_file(tmp_path / "deploy" / ".env")
+        assert env_rerun["PEERHOST_GATE_ONLINE_MODE"] == "false"
+        gate_doc_rerun = yaml.safe_load((tmp_path / "deploy" / "gate.yml").read_text("utf-8"))
+        assert gate_doc_rerun["config"]["onlineMode"] is False
+        assert gate_doc_rerun["config"]["forceKeyAuthentication"] is False
+
+        # Explicit --online-mode re-enables Mojang authentication.
+        rc_on = cli.main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "lan",
+                "--lan-host",
+                "100.64.0.10",
+                "--anti-kick",
+                "--tunnel",
+                "frp",
+                "--backend",
+                "velocity",
+                "--online-mode",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path),
+            ],
+            print_fn=lambda _s: None,
+        )
+        assert rc_on == 0
+        assert parse_env_file(tmp_path / "deploy" / ".env")["PEERHOST_GATE_ONLINE_MODE"] == "true"
+        gate_doc_on = yaml.safe_load((tmp_path / "deploy" / "gate.yml").read_text("utf-8"))
+        assert gate_doc_on["config"]["onlineMode"] is True
+        assert gate_doc_on["config"]["forceKeyAuthentication"] is True
+
+        # Interactive mode lets operator opt into offline mode and shows warning.
+        interactive_repo = tmp_path / "interactive"
+        interactive_probe = SystemProbe(
+            total_ram_mib=2048,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=True,
+            has_docker_compose=True,
+            docker_needs_sudo=False,
+            has_systemd=True,
+            has_ufw=False,
+            ssh_port=22,
+            existing_env_path=None,
+            existing_env={},
+        )
+        monkeypatch.setattr(cli, "probe_system", lambda _r, detect_ip=False: interactive_probe)
+        # lang=en(2), mode=lan(3), lan_host=100.64.0.10, anti_kick=y, tunnel=frp(1),
+        # backend=velocity(1), online_mode=n, admin=y, runtime=manual(2), confirm=y
+        answers = iter(["2", "3", "100.64.0.10", "y", "1", "1", "n", "y", "2", "y"])
+        out_int: list[str] = []
+        rc_int = cli.main(
+            ["--dry-run", "--repo-root", str(interactive_repo)],
+            input_fn=lambda _p: next(answers),
+            print_fn=out_int.append,
+        )
+        assert rc_int == 0
+        assert any("offline" in line.lower() and "warning" in line.lower() for line in out_int)
+        int_gate = yaml.safe_load((interactive_repo / "deploy" / "gate.yml").read_text("utf-8"))
+        assert int_gate["config"]["onlineMode"] is False
+        assert int_gate["config"]["forceKeyAuthentication"] is False
+
+        # Docs updated in deploy/gate.yml.example and deploy/README.md.
+        repo_root = Path(__file__).resolve().parents[2]
+        example_text = (repo_root / "deploy" / "gate.yml.example").read_text("utf-8")
+        assert "onlineMode: false" in example_text
+        assert "forceKeyAuthentication: false" in example_text
+        readme_text = (repo_root / "deploy" / "README.md").read_text("utf-8")
+        assert "PEERHOST_GATE_ONLINE_MODE" in readme_text or "--no-online-mode" in readme_text
+        assert "online-mode: false" in readme_text
+
+    def test_bug_v3_11_failure_banner_never_claims_complete_and_exits_one(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from peerhost.setup import cli
+        from peerhost.setup.apply import ApplyReport, HealthCheckResult
+
+        def failing_apply(*_args: object, **_kwargs: object) -> ApplyReport:
+            return ApplyReport(
+                commands_planned=(("sudo", "docker", "compose", "up", "-d"),),
+                commands_executed=(("sudo", "docker", "compose", "up", "-d"),),
+                port_conflicts=(),
+                health=HealthCheckResult(coordinator_ok=False, gate_ok=False, public_https_ok=None),
+                warnings=(),
+                errors=("sudo docker compose: No such image: ghcr.io/fatedier/frps:latest",),
+            )
+
+        monkeypatch.setattr(cli, "apply_setup", failing_apply)
+
+        for lang, forbidden_banner, expected_marker in (
+            ("en", "PeerHost setup complete!", "FAILED"),
+            ("vi", "Hoan tat cai dat PeerHost!", "THAT BAI"),
+        ):
+            out: list[str] = []
+            rc = cli.main(
+                [
+                    "--non-interactive",
+                    "--no-ip-detect",
+                    "--lang",
+                    lang,
+                    "--mode",
+                    "lan",
+                    "--lan-host",
+                    "100.64.0.10",
+                    "--coordinator",
+                    "manual",
+                    "--repo-root",
+                    str(tmp_path / lang),
+                ],
+                print_fn=out.append,
+            )
+            full = "\n".join(out)
+            assert rc == 1
+            assert forbidden_banner not in full
+            assert expected_marker in full
+            assert "No such image" in full
+
+    def test_bug_v3_11_internal_loopback_port_conflict_checks_and_diagnostics(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from peerhost.setup import apply as apply_mod
+        from peerhost.setup.apply import (
+            HealthCheckResult,
+            apply_setup,
+            describe_port_conflict,
+            detect_port_conflicts,
+        )
+        from peerhost.setup.cli import _print_final_summary
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import (
+            DEFAULT_GATE_API_PORT,
+            DEFAULT_LIMBO_PORT,
+            DEFAULT_SLOT_COUNT,
+            DEFAULT_SLOT_START,
+            SetupPlan,
+            SystemProbe,
+        )
+        from peerhost.setup.render import write_setup_files
+
+        plan_ak = SetupPlan(
+            public_mode="lan",
+            lan_host="100.64.0.10",
+            anti_kick=True,
+            tunnel_provider="frp",
+            coordinator_runtime="manual",
+        )
+        internal_ports = plan_ak.required_internal_loopback_ports()
+        assert DEFAULT_GATE_API_PORT in internal_ports
+        assert DEFAULT_LIMBO_PORT in internal_ports
+        for slot_port in range(DEFAULT_SLOT_START, DEFAULT_SLOT_START + DEFAULT_SLOT_COUNT):
+            assert slot_port in internal_ports
+        assert len(internal_ports) == 2 + DEFAULT_SLOT_COUNT
+
+        plan_no_ak = SetupPlan(
+            public_mode="lan",
+            lan_host="100.64.0.10",
+            anti_kick=False,
+            tunnel_provider="none",
+            coordinator_runtime="manual",
+        )
+        assert plan_no_ak.required_internal_loopback_ports() == []
+
+        # Verify detect_port_conflicts supports include_internal_loopback=True.
+        probed_ports: list[int] = []
+
+        class _FakeSock:
+            def __init__(self, *_a: object, **_kw: object) -> None:
+                pass
+
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def connect_ex(self, addr: tuple[str, int]) -> int:
+                probed_ports.append(addr[1])
+                return 0 if addr[1] in (8080, 25570, 25605) else 111
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(apply_mod.socket, "socket", _FakeSock)
+        found = detect_port_conflicts([8000], include_internal_loopback=True)
+        assert 8080 in probed_ports
+        assert 25570 in probed_ports
+        assert 25600 in probed_ports
+        assert 25631 in probed_ports
+        assert found == [8080, 25570, 25605]
+
+        # Clear per-port diagnostics for internal loopback ports.
+        assert "Gate" in describe_port_conflict(8080, plan_ak)
+        assert "PicoLimbo" in describe_port_conflict(25570, plan_ak)
+        assert "slot" in describe_port_conflict(25605, plan_ak).lower()
+
+        # apply_setup surfaces internal loopback conflicts and diagnostics in report & CLI output.
+        rendered = write_setup_files(tmp_path, plan_ak, generate_secrets(plan_ak))
+        probe = SystemProbe(
+            total_ram_mib=2048,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=False,
+            has_docker_compose=False,
+            docker_needs_sudo=False,
+            has_systemd=False,
+            has_ufw=False,
+            ssh_port=22,
+            existing_env_path=None,
+            existing_env={},
+        )
+        report = apply_setup(
+            tmp_path,
+            plan_ak,
+            probe,
+            rendered,
+            dry_run=False,
+            check_ports=True,
+            health_probe=lambda _p: HealthCheckResult(True, True, None),
+        )
+        assert set(report.port_conflicts) >= {8080, 25570, 25605}
+        assert report.internal_port_conflicts == (8080, 25570, 25605)
+        assert len(report.port_conflict_details) == 3
+
+        summary_lines: list[str] = []
+        _print_final_summary(
+            plan_ak,
+            rendered,
+            report,
+            admin_key="",
+            show_admin_key=False,
+            dry_run=False,
+            print_fn=summary_lines.append,
+        )
+        summary_text = "\n".join(summary_lines)
+        assert "8080" in summary_text and "Gate" in summary_text
+        assert "25570" in summary_text and "PicoLimbo" in summary_text
+        assert "25605" in summary_text
+
+    def test_bug_v3_11_ufw_interface_validation_and_scoped_commands(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        from peerhost.setup.apply import HealthCheckResult, apply_setup, build_ufw_commands
+        from peerhost.setup.cli import main
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan, SystemProbe
+        from peerhost.setup.probe import parse_env_file
+        from peerhost.setup.render import write_setup_files
+
+        valid_ifaces = (
+            "",
+            "tailscale0",
+            "wg0",
+            "eth0",
+            "eth0.100",
+            "eth0:1",
+            "br-1a2b3c4d5e6f",
+        )
+        for valid_iface in valid_ifaces:
+            p = SetupPlan(
+                public_mode="lan",
+                lan_host="100.64.0.10",
+                configure_ufw=True,
+                ufw_interface=valid_iface,
+            )
+            assert p.ufw_interface == valid_iface
+
+        for bad_iface in (
+            "-f",
+            "--force",
+            "eth0; rm -rf /",
+            "eth0 && id",
+            "eth0$(id)",
+            "eth0\nallow 9999",
+            "a" * 16,
+            "eth 0",
+            "eth0/24",
+            "..",
+        ):
+            with pytest.raises(ValueError, match="ufw_interface"):
+                SetupPlan(
+                    public_mode="lan",
+                    lan_host="100.64.0.10",
+                    configure_ufw=True,
+                    ufw_interface=bad_iface,
+                )
+
+        # SSH stays unconditional to prevent lockout if VPN/Tailscale drops, while all
+        # PeerHost service allow rules are scoped with `in on <iface> to any port <p> proto ...`.
+        scoped_plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            tunnel_provider="frp",
+            configure_ufw=True,
+            ufw_interface="tailscale0",
+        )
+        cmds = build_ufw_commands(scoped_plan, ssh_port=2222, use_sudo=True)
+        assert cmds[0] == ["sudo", "ufw", "allow", "2222/tcp", "comment", "SSH"]
+        assert "in" not in cmds[0] and "on" not in cmds[0]
+        service_allow_cmds = [c for c in cmds[1:] if c[:3] == ["sudo", "ufw", "allow"]]
+        assert len(service_allow_cmds) == 5
+        for svc_cmd in service_allow_cmds:
+            assert svc_cmd[3:6] == ["in", "on", "tailscale0"]
+        joined = [" ".join(c) for c in cmds]
+        assert any("in on tailscale0 to any port 443 proto udp" in line for line in joined)
+        assert any("in on tailscale0 to any port 25565 proto tcp" in line for line in joined)
+        assert any("in on tailscale0 to any port 7000 proto tcp" in line for line in joined)
+        full_text = "\n".join(joined)
+        for loopback in ("8080", "25570", "25600"):
+            assert loopback not in full_text
+
+        # Failing interface-scoped SSH rule still aborts `default deny incoming` & `--force enable`.
+        rendered = write_setup_files(tmp_path, scoped_plan, generate_secrets(scoped_plan))
+        probe = SystemProbe(
+            total_ram_mib=1024,
+            target_uid=1000,
+            target_gid=1000,
+            target_user="ubuntu",
+            target_group="ubuntu",
+            is_direct_root=False,
+            has_docker=False,
+            has_docker_compose=False,
+            docker_needs_sudo=False,
+            has_systemd=False,
+            has_ufw=True,
+            ssh_port=2222,
+            existing_env_path=None,
+            existing_env={},
+        )
+        executed: list[list[str]] = []
+
+        def fail_first_ufw(
+            argv: list[str] | tuple[str, ...],
+            _cwd: Path | None,
+        ) -> subprocess.CompletedProcess[str]:
+            cmd = list(argv)
+            executed.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid interface")
+
+        rep = apply_setup(
+            tmp_path,
+            scoped_plan,
+            probe,
+            rendered,
+            dry_run=False,
+            check_ports=False,
+            runner=fail_first_ufw,
+            health_probe=lambda _p: HealthCheckResult(True, True, True),
+        )
+        exec_text = "\n".join(" ".join(c) for c in executed)
+        assert "default deny incoming" not in exec_text
+        assert "--force enable" not in exec_text
+        assert any("SSH lockout protection" in e for e in rep.errors)
+
+        # CLI accepts valid --ufw-interface, persists it, and rejects injection with exit code 2.
+        cli_repo = tmp_path / "cli_ufw"
+        rc_ok = main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "lan",
+                "--lan-host",
+                "100.64.0.10",
+                "--ufw",
+                "--ufw-interface",
+                "tailscale0",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(cli_repo),
+            ],
+            print_fn=lambda _s: None,
+        )
+        assert rc_ok == 0
+        ufw_env = parse_env_file(cli_repo / "deploy" / ".env")
+        assert ufw_env["PEERHOST_UFW_INTERFACE"] == "tailscale0"
+
+        rc_bad = main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "lan",
+                "--lan-host",
+                "100.64.0.10",
+                "--ufw",
+                "--ufw-interface",
+                "eth0;id",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path / "cli_ufw_bad"),
+            ],
+            print_fn=lambda _s: None,
+        )
+        assert rc_bad == 2
+
+    def test_bug_v3_18_systemd_memory_limits_and_hardening_preserved(self, tmp_path: Path) -> None:
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import render_systemd_unit
+
+        plan = SetupPlan(
+            public_mode="lan",
+            lan_host="100.64.0.10",
+            coordinator_runtime="systemd",
+        )
+        unit = render_systemd_unit(tmp_path, plan)
+        assert "MemoryHigh=384M\n" in unit
+        assert "MemoryMax=512M\n" in unit
+        assert "MemoryMax=256M" not in unit
+        # All systemd hardening directives preserved.
+        assert "NoNewPrivileges=true\n" in unit
+        assert "PrivateTmp=true\n" in unit
+        assert "ProtectSystem=strict\n" in unit
+        assert "ReadWritePaths=" in unit
+        assert "--no-proxy-headers --ws-max-size 65536 --limit-concurrency 256" in unit
+
+        repo_root = Path(__file__).resolve().parents[2]
+        readme_text = (repo_root / "deploy" / "README.md").read_text("utf-8")
+        assert "MemoryHigh=384M" in readme_text
+        assert "MemoryMax=512M" in readme_text
+        assert "MemoryMax=220M" not in readme_text
+
+    def test_bug_v3_19_gate_and_frps_gomemlimit_and_memory_headroom(self) -> None:
+        import yaml
+
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.render import render_docker_compose
+
+        for backend in ("velocity", "vanilla"):
+            plan = SetupPlan(
+                public_mode="lan",
+                lan_host="100.64.0.10",
+                anti_kick=True,
+                tunnel_provider="frp",
+                backend_kind=backend,  # type: ignore[arg-type]
+            )
+            rendered = render_docker_compose(plan)
+            assert rendered is not None
+            doc = yaml.safe_load(rendered)
+
+            gate = doc["services"]["gate"]
+            assert gate["mem_limit"] == "128m"
+            assert gate["memswap_limit"] == "160m"
+            assert gate["environment"]["GOMEMLIMIT"] == "104MiB"
+            if backend == "vanilla":
+                assert "GATE_VELOCITY_SECRET" not in gate["environment"]
+            else:
+                assert "GATE_VELOCITY_SECRET" in gate["environment"]
+
+            frps = doc["services"]["frps"]
+            assert frps["mem_limit"] == "64m"
+            assert frps["memswap_limit"] == "96m"
+            assert frps["environment"]["GOMEMLIMIT"] == "48MiB"
+
+        repo_root = Path(__file__).resolve().parents[2]
+        manual = yaml.safe_load((repo_root / "deploy" / "docker-compose.yml").read_text("utf-8"))
+        assert manual["services"]["gate"]["mem_limit"] == "128m"
+        assert manual["services"]["gate"]["memswap_limit"] == "160m"
+        assert manual["services"]["gate"]["environment"]["GOMEMLIMIT"] == "104MiB"
+        assert manual["services"]["frps"]["mem_limit"] == "64m"
+        assert manual["services"]["frps"]["environment"]["GOMEMLIMIT"] == "48MiB"
+
+    def test_bug_v3_20_gate_quota_strict_public_vs_relaxed_lan(self, tmp_path: Path) -> None:
+        import yaml
+
+        from peerhost.setup.cli import main
+        from peerhost.setup.crypto import generate_secrets
+        from peerhost.setup.models import SetupPlan
+        from peerhost.setup.probe import parse_env_file
+        from peerhost.setup.render import render_gate_yml
+
+        # Public modes keep strict anti-DDoS defaults.
+        for pub_plan in (
+            SetupPlan(public_mode="domain", domain="mc.example.com", anti_kick=True),
+            SetupPlan(public_mode="ip_sslip", public_ipv4="203.0.113.42", anti_kick=True),
+        ):
+            assert pub_plan.effective_gate_quota_profile == "strict"
+            gate = yaml.safe_load(render_gate_yml(pub_plan, generate_secrets(pub_plan)))
+            quota = gate["config"]["quota"]
+            assert quota["connections"]["enabled"] is True
+            assert quota["connections"]["ops"] == 5.0
+            assert quota["connections"]["burst"] == 10
+            assert quota["connections"]["maxEntries"] == 1000
+            assert quota["logins"]["enabled"] is True
+            assert quota["logins"]["ops"] == 0.4
+            assert quota["logins"]["burst"] == 3
+            assert quota["logins"]["maxEntries"] == 1000
+
+        # LAN mode automatically relaxes per-IP quota for shared LAN/Tailscale/NAT groups.
+        lan_plan = SetupPlan(public_mode="lan", lan_host="100.64.0.10", anti_kick=True)
+        assert lan_plan.effective_gate_quota_profile == "lan"
+        lan_gate = yaml.safe_load(render_gate_yml(lan_plan, generate_secrets(lan_plan)))
+        lan_quota = lan_gate["config"]["quota"]
+        assert lan_quota["connections"]["enabled"] is True
+        assert lan_quota["connections"]["ops"] >= 20
+        assert lan_quota["connections"]["burst"] >= 30
+        assert lan_quota["connections"]["maxEntries"] >= 1000
+        assert lan_quota["logins"]["enabled"] is True
+        assert lan_quota["logins"]["ops"] >= 5
+        assert lan_quota["logins"]["burst"] >= 20
+        assert lan_quota["logins"]["maxEntries"] >= 1000
+
+        # Explicit override works in both directions and persists via CLI --gate-quota.
+        override_plan = SetupPlan(
+            public_mode="domain",
+            domain="mc.example.com",
+            anti_kick=True,
+            gate_quota_profile="lan",
+        )
+        assert override_plan.effective_gate_quota_profile == "lan"
+        ov_gate = yaml.safe_load(render_gate_yml(override_plan, generate_secrets(override_plan)))
+        assert ov_gate["config"]["quota"]["logins"]["burst"] >= 20
+
+        rc = main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "domain",
+                "--domain",
+                "mc.example.com",
+                "--gate-quota",
+                "lan",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path),
+            ],
+            print_fn=lambda _s: None,
+        )
+        assert rc == 0
+        assert parse_env_file(tmp_path / "deploy" / ".env")["PEERHOST_GATE_QUOTA_PROFILE"] == "lan"
+        cli_gate = yaml.safe_load((tmp_path / "deploy" / "gate.yml").read_text("utf-8"))
+        assert cli_gate["config"]["quota"]["logins"]["burst"] >= 20
+
+        # Re-run without --gate-quota preserves persisted profile.
+        rc2 = main(
+            [
+                "--non-interactive",
+                "--dry-run",
+                "--no-ip-detect",
+                "--lang",
+                "en",
+                "--mode",
+                "domain",
+                "--domain",
+                "mc.example.com",
+                "--coordinator",
+                "manual",
+                "--repo-root",
+                str(tmp_path),
+            ],
+            print_fn=lambda _s: None,
+        )
+        assert rc2 == 0
+        assert parse_env_file(tmp_path / "deploy" / ".env")["PEERHOST_GATE_QUOTA_PROFILE"] == "lan"
+
+        repo_root = Path(__file__).resolve().parents[2]
+        example_doc = yaml.safe_load((repo_root / "deploy" / "gate.yml.example").read_text("utf-8"))
+        assert "quota" in example_doc["config"]
+        assert example_doc["config"]["quota"]["connections"]["enabled"] is True
+        assert example_doc["config"]["quota"]["logins"]["enabled"] is True
+
 

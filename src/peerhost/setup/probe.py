@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import grp
 import ipaddress
 import os
-import pwd
 import re
 import shutil
 import subprocess  # nosec B404
+import sys
 from pathlib import Path
+
+if sys.platform != "win32":
+    import grp
+    import pwd
 
 import httpx
 
@@ -123,6 +126,11 @@ def detect_ssh_port(
 
 def resolve_target_identity() -> tuple[int, int, str, str, bool]:
     """Resolve effective ``(uid, gid, user, group, is_direct_root)`` for file ownership."""
+    if sys.platform == "win32":
+        raw_user = os.environ.get("USERNAME", "peerhost").strip()
+        safe_user = raw_user if re.fullmatch(r"[A-Za-z0-9._-]+", raw_user) else "peerhost"
+        return 1000, 1000, safe_user, safe_user, False
+
     euid = os.geteuid() if hasattr(os, "geteuid") else 0
     sudo_user = os.environ.get("SUDO_USER", "").strip()
 
@@ -166,6 +174,7 @@ def _probe_docker() -> tuple[bool, bool, bool]:
     except (OSError, subprocess.SubprocessError):
         has_compose = False
 
+    is_non_root = hasattr(os, "geteuid") and os.geteuid() != 0
     needs_sudo = False
     try:
         info_proc = subprocess.run(  # noqa: S603  # nosec B603
@@ -175,10 +184,10 @@ def _probe_docker() -> tuple[bool, bool, bool]:
             timeout=5,
             check=False,
         )
-        if info_proc.returncode != 0 and os.geteuid() != 0:
+        if info_proc.returncode != 0 and is_non_root:
             needs_sudo = True
     except (OSError, subprocess.SubprocessError):
-        if os.geteuid() != 0:
+        if is_non_root:
             needs_sudo = True
 
     return True, has_compose, needs_sudo

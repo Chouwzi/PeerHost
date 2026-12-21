@@ -75,6 +75,10 @@ _WORLD_SAVED_LOG_RE = re.compile(
     r"(?:All dimensions are saved|Saved the game|Saved the world|System chat:\s+Saved the game)$"
 )
 _JAVA_VERIFY_CACHE: dict[tuple[str, int, int], bool] = {}
+_JAVA_MAJOR_CACHE: dict[tuple[str, int, int], int | None] = {}
+_JAVA_VERSION_OUTPUT_RE = re.compile(r'version "(\d+)(?:\.(\d+))?')
+_ZGENERATIONAL_FLAG = "-XX:+ZGenerational"
+_ZGENERATIONAL_REMOVED_JDK_MAJOR = 24
 
 # Static allowlisted JVM flags (excludes -javaagent, -agentlib, -XX:OnError, -cp, etc.).
 _ALLOWED_STATIC_JVM_FLAGS: frozenset[str] = frozenset(
@@ -176,6 +180,8 @@ def _parse_legacy_start_command(
     raw_command: str,
     world_dir: Path,
     java_executable: str,
+    *,
+    strip_zgenerational: bool = False,
 ) -> list[str]:
     if len(raw_command) > _MAX_LEGACY_COMMAND_LENGTH:
         raise CommandValidationError(
@@ -241,6 +247,9 @@ def _parse_legacy_start_command(
                 raise CommandValidationError(
                     f"Disallowed JVM flag in legacy start_command: {tok!r}."
                 )
+            if strip_zgenerational and tok == _ZGENERATIONAL_FLAG:
+                idx += 1
+                continue
             if tok.startswith("-Xms"):
                 last_xms = tok[4:].upper()
             elif tok.startswith("-Xmx"):
@@ -296,6 +305,35 @@ def _validate_world_override(world_override: str) -> str:
     return world_override
 
 
+def _resolve_effective_java_major(
+    config: WorldSyncConfigResponse,
+    java_major_version: int | None,
+) -> int | None:
+    if java_major_version is not None:
+        return java_major_version
+    raw_cfg_ver = getattr(config, "java_version", None)
+    if isinstance(raw_cfg_ver, int) and not isinstance(raw_cfg_ver, bool):
+        return raw_cfg_ver
+    if isinstance(raw_cfg_ver, str):
+        cleaned = raw_cfg_ver.strip()
+        if cleaned.isdigit():
+            return int(cleaned)
+    return None
+
+
+def parse_java_major_version(output: str) -> int | None:
+    """Parse the major Java version from ``java -version`` output (e.g. ``21``, ``25``, ``8``)."""
+    if not isinstance(output, str) or not output:
+        return None
+    match = _JAVA_VERSION_OUTPUT_RE.search(output)
+    if match is None:
+        return None
+    major = int(match.group(1))
+    if major == 1 and match.group(2) is not None:
+        return int(match.group(2))
+    return major
+
+
 def build_java_command(
     config: WorldSyncConfigResponse,
     world_dir: Path,
@@ -304,6 +342,7 @@ def build_java_command(
     allow_legacy_start_command: bool = False,
     extra_jvm_flags: Sequence[str] = (),
     world_override: str | None = None,
+    java_major_version: int | None = None,
 ) -> list[str]:
     """Build a safe ``argv`` list for starting the Minecraft Java server.
 
@@ -315,6 +354,9 @@ def build_java_command(
     shell-metacharacter rejection, ``java`` allowlist, flag allowlist, and
     :func:`resolve_within` on the JAR path).
 
+    Strips deprecated ``-XX:+ZGenerational`` on JDK 24+ (removed by JEP 490; ZGC is
+    generational by default on JDK 24+/25 LTS) while preserving ``-XX:+UseZGC``.
+
     When ``world_override`` is provided (used exclusively by ``hot_paper`` standby
     prewarm to boot the empty void world without locking the synced survival world),
     appends ``["--world", <validated_name>]`` after server arguments.
@@ -322,12 +364,22 @@ def build_java_command(
     if not java_executable or _CONTROL_CHAR_RE.search(java_executable):
         raise CommandValidationError("Invalid java executable path.")
 
+    effective_major = _resolve_effective_java_major(config, java_major_version)
+    strip_zgen = (
+        effective_major is not None and effective_major >= _ZGENERATIONAL_REMOVED_JDK_MAJOR
+    )
+
     extra_server_args: list[str] = []
     if world_override is not None:
         extra_server_args = ["--world", _validate_world_override(world_override)]
 
     if allow_legacy_start_command and config.start_command and config.start_command.strip():
-        argv = _parse_legacy_start_command(config.start_command.strip(), world_dir, java_executable)
+        argv = _parse_legacy_start_command(
+            config.start_command.strip(),
+            world_dir,
+            java_executable,
+            strip_zgenerational=strip_zgen,
+        )
         return _ensure_no_argfile_tokens([*argv, *extra_server_args])
 
     min_mem = validate_memory_spec(config.jvm_min_memory, field_name="jvm_min_memory")
@@ -342,6 +394,8 @@ def build_java_command(
     for flag in extra_jvm_flags:
         if not is_allowed_jvm_flag(flag):
             raise CommandValidationError(f"Disallowed JVM flag: {flag!r}.")
+        if strip_zgen and flag == _ZGENERATIONAL_FLAG:
+            continue
         safe_flags.append(flag)
 
     return _ensure_no_argfile_tokens(
@@ -360,8 +414,9 @@ def build_java_command(
 
 
 def clear_java_verify_cache() -> None:
-    """Clear the cached :func:`verify_java_executable` probe results."""
+    """Clear the cached :func:`verify_java_executable` and major-version probe results."""
     _JAVA_VERIFY_CACHE.clear()
+    _JAVA_MAJOR_CACHE.clear()
 
 
 def _java_verify_cache_key(java_path: str) -> tuple[str, int, int] | None:
@@ -411,16 +466,19 @@ async def verify_java_executable(
         return False
 
     try:
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except TimeoutError:
         if proc.pid:
             await anyio.to_thread.run_sync(terminate_process_tree, proc.pid)
         return False
-    ok = proc.returncode == 0 or "version" in stderr.decode("utf-8", errors="ignore").lower()
+    combined = (stderr or stdout or b"").decode("utf-8", errors="ignore")
+    ok = proc.returncode == 0 or "version" in combined.lower()
     if cache_key is not None:
         if len(_JAVA_VERIFY_CACHE) >= _JAVA_VERIFY_CACHE_MAX:
             _JAVA_VERIFY_CACHE.clear()
+            _JAVA_MAJOR_CACHE.clear()
         _JAVA_VERIFY_CACHE[cache_key] = ok
+        _JAVA_MAJOR_CACHE[cache_key] = parse_java_major_version(combined) if ok else None
     return ok
 
 
@@ -453,6 +511,47 @@ def _has_symlink_along(base: Path, *segments: str) -> bool:
     except OSError:
         return True
     return False
+
+
+async def detect_java_major_version(
+    java_path: str,
+    *,
+    timeout: float = 10.0,
+    use_cache: bool = True,
+) -> int | None:
+    """Probe and return the major Java version of ``java_path`` (or ``None`` if unknown)."""
+    cache_key = _java_verify_cache_key(java_path) if use_cache else None
+    if cache_key is not None and cache_key in _JAVA_MAJOR_CACHE:
+        return _JAVA_MAJOR_CACHE[cache_key]
+
+    kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = _WIN_CREATE_NO_WINDOW
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            java_path,
+            "-version",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=sanitized_subprocess_env(strip_java_opts=True),
+            **kwargs,
+        )
+    except OSError:
+        return None
+
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        if proc.pid:
+            await anyio.to_thread.run_sync(terminate_process_tree, proc.pid)
+        return None
+    combined = (stderr or stdout or b"").decode("utf-8", errors="ignore")
+    major = parse_java_major_version(combined)
+    if cache_key is not None:
+        if len(_JAVA_MAJOR_CACHE) >= _JAVA_VERIFY_CACHE_MAX:
+            _JAVA_MAJOR_CACHE.clear()
+        _JAVA_MAJOR_CACHE[cache_key] = major
+    return major
 
 
 async def resolve_java_executable(
@@ -999,6 +1098,24 @@ class GameServerManager:
                 log=self._log,
             )
         )
+        has_zgen = _ZGENERATIONAL_FLAG in extra_jvm_flags or (
+            self._allow_legacy_start_command
+            and config.start_command is not None
+            and _ZGENERATIONAL_FLAG in config.start_command
+        )
+        detected_major: int | None = None
+        if has_zgen:
+            cfg_major = _resolve_effective_java_major(config, None)
+            if cfg_major is None or cfg_major < _ZGENERATIONAL_REMOVED_JDK_MAJOR:
+                detected_major = await detect_java_major_version(java_exe)
+            effective_major = _resolve_effective_java_major(config, detected_major)
+            if effective_major is not None and effective_major >= _ZGENERATIONAL_REMOVED_JDK_MAJOR:
+                self._log.warning(
+                    "[GameServer] Stripping deprecated %s on Java %d (ZGC is generational by "
+                    "default per JEP 490).",
+                    _ZGENERATIONAL_FLAG,
+                    effective_major,
+                )
         cmd_args = build_java_command(
             config,
             self._world_dir,
@@ -1006,6 +1123,7 @@ class GameServerManager:
             allow_legacy_start_command=self._allow_legacy_start_command,
             extra_jvm_flags=extra_jvm_flags,
             world_override=world_override,
+            java_major_version=detected_major,
         )
         if self._server_jar_sha256 is not None:
             jar_rel = _extract_jar_from_argv(cmd_args)
@@ -1223,7 +1341,9 @@ __all__ = [
     "GameServerManager",
     "build_java_command",
     "clear_java_verify_cache",
+    "detect_java_major_version",
     "is_allowed_jvm_flag",
+    "parse_java_major_version",
     "parse_java_properties_file",
     "parse_java_properties_text",
     "resolve_java_executable",

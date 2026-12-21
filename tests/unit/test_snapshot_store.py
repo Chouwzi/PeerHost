@@ -1854,7 +1854,7 @@ class TestWave7SnapshotAndWorldHardening:
                 bypass_host_policy=False,
             )
 
-        # anvil_mca size_bytes smaller than compacted_size rejected.
+        # anvil_mca size_bytes smaller than minimum unpadded size rejected.
         with pytest.raises(SnapshotValidationError, match="between"):
             store._validate_and_normalize_file_spec(
                 SnapshotFileSpec(
@@ -1874,6 +1874,29 @@ class TestWave7SnapshotAndWorldHardening:
                 ),
                 bypass_host_policy=False,
             )
+
+        # BUG-V3-15: Real Paper unpadded anvil_mca size_bytes (e.g. 25681) is accepted!
+        unpadded_store = SnapshotStore(tmp_path / "unpadded.db", tmp_path / "unpadded_blobs")
+        unpadded_spec = unpadded_store._validate_and_normalize_file_spec(
+            SnapshotFileSpec(
+                path="world/entities/r.-1.-1.mca",
+                mode="anvil_mca",
+                size_bytes=25_681,
+                blake3_hex=dummy_hash,
+                chunks=[
+                    SnapshotChunkSpec(
+                        slot_idx=i,
+                        compression_type=COMPRESSION_ZLIB,
+                        timestamp_sec=100 + i,
+                        payload_size=1100,
+                        blob_hash=dummy_hash,
+                    )
+                    for i in range(5)  # 2 header + 5 sectors = 28,672 padded; 25,681 unpadded!
+                ],
+            ),
+            bypass_host_policy=False,
+        )
+        assert unpadded_spec.size_bytes == 25_681
 
         # fixed_4k block payload_size > 4096 rejected.
         with pytest.raises(SnapshotValidationError, match="FIXED_BLOCK_BYTES"):
@@ -2283,3 +2306,69 @@ class TestWave7SnapshotAndWorldHardening:
                             pass
         assert bus.subscriber_count == 0
         assert bus.admin_subscriber_count == 0
+
+    async def test_bug_v3_15_unpadded_paper_mca_commit_materialize_and_archive(
+        self, tmp_path: Path
+    ) -> None:
+        """End-to-end commit, materialize, and cold-archive for an unpadded Paper .mca file."""
+        from peerhost.server.world_store import WorldStore
+        from peerhost.shared.anvil import assemble_mca, slots_from_sparse
+
+        store = SnapshotStore(tmp_path / "meta" / "snapshots.db", tmp_path / "blobs")
+        world_store = WorldStore(tmp_path / "world")
+        try:
+            # Build an unpadded 17,145-byte .mca (4 * 4096 + 761 = 17,145).
+            p0 = b"chunk-0-zlib-data-" * 180  # 3,240 B -> sector 2
+            p1 = b"chunk-1-zlib-data-" * 180  # 3,240 B -> sector 3
+            p2 = b"T" * (761 - 5)  # 756 B -> sector 4, ends at byte 17,145
+            padded_mca = _make_mca(
+                {
+                    0: (COMPRESSION_ZLIB, p0, 100),
+                    1: (COMPRESSION_ZLIB, p1, 101),
+                    2: (COMPRESSION_ZLIB, p2, 102),
+                }
+            )
+            unpadded_mca = padded_mca[:17_145]
+            assert len(unpadded_mca) == 17_145
+
+            split = split_mca_chunks(unpadded_mca)
+            wire = encode_blob_batch([(h, b, False) for h, b in split.blobs.items()])
+            await store.put_blob_batch(_iter_bytes(wire))
+
+            detail = await store.commit_snapshot(
+                base_rev=0,
+                host_epoch=1,
+                host_id="paper-host",
+                files=[
+                    SnapshotFileSpec(
+                        path="world/region/r.-1.-1.mca",
+                        mode="anvil_mca",
+                        size_bytes=len(unpadded_mca),
+                        blake3_hex=blake3_bytes(unpadded_mca),
+                        chunks=[
+                            SnapshotChunkSpec(
+                                slot_idx=s.slot_idx,
+                                compression_type=s.compression_type,
+                                timestamp_sec=s.timestamp,
+                                payload_size=s.payload_size,
+                                blob_hash=s.blob_hash,
+                            )
+                            for s in split.occupied_slots
+                        ],
+                    )
+                ],
+            )
+            assert detail.summary.rev == 1
+            assert detail.files[0].mode == "anvil_mca"
+            assert detail.files[0].size_bytes == 17_145
+
+            mat = await store.materialize_to_world_dir(1, world_store)
+            assert mat.written_files == 1
+            mat_bytes = (world_store.world_dir / "world" / "region" / "r.-1.-1.mca").read_bytes()
+            expected_canonical = assemble_mca(
+                slots_from_sparse(split.occupied_slots), lambda h: split.blobs[h]
+            )
+            assert mat_bytes == expected_canonical
+            assert split_mca_chunks(mat_bytes).blobs == split.blobs
+        finally:
+            await store.close()

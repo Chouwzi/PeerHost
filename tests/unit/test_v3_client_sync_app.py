@@ -4281,5 +4281,56 @@ class TestDifferentialReviewClientSyncAppFixes:
                 max_file_bytes=64 * 1024 * 1024,
             )
 
+    async def test_start_hosting_services_serializes_concurrent_calls(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """OBS-V3-01: Concurrent start_hosting_services calls invoke game/tunnel start once."""
+        settings = ClientSettings.load(
+            base_dir=tmp_path / "race",
+            server_url="https://coord.example.com",
+            host_id="host-race",
+            delta_sync_enabled=True,
+            snapshot_interval_seconds=60,
+            ws_enabled=False,
+        )
+        gs = FakeGameServer(settings.watch_dir)
+        tm = FakeTunnelManager()
+
+        orig_gs_start = gs.start
+        orig_tm_start = tm.start_host_mode
+
+        async def _slow_gs_start(cfg: Any) -> None:
+            await asyncio.sleep(0.05)
+            await orig_gs_start(cfg)
+
+        async def _slow_tm_start(**kwargs: Any) -> bool:
+            await asyncio.sleep(0.05)
+            return await orig_tm_start(**kwargs)
+
+        gs.start = _slow_gs_start  # type: ignore[method-assign]
+        tm.start_host_mode = _slow_tm_start  # type: ignore[method-assign]
+
+        app = ClientApp(
+            settings,
+            coordinator=FakeDeltaCoordinator(),
+            game_server=gs,  # type: ignore[arg-type]
+            tunnel_manager=tm,  # type: ignore[arg-type]
+            ui=_make_ui(),
+            cleanup_orphans_on_start=False,
+        )
+        try:
+            assert await app.claim_host_session() is True
+            r1, r2 = await asyncio.gather(
+                app.start_hosting_services(),
+                app.start_hosting_services(),
+            )
+            assert (r1, r2) == (True, True)
+            assert gs.start_count == 1
+            assert len(tm.start_host_kwargs) == 1
+        finally:
+            await app.stop_hosting_services(offline_mode=True, skip_session_release=True)
+
+
 
 

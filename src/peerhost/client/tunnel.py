@@ -690,6 +690,7 @@ class ClientTunnelManager:
         self._log = logger or _default_logger
         self._host: _ManagedTunnel | None = None
         self._access: _ManagedTunnel | None = None
+        self._host_lock = asyncio.Lock()
         if self._provider in ("rathole", "frp"):
             self.sweep_stale_configs()
 
@@ -1122,82 +1123,85 @@ class ClientTunnelManager:
         if self._provider == "none":
             self._log.debug("[Tunnel:none] Host tunnel disabled (provider=none); no-op.")
             return True
-        if self.is_host_running():
-            return True
-        await self.stop_host()
-        if self._provider in ("rathole", "frp"):
-            await anyio.to_thread.run_sync(self.sweep_stale_configs)
+        async with self._host_lock:
+            if self.is_host_running():
+                return True
+            await self._stop_host_unlocked()
+            if self._provider in ("rathole", "frp"):
+                await anyio.to_thread.run_sync(self.sweep_stale_configs)
 
-        tag = self._log_tag()
-        executable = self.resolve_executable()
-        if executable is None:
-            hint_dir = self._runtime_dir if self._runtime_dir is not None else Path("runtime")
-            self._log.error(
-                "[%s] %s executable not found for Host mode. Place '%s' in '%s' (or PATH), "
-                "optionally verify/pin with PEERHOST_TUNNEL_BIN_SHA256 (run "
-                "`peerhost-launcher --check-tunnel --tunnel-provider %s`), or set "
-                "PEERHOST_TUNNEL_PROVIDER=none for WireGuard/Tailscale/LAN.",
-                tag,
-                self._exe_stem,
-                self._exe_name,
-                hint_dir,
-                self._provider,
-            )
-            return False
-
-        if not await anyio.to_thread.run_sync(self._verify_executable_ready, executable):
-            return False
-
-        eff_host_id = self._host_id if host_id is None else host_id
-        eff_epoch = self._epoch if epoch is None else epoch
-        eff_slot_port = self._slot_port if slot_port is None else slot_port
-        eff_local_port = self._local_game_port if local_game_port is None else local_game_port
-
-        temp_config_path: Path | None = None
-        created_temp: list[Path] = []
-        try:
-            cmd, env, cwd, temp_config_path, reg_key = await anyio.to_thread.run_sync(
-                lambda: self._prepare_provider_host_command(
-                    executable,
-                    host_id=eff_host_id,
-                    epoch=eff_epoch,
-                    slot_port=eff_slot_port,
-                    slot_name=slot_name,
-                    local_game_port=eff_local_port,
-                    created_temp=created_temp,
+            tag = self._log_tag()
+            executable = self.resolve_executable()
+            if executable is None:
+                hint_dir = self._runtime_dir if self._runtime_dir is not None else Path("runtime")
+                self._log.error(
+                    "[%s] %s executable not found for Host mode. Place '%s' in '%s' (or PATH), "
+                    "optionally verify/pin with PEERHOST_TUNNEL_BIN_SHA256 (run "
+                    "`peerhost-launcher --check-tunnel --tunnel-provider %s`), or set "
+                    "PEERHOST_TUNNEL_PROVIDER=none for WireGuard/Tailscale/LAN.",
+                    tag,
+                    self._exe_stem,
+                    self._exe_name,
+                    hint_dir,
+                    self._provider,
                 )
-            )
-        except (ValueError, FileNotFoundError, OSError) as exc:
-            for candidate in created_temp:
-                _unlink_temp_toml(candidate)
-            if temp_config_path is not None:
-                _unlink_temp_toml(temp_config_path)
-            self._log.error("[%s] Cannot start Host mode: %s", tag, exc)
-            return False
-        except BaseException:
-            for candidate in created_temp:
-                _unlink_temp_toml(candidate)
-            if temp_config_path is not None:
-                _unlink_temp_toml(temp_config_path)
-            raise
+                return False
 
-        try:
-            managed = await self._spawn(
-                cmd,
-                env=env,
-                cwd=cwd,
-                mode_name="Host-Mode",
-                registration_key=reg_key,
-                temp_config_path=temp_config_path,
+            if not await anyio.to_thread.run_sync(self._verify_executable_ready, executable):
+                return False
+
+            eff_host_id = self._host_id if host_id is None else host_id
+            eff_epoch = self._epoch if epoch is None else epoch
+            eff_slot_port = self._slot_port if slot_port is None else slot_port
+            eff_local_port = (
+                self._local_game_port if local_game_port is None else local_game_port
             )
-        except BaseException:
-            if temp_config_path is not None:
+
+            temp_config_path: Path | None = None
+            created_temp: list[Path] = []
+            try:
+                cmd, env, cwd, temp_config_path, reg_key = await anyio.to_thread.run_sync(
+                    lambda: self._prepare_provider_host_command(
+                        executable,
+                        host_id=eff_host_id,
+                        epoch=eff_epoch,
+                        slot_port=eff_slot_port,
+                        slot_name=slot_name,
+                        local_game_port=eff_local_port,
+                        created_temp=created_temp,
+                    )
+                )
+            except (ValueError, FileNotFoundError, OSError) as exc:
+                for candidate in created_temp:
+                    _unlink_temp_toml(candidate)
+                if temp_config_path is not None:
+                    _unlink_temp_toml(temp_config_path)
+                self._log.error("[%s] Cannot start Host mode: %s", tag, exc)
+                return False
+            except BaseException:
+                for candidate in created_temp:
+                    _unlink_temp_toml(candidate)
+                if temp_config_path is not None:
+                    _unlink_temp_toml(temp_config_path)
+                raise
+
+            try:
+                managed = await self._spawn(
+                    cmd,
+                    env=env,
+                    cwd=cwd,
+                    mode_name="Host-Mode",
+                    registration_key=reg_key,
+                    temp_config_path=temp_config_path,
+                )
+            except BaseException:
+                if temp_config_path is not None:
+                    _unlink_temp_toml(temp_config_path)
+                raise
+            if managed is None and temp_config_path is not None:
                 _unlink_temp_toml(temp_config_path)
-            raise
-        if managed is None and temp_config_path is not None:
-            _unlink_temp_toml(temp_config_path)
-        self._host = managed
-        return managed is not None
+            self._host = managed
+            return managed is not None
 
     async def start_participant_mode(self) -> bool:
         """Start the Participant TCP access listener (no-op when provider != ``cloudflared``)."""
@@ -1246,8 +1250,7 @@ class ClientTunnelManager:
         """Return ``True`` if the Participant access process is currently alive."""
         return self._access is not None and self._access.process.returncode is None
 
-    async def stop_host(self) -> None:
-        """Stop the Host tunnel process and clean up drain tasks, temp TOML, and tracker."""
+    async def _stop_host_unlocked(self) -> None:
         managed = self._host
         self._host = None
         if managed is not None:
@@ -1257,6 +1260,11 @@ class ClientTunnelManager:
                 managed.process.pid,
             )
             await self._stop_managed(managed)
+
+    async def stop_host(self) -> None:
+        """Stop the Host tunnel process and clean up drain tasks, temp TOML, and tracker."""
+        async with self._host_lock:
+            await self._stop_host_unlocked()
 
     async def stop_access(self) -> None:
         """Stop the Participant access process and clean up drain tasks and tracking state."""

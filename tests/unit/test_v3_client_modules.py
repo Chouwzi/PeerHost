@@ -3403,6 +3403,79 @@ class TestV3Track4And5Regressions:
             == "C:/Users/alice/frps-ca.pem"
         )
 
+    async def test_tunnel_start_host_mode_serializes_concurrent_spawns(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """OBS-V3-01: Concurrent start_host_mode calls spawn exactly one tunnel process."""
+        world = tmp_path / "world"
+        world.mkdir()
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        ca_file = tmp_path / "ca.crt"
+        ca_file.write_text("DUMMY CA", encoding="utf-8")
+        fake_frpc = tmp_path / ("frpc.exe" if sys.platform == "win32" else "frpc")
+        fake_frpc.write_bytes(b"fake-binary")
+
+        mgr = ClientTunnelManager(
+            world,
+            cache_dir=cache,
+            provider="frp",
+            binary_path=fake_frpc,
+            server_addr="vps.example.com:7000",
+            auth_token="clean-token",
+            trusted_ca_file=ca_file,
+            host_id="host-race",
+            epoch=5,
+            slot_port=25611,
+            startup_grace_seconds=0.05,
+        )
+
+        spawned_pids: list[int] = []
+        stopped_pids: list[int] = []
+        next_pid = 1000
+
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.stdout = None
+                self.stderr = None
+
+            def terminate(self) -> None:
+                self.returncode = 0
+                stopped_pids.append(self.pid)
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        async def _fake_create_subprocess_exec(*_args: Any, **_kwargs: Any) -> _FakeProc:
+            nonlocal next_pid
+            next_pid += 1
+            proc = _FakeProc(next_pid)
+            spawned_pids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+
+        results = await asyncio.gather(
+            mgr.start_host_mode(host_id="host-race", epoch=5, slot_port=25611),
+            mgr.start_host_mode(host_id="host-race", epoch=5, slot_port=25611),
+        )
+        try:
+            assert results == [True, True]
+            assert len(spawned_pids) == 1
+            assert mgr.is_host_running() is True
+            assert mgr._host is not None
+            assert mgr._host.process.pid == spawned_pids[0]
+        finally:
+            await mgr.stop_host()
+
+        assert stopped_pids == spawned_pids
+
+
 
 
 

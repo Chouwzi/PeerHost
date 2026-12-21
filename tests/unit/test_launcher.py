@@ -3686,7 +3686,7 @@ class TestWaveBConfigAndParityFixes:
         with pytest.raises(IntegrityError, match="invalid size"):
             ClientUpdater(lcfg, session=session).download_entry(entry)
 
-    @pytest.mark.parametrize(("raw_version", "expected"), [(17, "17"), (21, "21")])
+    @pytest.mark.parametrize(("raw_version", "expected"), [(17, "17"), (21, "21"), (25, "25")])
     def test_accepts_int_java_version_in_launcher_json(
         self,
         raw_version: int,
@@ -3824,5 +3824,328 @@ class TestWaveBConfigAndParityFixes:
             ]
             with pytest.raises(standalone_launcher.IntegrityError, match="Conflicting"):
                 standalone_launcher.check_for_updates(scfg, session=conflict_session)
+
+    def test_java_25_lts_supported_across_package_and_standalone(
+        self,
+        tmp_path: Path,
+        standalone_launcher: types.ModuleType,
+    ) -> None:
+        """BUG-V3-12: Java 25 LTS is allowlisted for config, system Java check, and Adoptium URL."""
+        assert LauncherConfig.load(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            java_version="25",
+            environ={},
+        ).java_version == "25"
+        assert standalone_launcher.load_config(
+            base_dir=tmp_path,
+            server_url="https://coord.example.com",
+            java_version="25",
+            environ={},
+        ).java_version == "25"
+
+        # Non-allowlisted versions remain strictly rejected.
+        for bad in ("24", "26", "99"):
+            with pytest.raises(ValueError, match="Unsupported Java version"):
+                standalone_launcher.validate_java_version(bad)
+
+        def fake_java25_runner(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args=["java", "-version"],
+                returncode=0,
+                stdout="",
+                stderr='openjdk version "25.0.5" 2026-10-20 LTS\n',
+            )
+
+        assert check_system_java("25", which=lambda _x: "java", runner=fake_java25_runner) is True
+        assert check_system_java("21", which=lambda _x: "java", runner=fake_java25_runner) is False
+        assert (
+            standalone_launcher.check_system_java(
+                "25", which=lambda _x: "java", runner=fake_java25_runner
+            )
+            is True
+        )
+
+        # Adoptium JDK 25 LTS asset lookup URL construction.
+        jdk_zip_bytes = _build_zip_bytes(
+            [
+                ("jdk-25.0.5+1/bin/java", b"#!/bin/sh\necho 25\n", 0o755),
+                ("jdk-25.0.5+1/bin/java.exe", b"MZ", 0o755),
+            ]
+        )
+        jdk_sha = sha256_bytes(jdk_zip_bytes)
+        meta_url_25 = "https://api.adoptium.net/v3/assets/latest/25/hotspot"
+        dl_url_25 = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25/jdk25.zip"
+        meta_payload = [
+            {
+                "binary": {
+                    "package": {
+                        "link": dl_url_25,
+                        "checksum": jdk_sha,
+                        "name": "OpenJDK25U-jdk_x64_windows_hotspot_25.0.5.zip",
+                    }
+                }
+            }
+        ]
+        session = FakeHttpSession(
+            {
+                meta_url_25: _json_response(meta_payload),
+                dl_url_25: FakeHttpResponse(200, jdk_zip_bytes),
+            }
+        )
+        asset = fetch_adoptium_asset("25", os_name="windows", arch="x64", session=session)
+        assert asset.download_url == dl_url_25
+        assert asset.sha256 == jdk_sha
+        assert session.requests[0].url == meta_url_25
+
+        standalone_rt = tmp_path / "standalone_rt"
+        java_exe = standalone_launcher.setup_java(
+            standalone_rt,
+            "25",
+            session=session,
+            os_name="windows",
+            arch="x64",
+            system_java_checker=lambda _v: False,
+        )
+        assert java_exe.is_file()
+        assert (standalone_rt / "java" / ".version").read_text(encoding="utf-8").strip() == "25"
+
+    def test_standalone_resolve_within_blocks_windows_symlink_loop(
+        self,
+        tmp_path: Path,
+        standalone_launcher: types.ModuleType,
+    ) -> None:
+        """BUG-V3-07: standalone launcher resolve_within also blocks symlink loops on Windows."""
+        base = tmp_path / "base"
+        base.mkdir()
+        (base / "loop_a").symlink_to(base / "loop_b")
+        (base / "loop_b").symlink_to(base / "loop_a")
+        with pytest.raises(standalone_launcher.PathTraversalError):
+            standalone_launcher.resolve_within(base, "loop_a")
+
+    def test_check_tunnel_binary_sha256_and_winerror_225_across_package_and_standalone(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        standalone_launcher: types.ModuleType,
+    ) -> None:
+        """BUG-V3-05: Launcher verifies tunnel binaries, SHA-256 pins, and WinError 225."""
+        from peerhost.launcher import runtime as pkg_runtime
+        from peerhost.launcher.main import main as pkg_main
+
+        runtime_dir = tmp_path / "runtime"
+        runtime_dir.mkdir()
+        exe_name = "frpc.exe" if sys.platform == "win32" else "frpc"
+        frpc_path = runtime_dir / exe_name
+
+        for name, check_fn in (
+            ("package", pkg_runtime.check_tunnel_binary),
+            ("standalone", standalone_launcher.check_tunnel_binary),
+        ):
+            # 1. provider="none" requires no binary.
+            ok_none, msg_none = check_fn(runtime_dir, provider="none", which=lambda _x: None)
+            assert ok_none is True, f"{name}: provider=none should succeed"
+            assert "none" in msg_none.lower()
+
+            # 2. Missing binary returns False with actionable guidance.
+            if frpc_path.exists():
+                frpc_path.unlink()
+            ok_miss, msg_miss = check_fn(runtime_dir, provider="frp", which=lambda _x: None)
+            assert ok_miss is False, f"{name}: missing binary should fail"
+            assert "PEERHOST_TUNNEL_BIN_SHA256" in msg_miss
+            assert "Defender" in msg_miss
+
+            # 3. Present binary computes SHA-256 and verifies matching / rejects mismatched pins.
+            frpc_path.write_bytes(b"official-frpc-bytes")
+            digest = sha256_bytes(b"official-frpc-bytes")
+            ok_unpinned, msg_unpinned = check_fn(runtime_dir, provider="frp", which=lambda _x: None)
+            assert ok_unpinned is True
+            assert digest in msg_unpinned
+
+            ok_match, msg_match = check_fn(
+                runtime_dir,
+                provider="frp",
+                expected_sha256=digest.upper(),
+                which=lambda _x: None,
+            )
+            assert ok_match is True
+            assert digest in msg_match
+
+            ok_bad, msg_bad = check_fn(
+                runtime_dir,
+                provider="frp",
+                expected_sha256="0" * 64,
+                which=lambda _x: None,
+            )
+            assert ok_bad is False
+            assert "mismatch" in msg_bad.lower()
+
+            with pytest.raises(ValueError):
+                check_fn(runtime_dir, provider="frp", expected_sha256="not-hex")
+
+            # 4. Simulated WinError 225 Defender PUA block returns clear recovery guidance.
+            def _raise_225(_p: Path) -> str:
+                err = OSError(22, "virus or potentially unwanted software")
+                err.winerror = 225  # type: ignore[attr-defined]
+                raise err
+
+            ok_225, msg_225 = check_fn(
+                runtime_dir,
+                provider="frp",
+                which=lambda _x: None,
+                hasher=_raise_225,
+            )
+            assert ok_225 is False
+            assert "WinError 225" in msg_225
+            assert "Defender" in msg_225
+            assert "PEERHOST_TUNNEL_BIN_SHA256" in msg_225
+
+        # 5. CLI --check-tunnel works offline without --server-url on both package & standalone.
+        frpc_path.write_bytes(b"official-frpc-bytes")
+        digest = sha256_bytes(b"official-frpc-bytes")
+        monkeypatch.delenv("PEERHOST_SERVER_URL", raising=False)
+        assert (
+            pkg_main(
+                [
+                    "--base-dir",
+                    str(tmp_path),
+                    "--check-tunnel",
+                    "--tunnel-provider",
+                    "frp",
+                    "--tunnel-bin-sha256",
+                    digest,
+                ]
+            )
+            == 0
+        )
+        assert (
+            standalone_launcher.main(
+                [
+                    "--standalone",
+                    "--base-dir",
+                    str(tmp_path),
+                    "--check-tunnel",
+                    "--tunnel-provider",
+                    "frp",
+                    "--tunnel-bin-sha256",
+                    digest,
+                ],
+                standalone=True,
+            )
+            == 0
+        )
+        assert (
+            standalone_launcher.main(
+                [
+                    "--standalone",
+                    "--base-dir",
+                    str(tmp_path),
+                    "--check-tunnel",
+                    "--tunnel-provider",
+                    "frp",
+                    "--tunnel-bin-sha256",
+                    "0" * 64,
+                ],
+                standalone=True,
+            )
+            == 1
+        )
+
+    def test_standalone_resolve_within_blocks_ntfs_junctions_and_root_relative_loops(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        standalone_launcher: types.ModuleType,
+    ) -> None:
+        """SEC-R1-05: Standalone launcher resolve_within blocks NTFS junctions & root-rel loops."""
+        base = tmp_path / "base"
+        sub = base / "sub"
+        sub.mkdir(parents=True)
+        (sub / "file.txt").write_text("ok", encoding="utf-8")
+
+        fake_junc = base / "fake_junc"
+        fake_junc.mkdir()
+        (fake_junc / "file.txt").write_text("ok", encoding="utf-8")
+        real_is_junction = getattr(Path, "is_junction", None)
+        resolved_fake_junc = fake_junc.resolve()
+
+        def _fake_is_junction(p: Path) -> bool:
+            if p == resolved_fake_junc:
+                return True
+            return bool(real_is_junction(p)) if callable(real_is_junction) else False
+
+        monkeypatch.setattr(Path, "is_junction", _fake_is_junction, raising=False)
+        assert standalone_launcher.has_symlink_component(base.resolve(), "fake_junc/file.txt")
+        with pytest.raises(standalone_launcher.PathTraversalError):
+            standalone_launcher.resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
+        monkeypatch.undo()
+
+        # Cross-platform Python 3.11 fallback check (SEC-R2-01).
+        real_lstat = os.lstat
+
+        resolved_fake_junc_str = os.fspath(resolved_fake_junc)
+
+        def _fake_py311_lstat(p: os.PathLike[str] | str) -> Any:
+            if os.fspath(p) == resolved_fake_junc_str:
+                return types.SimpleNamespace(st_reparse_tag=0xA0000003)
+            return real_lstat(p)
+
+        monkeypatch.setattr(Path, "is_junction", None, raising=False)
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(os, "lstat", _fake_py311_lstat)
+        assert standalone_launcher.has_symlink_component(base.resolve(), "fake_junc/file.txt")
+        with pytest.raises(standalone_launcher.PathTraversalError):
+            standalone_launcher.resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
+        assert not standalone_launcher.has_symlink_component(
+            base.resolve(), "sub/missing_file.txt"
+        )
+        monkeypatch.undo()
+
+        if sys.platform == "win32":
+            cmd_exe = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+            junc_in_tree = sub / "loop"
+            created = subprocess.run(  # noqa: S603
+                [cmd_exe, "/c", "mklink", "/J", str(junc_in_tree), str(sub)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert created.returncode == 0, created.stderr or created.stdout
+            assert junc_in_tree.is_symlink() is False
+            assert junc_in_tree.is_junction() is True
+            with pytest.raises(standalone_launcher.PathTraversalError):
+                standalone_launcher.resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+
+            monkeypatch.setattr(Path, "is_junction", None, raising=False)
+            with pytest.raises(standalone_launcher.PathTraversalError):
+                standalone_launcher.resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+            assert (
+                standalone_launcher.resolve_within(base, "sub/new_file.txt", reject_symlinks=True)
+                == base.resolve() / "sub" / "new_file.txt"
+            )
+            monkeypatch.undo()
+
+            root_a = base / "root_a"
+            root_b = base / "root_b"
+            root_a.symlink_to(root_b)
+            root_b.symlink_to(root_a)
+            rel_a = "\\" + str(root_a.resolve())[len(root_a.resolve().drive) :].lstrip("\\/")
+            rel_b = "\\" + str(root_b.resolve())[len(root_b.resolve().drive) :].lstrip("\\/")
+            real_readlink = os.readlink
+
+            def _root_relative_readlink(p: os.PathLike[str] | str) -> str:
+                resolved_p = Path(p)
+                if resolved_p == base.resolve() / "root_a":
+                    return rel_b
+                if resolved_p == base.resolve() / "root_b":
+                    return rel_a
+                return real_readlink(p)
+
+            monkeypatch.setattr(os, "readlink", _root_relative_readlink)
+            with pytest.raises(standalone_launcher.PathTraversalError, match="Symlink loop"):
+                standalone_launcher.resolve_within(base, "root_a")
+
+
 
 

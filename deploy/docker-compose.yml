@@ -22,8 +22,10 @@
 #   - NEVER bind Gate ConnectRPC API (8080) or PicoLimbo (25570) to 0.0.0.0.
 #
 # Image pinning note:
-#   `:latest` tags are shown for initial setup. For production, pin each image to an immutable
-#   release tag or `@sha256:<digest>` after verifying upstream releases.
+#   All service images below are pinned to verified immutable release tags (never `:latest`).
+#   For strict supply-chain pinning in production, append `@sha256:<digest>` (see deploy/README.md).
+#   Note: Minekube Gate v0.84.17 is the latest upstream release and supports up to Minecraft 26.4
+#   (upstream Gate has not yet published a release adding Minecraft 26.4.1 support).
 
 x-logging: &default-logging
   driver: json-file
@@ -33,8 +35,9 @@ x-logging: &default-logging
 
 services:
   gate:
-    # Production tip: pin to a specific release tag or @sha256 digest.
-    image: ghcr.io/minekube/gate:latest
+    # Pinned verified release tag (latest upstream Gate; supports up to MC 26.4).
+    # For strict digest pinning, append @sha256:852cb4fa16563638927183330be9eb5595ff7e98ffc0eb5ce04ff78cdb87733b.
+    image: ghcr.io/minekube/gate:v0.84.17
     container_name: peerhost-gate
     restart: unless-stopped
     network_mode: host
@@ -45,6 +48,8 @@ services:
     # user: "${PEERHOST_UID:-65532}:${PEERHOST_GID:-65532}"
     command: ["-c", "/etc/gate/gate.yml"]
     environment:
+      # Soft Go heap limit below the 128m cgroup ceiling to prevent OOM kills under 50+ players.
+      GOMEMLIMIT: "104MiB"
       # Always also render ./gate.yml with envsubst (see deploy/README.md) so no literal
       # `${PEERHOST_VELOCITY_SECRET}` placeholder remains if your pinned Gate image ignores this env.
       GATE_VELOCITY_SECRET: "${PEERHOST_VELOCITY_SECRET:?PEERHOST_VELOCITY_SECRET is required}"
@@ -56,8 +61,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 96m
-    memswap_limit: 128m
+    mem_limit: 128m
+    memswap_limit: 160m
     pids_limit: 128
     # Upstream Gate uses gcr.io/distroless/base-debian12 (no sh/curl/nc inside container).
     # This probe checks container/binary executability; use the host-side ConnectRPC curl
@@ -71,15 +76,15 @@ services:
     logging: *default-logging
 
   picolimbo:
-    # Production tip: pin to a specific release tag or @sha256 digest.
-    image: ghcr.io/quozul/picolimbo:latest
+    # Pinned verified release tag (image defines Entrypoint=null, Cmd=["pico_limbo"]).
+    image: ghcr.io/quozul/picolimbo:v1.16.1-mc26.4.1
     container_name: peerhost-picolimbo
     restart: unless-stopped
     network_mode: host
     # Internal-only port: 127.0.0.1:25570/tcp (configured in picolimbo.toml). ZERO public ports.
     # Non-root tip: uncomment `user:` after ensuring ./picolimbo.toml is readable by that UID/GID.
     # user: "${PEERHOST_UID:-65532}:${PEERHOST_GID:-65532}"
-    command: ["-c", "/etc/picolimbo/server.toml", "--skip-banner"]
+    command: ["pico_limbo", "-c", "/etc/picolimbo/server.toml", "--skip-banner"]
     environment:
       PEERHOST_VELOCITY_SECRET: "${PEERHOST_VELOCITY_SECRET:?PEERHOST_VELOCITY_SECRET is required}"
     volumes:
@@ -103,8 +108,8 @@ services:
 
   rathole:
     profiles: ["rathole"]
-    # Production tip: pin to a specific release tag (e.g. v0.5.0) or @sha256 digest.
-    image: rapiz1/rathole:latest
+    # Pinned verified release tag (latest stable release).
+    image: rapiz1/rathole:v0.5.0
     container_name: peerhost-rathole
     restart: unless-stopped
     network_mode: host
@@ -137,8 +142,8 @@ services:
 
   frps:
     profiles: ["frp"]
-    # Production tip: pin to a specific release tag (e.g. v0.61.1) or @sha256 digest.
-    image: ghcr.io/fatedier/frps:latest
+    # Pinned verified release tag (upstream ghcr.io/fatedier/frps does not publish `:latest`).
+    image: ghcr.io/fatedier/frps:v0.72.1
     container_name: peerhost-frps
     restart: unless-stopped
     network_mode: host
@@ -150,6 +155,8 @@ services:
     # user: "${PEERHOST_UID:-1000}:${PEERHOST_GID:-1000}"
     command: ["-c", "/etc/frp/frps.toml"]
     environment:
+      # Soft Go heap limit below the 64m cgroup ceiling to prevent OOM kills under tunnel bursts.
+      GOMEMLIMIT: "48MiB"
       PEERHOST_FRPS_PORT: "${PEERHOST_FRPS_PORT:-7000}"
       PEERHOST_FRPS_TOKEN: "${PEERHOST_FRPS_TOKEN:?PEERHOST_FRPS_TOKEN is required}"
     volumes:
@@ -179,7 +186,7 @@ services:
     # systemd + .venv (see deploy/README.md) saves ~25-40 MB container overhead.
     # Pre-install dependencies once into a local image or host .venv mounted below.
     # Production tip: pin to an immutable @sha256 digest (see deploy/README.md).
-    image: python:3.12-slim
+    image: python:3.12.16-slim
     container_name: peerhost-coordinator
     restart: unless-stopped
     network_mode: host
@@ -237,8 +244,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    mem_limit: 192m
-    memswap_limit: 256m
+    mem_limit: 512m
+    memswap_limit: 640m
     pids_limit: 128
     depends_on:
       gate:

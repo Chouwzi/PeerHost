@@ -10,7 +10,7 @@
     <packaging>jar</packaging>
 
     <name>PeerHostStandby</name>
-    <description>Hardened loopback HMAC hot-standby world loader plugin for PeerHost v3 (Paper 1.21+).</description>
+    <description>Hardened loopback HMAC hot-standby world loader plugin for PeerHost v3 (Paper 1.21+ / 26.x, Java 21 / 25 LTS).</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

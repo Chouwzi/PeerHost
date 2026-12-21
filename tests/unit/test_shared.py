@@ -187,10 +187,165 @@ class TestPaths:
         with pytest.raises(PathTraversalError):
             resolve_within(base, "loop_a")
 
+        # Nested directory symlink loop (dir_a -> dir_b -> dir_a)
+        (base / "loop_dir_a").symlink_to(base / "loop_dir_b")
+        (base / "loop_dir_b").symlink_to(base / "loop_dir_a")
+        with pytest.raises(PathTraversalError):
+            resolve_within(base, "loop_dir_a/child.txt")
+
+        # Valid in-tree symlink succeeds when reject_symlinks=False, rejected when True
+        real_file = base / "real.txt"
+        real_file.write_text("ok", encoding="utf-8")
+        (base / "in_tree_link.txt").symlink_to(real_file)
+        assert resolve_within(base, "in_tree_link.txt") == real_file.resolve()
+        with pytest.raises(PathTraversalError):
+            resolve_within(base, "in_tree_link.txt", reject_symlinks=True)
+
         # Symlink resolving to base itself
         (base / "self_link").symlink_to(base)
         with pytest.raises(PathTraversalError):
             resolve_within(base, "self_link")
+
+    def test_resolve_within_blocks_ntfs_junctions_and_root_relative_symlink_loops(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SEC-R1-05: NTFS directory junctions & Windows root-relative symlink loops are blocked."""
+        import subprocess
+
+        from peerhost.shared import paths as paths_mod
+
+        base = tmp_path / "base"
+        sub = base / "sub"
+        sub.mkdir(parents=True)
+        (sub / "file.txt").write_text("ok", encoding="utf-8")
+
+        # Cross-platform check: simulated NTFS junction (is_symlink=False, is_junction=True)
+        # must be detected by has_symlink_component and rejected when reject_symlinks=True.
+        fake_junc = base / "fake_junc"
+        fake_junc.mkdir()
+        (fake_junc / "file.txt").write_text("ok", encoding="utf-8")
+        real_is_junction = getattr(Path, "is_junction", None)
+        resolved_fake_junc = fake_junc.resolve()
+
+        def _fake_is_junction(p: Path) -> bool:
+            if p == resolved_fake_junc:
+                return True
+            return bool(real_is_junction(p)) if callable(real_is_junction) else False
+
+        monkeypatch.setattr(Path, "is_junction", _fake_is_junction, raising=False)
+        assert paths_mod.has_symlink_component(base.resolve(), "fake_junc/file.txt") is True
+        with pytest.raises(PathTraversalError):
+            resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
+        monkeypatch.undo()
+
+        # Cross-platform Python 3.11 fallback check (SEC-R2-01): when Path.is_junction is absent
+        # on os.name == "nt", os.lstat().st_reparse_tag == IO_REPARSE_TAG_MOUNT_POINT is detected.
+        from types import SimpleNamespace
+
+        real_lstat = os.lstat
+
+        resolved_fake_junc_str = os.fspath(resolved_fake_junc)
+
+        def _fake_py311_lstat(p: os.PathLike[str] | str) -> Any:
+            if os.fspath(p) == resolved_fake_junc_str:
+                return SimpleNamespace(st_reparse_tag=0xA0000003)
+            return real_lstat(p)
+
+        monkeypatch.setattr(Path, "is_junction", None, raising=False)
+        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(os, "lstat", _fake_py311_lstat)
+        assert paths_mod.has_symlink_component(base.resolve(), "fake_junc/file.txt") is True
+        with pytest.raises(PathTraversalError):
+            resolve_within(base, "fake_junc/file.txt", reject_symlinks=True)
+        assert paths_mod.has_symlink_component(base.resolve(), "sub/missing_file.txt") is False
+        monkeypatch.undo()
+
+        if sys.platform == "win32":
+            cmd_exe = os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe")
+            # 1. Real Windows NTFS directory junction pointing in-tree (mklink /J).
+            junc_in_tree = sub / "loop"
+            created = subprocess.run(  # noqa: S603
+                [cmd_exe, "/c", "mklink", "/J", str(junc_in_tree), str(sub)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert created.returncode == 0, created.stderr or created.stdout
+            assert junc_in_tree.is_symlink() is False
+            assert junc_in_tree.is_junction() is True
+            assert paths_mod.has_symlink_component(base.resolve(), "sub/loop/file.txt") is True
+            with pytest.raises(PathTraversalError):
+                resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+
+            # 1b. Python 3.11 fallback (no Path.is_junction) detects real NTFS junction via lstat.
+            monkeypatch.setattr(Path, "is_junction", None, raising=False)
+            assert paths_mod.has_symlink_component(base.resolve(), "sub/loop/file.txt") is True
+            with pytest.raises(PathTraversalError):
+                resolve_within(base, "sub/loop/file.txt", reject_symlinks=True)
+            # Non-existent paths under Python 3.11 fallback must still resolve cleanly.
+            assert paths_mod.has_symlink_component(base.resolve(), "sub/new_file.txt") is False
+            assert (
+                resolve_within(base, "sub/new_file.txt", reject_symlinks=True)
+                == base.resolve() / "sub" / "new_file.txt"
+            )
+            monkeypatch.undo()
+
+            # 2. Real Windows NTFS junction cycle (junc_a -> junc_b -> junc_a).
+            junc_a = base / "junc_a"
+            junc_b = base / "junc_b"
+            c1 = subprocess.run(  # noqa: S603
+                [cmd_exe, "/c", "mklink", "/J", str(junc_a), str(junc_b)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            c2 = subprocess.run(  # noqa: S603
+                [cmd_exe, "/c", "mklink", "/J", str(junc_b), str(junc_a)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert c1.returncode == 0 and c2.returncode == 0
+            with pytest.raises(PathTraversalError):
+                resolve_within(base, "junc_a/child.txt")
+
+            # 3. Root-relative Windows symlink target (anchor='\\' with is_absolute()=False).
+            # Build a real symlink loop whose os.readlink returns '\...\root_b' <-> '\...\root_a'.
+            root_a = base / "root_a"
+            root_b = base / "root_b"
+            root_a.symlink_to(root_b)
+            root_b.symlink_to(root_a)
+            rel_a = "\\" + str(root_a.resolve())[len(root_a.resolve().drive) :].lstrip("\\/")
+            rel_b = "\\" + str(root_b.resolve())[len(root_b.resolve().drive) :].lstrip("\\/")
+            assert Path(rel_a).is_absolute() is False
+            assert Path(rel_a).anchor == "\\"
+
+            real_readlink = os.readlink
+
+            def _root_relative_readlink(p: os.PathLike[str] | str) -> str:
+                resolved_p = Path(p)
+                if resolved_p == base.resolve() / "root_a":
+                    return rel_b
+                if resolved_p == base.resolve() / "root_b":
+                    return rel_a
+                return real_readlink(p)
+
+            monkeypatch.setattr(os, "readlink", _root_relative_readlink)
+            with pytest.raises(PathTraversalError, match="Symlink loop"):
+                resolve_within(base, "root_a")
+
+            # 4. Drive-relative symlink target ('C:foo') fails closed.
+            def _drive_relative_readlink(_p: os.PathLike[str] | str) -> str:
+                return "C:relative_target"
+
+            monkeypatch.setattr(os, "readlink", _drive_relative_readlink)
+            with pytest.raises(PathTraversalError):
+                resolve_within(base, "root_a")
 
     def test_executable_name_platform_handling(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(sys, "platform", "linux")
@@ -244,7 +399,16 @@ class TestPaths:
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
-        [("17", "17"), ("21", "21"), (17, "17"), (21, "21"), (" 21 ", "21")],
+        [
+            ("17", "17"),
+            ("21", "21"),
+            ("25", "25"),
+            (17, "17"),
+            (21, "21"),
+            (25, "25"),
+            (" 21 ", "21"),
+            (" 25 ", "25"),
+        ],
     )
     def test_validate_java_version_accepts_allowlisted(
         self, raw: str | int, expected: str
@@ -253,7 +417,22 @@ class TestPaths:
 
     @pytest.mark.parametrize(
         "bad_version",
-        [True, False, "17/../evil", "8", 8, "11", "21.0.2", "", "  ", None, 21.0, "-17"],
+        [
+            True,
+            False,
+            "17/../evil",
+            "8",
+            8,
+            "11",
+            "24",
+            "26",
+            "21.0.2",
+            "",
+            "  ",
+            None,
+            21.0,
+            "-17",
+        ],
     )
     def test_validate_java_version_rejects_invalid(self, bad_version: Any) -> None:
         with pytest.raises(ValueError):

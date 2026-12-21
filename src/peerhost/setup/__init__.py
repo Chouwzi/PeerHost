@@ -6,6 +6,7 @@ from peerhost.setup.models import (
     LOW_RAM_THRESHOLD_MIB,
     BackendKind,
     CoordinatorRuntime,
+    GateQuotaProfile,
     GeneratedSecrets,
     Language,
     PublicMode,
@@ -13,12 +14,14 @@ from peerhost.setup.models import (
     SystemProbe,
     TunnelChoice,
     ipv4_to_sslip_hostname,
+    validate_ufw_interface,
 )
 
 __all__ = [
     "LOW_RAM_THRESHOLD_MIB",
     "BackendKind",
     "CoordinatorRuntime",
+    "GateQuotaProfile",
     "GeneratedSecrets",
     "Language",
     "PublicMode",
@@ -26,4 +29,5 @@ __all__ = [
     "SystemProbe",
     "TunnelChoice",
     "ipv4_to_sslip_hostname",
+    "validate_ufw_interface",
 ]

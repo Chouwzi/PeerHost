@@ -226,6 +226,7 @@ export function SettingsView({ refreshTick }: { refreshTick: number }) {
                     id="set-java-ver"
                     type="text"
                     class="input mono"
+                    placeholder="17 / 21 / 25"
                     value={draft.java_version}
                     onInput={(e) =>
                       setField("java_version", (e.target as HTMLInputElement).value)

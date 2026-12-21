@@ -3399,15 +3399,28 @@ class SnapshotStore:
                     )
                 )
             compacted_size = next_sector * SECTOR_BYTES
-            if (
-                spec.size_bytes < compacted_size
-                or spec.size_bytes > max_mca_bytes
-                or (spec.size_bytes % SECTOR_BYTES) != 0
-            ):
-                raise SnapshotValidationError(
-                    f"anvil_mca file {norm_path!r} size_bytes ({spec.size_bytes}) must be a "
-                    f"multiple of {SECTOR_BYTES} between {compacted_size} and {max_mca_bytes}."
+            if not normalized_chunks:
+                if (
+                    spec.size_bytes < compacted_size
+                    or spec.size_bytes > max_mca_bytes
+                    or (spec.size_bytes % SECTOR_BYTES) != 0
+                ):
+                    raise SnapshotValidationError(
+                        f"anvil_mca file {norm_path!r} size_bytes ({spec.size_bytes}) must be a "
+                        f"multiple of {SECTOR_BYTES} between {compacted_size} and {max_mca_bytes}."
+                    )
+            else:
+                max_tail_slack = max(
+                    ((4 + 1 + c.payload_size + SECTOR_BYTES - 1) // SECTOR_BYTES) * SECTOR_BYTES
+                    - (5 + c.payload_size)
+                    for c in normalized_chunks
                 )
+                min_unpadded_size = compacted_size - max_tail_slack
+                if spec.size_bytes < min_unpadded_size or spec.size_bytes > max_mca_bytes:
+                    raise SnapshotValidationError(
+                        f"anvil_mca file {norm_path!r} size_bytes ({spec.size_bytes}) must be "
+                        f"between {min_unpadded_size} and {max_mca_bytes}."
+                    )
         elif spec.mode in ("fixed_4k", "fixed_64k"):
             block_limit = FIXED_BLOCK_BYTES if spec.mode == "fixed_4k" else FIXED_64K_BLOCK_BYTES
             block_limit_name = (

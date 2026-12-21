@@ -17,6 +17,7 @@ TunnelChoice = Literal["frp", "rathole", "none"]
 BackendKind = Literal["velocity", "vanilla"]
 CoordinatorRuntime = Literal["systemd", "manual"]
 Language = Literal["vi", "en"]
+GateQuotaProfile = Literal["auto", "strict", "lan"]
 
 LOW_RAM_THRESHOLD_MIB: int = 600
 DEFAULT_COORDINATOR_PORT: int = 8000
@@ -29,6 +30,26 @@ DEFAULT_SLOT_START: int = 25600
 DEFAULT_SLOT_COUNT: int = 32
 
 _UNIX_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_UFW_INTERFACE_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,15}$")
+
+
+def validate_ufw_interface(value: str) -> str:
+    """Validate an optional Linux network interface name for UFW rules."""
+    if not isinstance(value, str):
+        raise ValueError("ufw_interface must be a string.")
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if (
+        not _UFW_INTERFACE_RE.fullmatch(cleaned)
+        or cleaned.startswith("-")
+        or cleaned in (".", "..")
+    ):
+        raise ValueError(
+            f"Invalid ufw_interface: {value!r} "
+            "(must match ^[a-zA-Z0-9._:-]{1,15}$ and must not start with '-' or be '.'/'..')."
+        )
+    return cleaned
 
 
 def ipv4_to_sslip_hostname(ip: str) -> str:
@@ -80,6 +101,8 @@ class SetupPlan(BaseModel):
     anti_kick: bool = True
     tunnel_provider: TunnelChoice = "frp"
     backend_kind: BackendKind = "velocity"
+    online_mode: bool = True
+    gate_quota_profile: GateQuotaProfile = "auto"
     enable_admin: bool = True
 
     coordinator_runtime: CoordinatorRuntime = "systemd"
@@ -89,6 +112,7 @@ class SetupPlan(BaseModel):
     rathole_port: int = Field(default=DEFAULT_RATHOLE_PORT, ge=1024, le=65535)
 
     configure_ufw: bool = False
+    ufw_interface: str = ""
     target_uid: int = Field(default=1000, ge=0)
     target_gid: int = Field(default=1000, ge=0)
     target_user: str = "peerhost"
@@ -127,6 +151,15 @@ class SetupPlan(BaseModel):
         if not isinstance(value, str):
             raise ValueError("lan_host must be a string.")
         return validate_lan_host(value)
+
+    @field_validator("ufw_interface", mode="before")
+    @classmethod
+    def _clean_optional_ufw_interface(cls, value: object) -> str:
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ValueError("ufw_interface must be a string.")
+        return validate_ufw_interface(value)
 
     @field_validator("target_user", "target_group", mode="before")
     @classmethod
@@ -259,6 +292,13 @@ class SetupPlan(BaseModel):
         """Return True when Gate + PicoLimbo run Velocity modern forwarding."""
         return self.anti_kick and self.backend_kind == "velocity"
 
+    @property
+    def effective_gate_quota_profile(self) -> Literal["strict", "lan"]:
+        """Resolve ``auto`` Gate per-IP quota profile (strict on public modes, relaxed on LAN)."""
+        if self.gate_quota_profile == "auto":
+            return "lan" if self.public_mode == "lan" else "strict"
+        return self.gate_quota_profile
+
     def required_public_tcp_ports(self) -> list[int]:
         """Return TCP ports that must be free on the VPS host before startup."""
         ports: list[int] = [self.coordinator_port]
@@ -269,6 +309,23 @@ class SetupPlan(BaseModel):
             if self.active_tunnel_port is not None:
                 ports.append(self.active_tunnel_port)
         return sorted(set(ports))
+
+    def required_internal_loopback_ports(self) -> list[int]:
+        """Return internal loopback TCP ports required when Gate + tunnel anti-kick is active."""
+        if not self.anti_kick:
+            return []
+        ports = [
+            DEFAULT_GATE_API_PORT,
+            DEFAULT_LIMBO_PORT,
+            *range(DEFAULT_SLOT_START, DEFAULT_SLOT_START + DEFAULT_SLOT_COUNT),
+        ]
+        return sorted(set(ports))
+
+    def required_all_tcp_ports(self) -> list[int]:
+        """Return both public and internal loopback TCP ports required by this setup plan."""
+        return sorted(
+            set(self.required_public_tcp_ports()) | set(self.required_internal_loopback_ports())
+        )
 
     def required_ufw_ports(self, ssh_port: int = 22) -> list[tuple[str, str]]:
         """Return exact UFW port rules in safe order (SSH always first, zero loopback ports)."""

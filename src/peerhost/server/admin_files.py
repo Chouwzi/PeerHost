@@ -2374,6 +2374,20 @@ class AdminFileStore:
             received_bytes=session_received,
         )
 
+    def peek_upload_session(self, upload_id: str) -> tuple[str, bool]:
+        """Return ``(target_path, force)`` for a live pending upload session (FIX-R1-02)."""
+        validated_id = _validate_upload_id(upload_id)
+        now = self._clock()
+        with self._upload_lock:
+            session_dir = self._session_dir(validated_id)
+            meta = self._load_session_meta_locked(session_dir)
+            if meta is None:
+                raise AdminFileNotFoundError(f"Upload session not found: '{validated_id}'.")
+            if now - float(meta["updated_at"]) >= self._upload_ttl_seconds:
+                _remove_upload_session_dir(session_dir)
+                raise AdminFileNotFoundError(f"Upload session expired: '{validated_id}'.")
+            return str(meta["target_path"]), bool(meta.get("force", False))
+
     def complete_upload(
         self,
         upload_id: str,

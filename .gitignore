@@ -41,6 +41,7 @@ deploy/run-coordinator.sh
 # Server Storage (keep directory structure via .gitkeep, ignore runtime content)
 app/storage/world_data/
 app/storage/blobs/
+app/storage/logs/
 app/storage/server_tunnel/
 app/storage/meta/session.json
 app/storage/meta/*

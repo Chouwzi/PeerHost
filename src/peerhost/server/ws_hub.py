@@ -31,7 +31,7 @@ import math
 import secrets
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -57,6 +57,7 @@ from peerhost.server.proxy import (
     ProxyPort,
     SlotAllocator,
     format_slot_name,
+    probe_tcp_backend,
 )
 from peerhost.server.rate_limit import RateLimiter, normalize_rate_limit_ip
 from peerhost.server.session_store import (
@@ -67,6 +68,7 @@ from peerhost.server.session_store import (
 from peerhost.shared.paths import (
     sanitize_terminal_text,
     validate_console_command,
+    validate_loopback_address,
     validate_safe_identifier,
 )
 from peerhost.shared.protocol import (
@@ -105,6 +107,9 @@ WS_DEFAULT_SUSPECT_SECONDS: float = 2.5
 WS_DEFAULT_DEAD_SECONDS: float = 5.0
 WS_DEFAULT_DISCONNECT_DEBOUNCE_SECONDS: float = 0.15
 WS_DEFAULT_FAILOVER_COOLDOWN_SECONDS: float = 60.0
+WS_DEFAULT_LIMBO_DRAIN_INTERVAL_SECONDS: float = 1.0
+WS_DEFAULT_LIMBO_DRAIN_MAX_BACKOFF_SECONDS: float = 5.0
+WS_LIMBO_DRAIN_MOVE_TIMEOUT_SECONDS: float = 5.0
 
 HANDOFF_DRAIN_TIMEOUT_SECONDS: float = 5.0
 HANDOFF_FLUSH_TIMEOUT_SECONDS: float = 15.0
@@ -295,6 +300,9 @@ class WsHub:
         flush_timeout_seconds: float = HANDOFF_FLUSH_TIMEOUT_SECONDS,
         promote_timeout_seconds: float = HANDOFF_PROMOTE_TIMEOUT_SECONDS,
         transfer_timeout_seconds: float = HANDOFF_TRANSFER_TIMEOUT_SECONDS,
+        backend_probe: Callable[[str], Awaitable[bool]] | None = None,
+        limbo_drain_interval_seconds: float = WS_DEFAULT_LIMBO_DRAIN_INTERVAL_SECONDS,
+        limbo_drain_max_backoff_seconds: float = WS_DEFAULT_LIMBO_DRAIN_MAX_BACKOFF_SECONDS,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if max_connections < 1:
@@ -317,6 +325,16 @@ class WsHub:
             raise ValueError("Must satisfy 0 < ping_interval, 0 < suspect_seconds < dead_seconds.")
         if disconnect_debounce_seconds < 0:
             raise ValueError("disconnect_debounce_seconds must be non-negative.")
+        if (
+            not math.isfinite(limbo_drain_interval_seconds)
+            or limbo_drain_interval_seconds <= 0
+            or not math.isfinite(limbo_drain_max_backoff_seconds)
+            or limbo_drain_max_backoff_seconds < limbo_drain_interval_seconds
+        ):
+            raise ValueError(
+                "limbo_drain_interval_seconds must be positive and <= "
+                "limbo_drain_max_backoff_seconds."
+            )
 
         self._session_store = session_store
         self._election = election
@@ -359,6 +377,11 @@ class WsHub:
         self._flush_timeout_seconds = flush_timeout_seconds
         self._promote_timeout_seconds = promote_timeout_seconds
         self._transfer_timeout_seconds = transfer_timeout_seconds
+        self._backend_probe: Callable[[str], Awaitable[bool]] = (
+            backend_probe if backend_probe is not None else probe_tcp_backend
+        )
+        self._limbo_drain_interval_seconds = limbo_drain_interval_seconds
+        self._limbo_drain_max_backoff_seconds = limbo_drain_max_backoff_seconds
         self._clock = clock if clock is not None else time.monotonic
 
         self._connections: dict[str, _PeerConnection] = {}
@@ -384,6 +407,11 @@ class WsHub:
         self._failover_lock = asyncio.Lock()
         self._handoff_state = HandoffStateResponse(phase="IDLE")
         self._monitor_task: asyncio.Task[None] | None = None
+        self._limbo_drain_task: asyncio.Task[None] | None = None
+        self._registered_slots: dict[str, str] = {}
+        self._active_host_slot: AllocatedSlot | None = None
+        self._limbo_drain_failures: int = 0
+        self._limbo_drain_next_attempt_at: float = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -442,6 +470,41 @@ class WsHub:
         await _safe_close(conn.websocket, code=code, reason=reason)
         return True
 
+    def _set_active_host_slot(self, slot: AllocatedSlot | None) -> None:
+        if slot is None:
+            self._active_host_slot = None
+            self._limbo_drain_failures = 0
+            self._limbo_drain_next_attempt_at = 0.0
+            return
+        if self._active_host_slot != slot:
+            self._active_host_slot = slot
+            self._limbo_drain_failures = 0
+            self._limbo_drain_next_attempt_at = 0.0
+
+    def _clear_active_host_slot_if_matches(
+        self,
+        *,
+        slot_name: str | None = None,
+        host_id: str | None = None,
+        expected_epoch: int | None = None,
+    ) -> None:
+        current = self._active_host_slot
+        if current is None:
+            return
+        if slot_name is not None and current.slot_name == slot_name:
+            self._set_active_host_slot(None)
+            return
+        if host_id is not None and current.host_id == host_id:
+            if expected_epoch is None or current.epoch == expected_epoch:
+                self._set_active_host_slot(None)
+            return
+        if (
+            host_id is None
+            and slot_name is None
+            and (expected_epoch is None or current.epoch == expected_epoch)
+        ):
+            self._set_active_host_slot(None)
+
     def demote_host(
         self,
         host_id: str | None = None,
@@ -449,6 +512,10 @@ class WsHub:
         expected_epoch: int | None = None,
     ) -> None:
         """Clear host privileges (``is_host``, ``host_epoch``, ``session_jti``) on WS sockets."""
+        self._clear_active_host_slot_if_matches(
+            host_id=host_id,
+            expected_epoch=expected_epoch,
+        )
         if host_id is not None:
             conn = self._connections.get(host_id)
             if conn is not None and (expected_epoch is None or conn.host_epoch == expected_epoch):
@@ -550,13 +617,18 @@ class WsHub:
         return self._election.rank(active_host_id, resolved_head, now=self._clock())
 
     async def register_host_slot(self, host_id: str, epoch: int) -> AllocatedSlot:
-        """Allocate and register a loopback proxy slot for ``(host_id, epoch)``."""
+        """Allocate and register a loopback proxy slot for ``(host_id, epoch)`` idempotently."""
         slot = self._slot_allocator.allocate(host_id, epoch)
+        if self._registered_slots.get(slot.slot_name) == slot.address:
+            self._set_active_host_slot(slot)
+            return slot
         try:
             await self._proxy.register_server(slot.slot_name, slot.address)
         except Exception:
             self._slot_allocator.release(slot.slot_name)
             raise
+        self._registered_slots[slot.slot_name] = slot.address
+        self._set_active_host_slot(slot)
         return slot
 
     async def release_host_slot(self, host_id: str, epoch: int) -> None:
@@ -569,8 +641,10 @@ class WsHub:
         try:
             await self._proxy.unregister_server(slot_name)
         except ProxyError as exc:
-            logger.warning("Proxy unregister_server(%r) failed: %s", slot_name, exc)
+            logger.warning("Proxy unregister_server(%r) failed: %r", slot_name, exc)
+        self._registered_slots.pop(slot_name, None)
         self._slot_allocator.release(slot_name)
+        self._clear_active_host_slot_if_matches(slot_name=slot_name)
 
     async def reconcile_stale_slots(
         self,
@@ -652,22 +726,33 @@ class WsHub:
         return released
 
     async def start(self) -> None:
-        """Start the periodic 1s heartbeat and suspect/dead failover monitor."""
-        if self.is_running:
-            return
-        self._monitor_task = asyncio.create_task(
-            self._monitor_loop(),
-            name="peerhost-ws-heartbeat",
-        )
+        """Start the periodic 1s heartbeat monitor and limbo-drain routing loop."""
+        if not self.is_running:
+            self._monitor_task = asyncio.create_task(
+                self._monitor_loop(),
+                name="peerhost-ws-heartbeat",
+            )
+        if self._limbo_drain_task is None or self._limbo_drain_task.done():
+            self._limbo_drain_task = asyncio.create_task(
+                self._limbo_drain_loop(),
+                name="peerhost-limbo-drain",
+            )
 
     async def stop(self) -> None:
-        """Stop the monitor loop, cancel debounce timers, and close all connected sockets."""
+        """Stop background loops, cancel debounce timers, and close all connected sockets."""
         monitor = self._monitor_task
         self._monitor_task = None
         if monitor is not None and not monitor.done():
             monitor.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await monitor
+
+        limbo_drain = self._limbo_drain_task
+        self._limbo_drain_task = None
+        if limbo_drain is not None and not limbo_drain.done():
+            limbo_drain.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await limbo_drain
 
         for timer in list(self._disconnect_timers.values()):
             timer.cancel()
@@ -707,6 +792,198 @@ class WsHub:
                 raise
             except Exception:
                 logger.exception("Unhandled error in WebSocket heartbeat monitor tick.")
+
+    async def _limbo_drain_loop(self) -> None:
+        while True:
+            await asyncio.sleep(self._limbo_drain_interval_seconds)
+            try:
+                await self.run_limbo_drain_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unhandled error in limbo-drain routing tick.")
+
+    def _limbo_drain_blocked_by_transition(self) -> bool:
+        return (
+            self._handoff_lock.locked()
+            or self._failover_lock.locked()
+            or self._handoff_state.phase not in ("IDLE", "COMPLETE", "ABORT")
+        )
+
+    def _schedule_limbo_drain_backoff(self, now: float) -> None:
+        self._limbo_drain_failures = min(self._limbo_drain_failures + 1, 8)
+        delay = min(
+            self._limbo_drain_interval_seconds * (2 ** (self._limbo_drain_failures - 1)),
+            self._limbo_drain_max_backoff_seconds,
+        )
+        self._limbo_drain_next_attempt_at = now + delay
+
+    async def _has_players_in_limbo(self) -> bool:
+        limbo_cf = self._limbo_server.casefold()
+        list_servers_fn = getattr(self._proxy, "list_servers", None)
+        if callable(list_servers_fn):
+            servers = await list_servers_fn()
+            if isinstance(servers, list):
+                saw_limbo = False
+                for srv in servers:
+                    name = getattr(srv, "name", "")
+                    if isinstance(name, str) and name.casefold() == limbo_cf:
+                        saw_limbo = True
+                        if int(getattr(srv, "players", 0)) > 0:
+                            return True
+                if saw_limbo:
+                    return False
+        players = await self._proxy.list_players()
+        return any(
+            not p.server or p.server.casefold() == limbo_cf
+            for p in players
+        )
+
+    async def _recover_active_host_slot(
+        self,
+        host_id: str,
+        epoch: int,
+    ) -> AllocatedSlot | None:
+        """Recover active Host slot after Coordinator restart from allocator or Gate ListServers."""
+        try:
+            expected_name = format_slot_name(host_id, epoch)
+        except ValueError:
+            return None
+
+        existing = self._slot_allocator.get(expected_name)
+        if existing is not None:
+            self._set_active_host_slot(existing)
+            return existing
+
+        list_servers_fn = getattr(self._proxy, "list_servers", None)
+        if not callable(list_servers_fn):
+            return None
+        try:
+            servers = await list_servers_fn()
+        except (ProxyError, TimeoutError):
+            return None
+        if not isinstance(servers, list):
+            return None
+        for srv in servers:
+            srv_name = getattr(srv, "name", "")
+            srv_addr = getattr(srv, "address", "")
+            if srv_name != expected_name or not isinstance(srv_addr, str):
+                continue
+            try:
+                host, port = validate_loopback_address(srv_addr)
+            except ValueError:
+                continue
+            base_port = self._slot_allocator.base_port
+            pool_end = base_port + self._slot_allocator.pool_size
+            if port < base_port or port >= pool_end:
+                logger.warning(
+                    "Ignoring recovered Gate slot %r on out-of-pool loopback port %d "
+                    "(allowed %d..%d).",
+                    expected_name,
+                    port,
+                    base_port,
+                    pool_end - 1,
+                )
+                continue
+            canonical_addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            try:
+                recovered = self._slot_allocator.restore(
+                    host_id,
+                    epoch,
+                    port,
+                    address=canonical_addr,
+                )
+            except (ProxyError, ValueError) as exc:
+                logger.warning(
+                    "Unable to restore recovered Gate slot %r (%r) into SlotAllocator: %r",
+                    expected_name,
+                    canonical_addr,
+                    exc,
+                )
+                continue
+            self._registered_slots[expected_name] = recovered.address
+            self._set_active_host_slot(recovered)
+            return recovered
+        return None
+
+    async def run_limbo_drain_tick(self) -> int:
+        """Route players waiting in Limbo onto the active ready Host backend slot.
+
+        Returns the number of players moved on this tick. Never runs while a
+        ``/handoff`` or dead-host failover transition is active, probes loopback
+        TCP readiness before transferring, and backs off smoothly if the backend
+        is not yet listening or players bounce back to Limbo.
+        """
+        if isinstance(self._proxy, NullProxyAdapter):
+            return 0
+        if self._limbo_drain_blocked_by_transition():
+            return 0
+
+        now = self._clock()
+        if now < self._limbo_drain_next_attempt_at:
+            return 0
+
+        detail = await self._session_store.get_active_session_detail()
+        if not detail["is_locked"] or not isinstance(detail["host_id"], str):
+            self._set_active_host_slot(None)
+            return 0
+
+        active_host_id: str = detail["host_id"]
+        active_epoch = int(detail["host_epoch"])
+        slot = self._active_host_slot
+        if slot is None or slot.host_id != active_host_id or slot.epoch != active_epoch:
+            slot = await self._recover_active_host_slot(active_host_id, active_epoch)
+            if slot is None:
+                self._set_active_host_slot(None)
+                return 0
+
+        conn = self._connections.get(slot.host_id)
+        if conn is not None and conn.suspect:
+            return 0
+
+        try:
+            waiting = await self._has_players_in_limbo()
+        except (ProxyError, TimeoutError) as exc:
+            logger.debug("Limbo-drain player check failed: %r", exc)
+            self._schedule_limbo_drain_backoff(now)
+            return 0
+
+        if not waiting:
+            self._limbo_drain_failures = 0
+            self._limbo_drain_next_attempt_at = 0.0
+            return 0
+
+        try:
+            ready = await self._backend_probe(slot.address)
+        except Exception as exc:
+            logger.debug("Backend TCP probe failed for %r: %r", slot.address, exc)
+            ready = False
+
+        if not ready:
+            self._schedule_limbo_drain_backoff(now)
+            return 0
+
+        if self._limbo_drain_blocked_by_transition() or self._active_host_slot != slot:
+            return 0
+
+        try:
+            moved = await asyncio.wait_for(
+                self._proxy.move_all_to_server(slot.slot_name),
+                timeout=WS_LIMBO_DRAIN_MOVE_TIMEOUT_SECONDS,
+            )
+        except (ProxyError, TimeoutError) as exc:
+            logger.warning(
+                "Limbo-drain move_all_to_server(%r) failed: %r",
+                slot.slot_name,
+                exc,
+            )
+            self._schedule_limbo_drain_backoff(self._clock())
+            return 0
+
+        # Schedule backoff using current clock: if limbo clears on next tick, failures reset to 0;
+        # if players stay/bounce back in limbo (e.g., whitelist/kick), delay grows exponentially.
+        self._schedule_limbo_drain_backoff(self._clock())
+        return moved
 
     def _schedule_close(self, conn: _PeerConnection, *, code: int, reason: str) -> None:
         if conn.closing:
@@ -1859,7 +2136,7 @@ class WsHub:
                     await self._proxy.move_all_to_server(self._limbo_server)
             except (ProxyError, TimeoutError) as exc:
                 logger.warning(
-                    "Proxy move_all_to_server(%r) failed during failover: %s",
+                    "Proxy move_all_to_server(%r) failed during failover: %r",
                     self._limbo_server,
                     exc,
                 )
@@ -2052,11 +2329,13 @@ class WsHub:
                 await self._proxy.unregister_server(target_slot_name)
             except ProxyError as exc:
                 logger.warning(
-                    "Proxy unregister_server(%r) failed during handoff abort: %s",
+                    "Proxy unregister_server(%r) failed during handoff abort: %r",
                     target_slot_name,
                     exc,
                 )
+            self._registered_slots.pop(target_slot_name, None)
             self._slot_allocator.release(target_slot_name)
+            self._clear_active_host_slot_if_matches(slot_name=target_slot_name)
 
         slots_to_release: list[tuple[str, int]] = []
         if release_source_slot and source_epoch is not None:
@@ -2283,7 +2562,7 @@ class WsHub:
             try:
                 await self._proxy.move_all_to_server(self._limbo_server)
             except ProxyError as exc:
-                logger.warning("Proxy drain to limbo failed during handoff: %s", exc)
+                logger.warning("Proxy drain to limbo failed during handoff: %r", exc)
 
             if not self.send_to_peer(
                 source_host_id,
@@ -2517,18 +2796,21 @@ class WsHub:
                     target_epoch=next_epoch_hint,
                 )
 
-            try:
-                await self._proxy.register_server(target_slot.slot_name, target_slot.address)
-            except ProxyError as exc:
-                return await self._abort_handoff_and_fence(
-                    f"Failed to register target backend slot: {exc}",
-                    source_host_id=source_host_id,
-                    target_host_id=resolved_target,
-                    target_slot_name=target_slot.slot_name,
-                    cooldown_target=False,
-                    source_epoch=source_epoch,
-                    target_epoch=actual_epoch,
-                )
+            if self._registered_slots.get(target_slot.slot_name) != target_slot.address:
+                try:
+                    await self._proxy.register_server(target_slot.slot_name, target_slot.address)
+                except ProxyError as exc:
+                    return await self._abort_handoff_and_fence(
+                        f"Failed to register target backend slot: {exc}",
+                        source_host_id=source_host_id,
+                        target_host_id=resolved_target,
+                        target_slot_name=target_slot.slot_name,
+                        cooldown_target=False,
+                        source_epoch=source_epoch,
+                        target_epoch=actual_epoch,
+                    )
+                self._registered_slots[target_slot.slot_name] = target_slot.address
+            self._set_active_host_slot(target_slot)
 
             # Phase 4: TRANSFERRING
             self._set_handoff_phase("TRANSFERRING", target_epoch=actual_epoch)
@@ -2542,7 +2824,7 @@ class WsHub:
                     with anyio.fail_after(WS_DEAD_HOST_LIMBO_MOVE_TIMEOUT_SECONDS):
                         await self._proxy.move_all_to_server(self._limbo_server)
                 return await self._abort_handoff_and_fence(
-                    f"Player transfer to target Host failed: {exc}",
+                    f"Player transfer to target Host failed: {exc or type(exc).__name__}",
                     source_host_id=source_host_id,
                     target_host_id=resolved_target,
                     target_slot_name=target_slot.slot_name,
@@ -2636,7 +2918,7 @@ class WsHub:
                         await self._proxy.move_all_to_server(self._limbo_server)
                 except (ProxyError, TimeoutError) as exc:
                     logger.warning(
-                        "Proxy move_all_to_server(%r) failed during Phase 5 handoff abort: %s",
+                        "Proxy move_all_to_server(%r) failed during Phase 5 handoff abort: %r",
                         self._limbo_server,
                         exc,
                     )

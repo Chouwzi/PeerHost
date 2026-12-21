@@ -42,7 +42,8 @@ from typing import Any, cast
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_JAVA_VERSIONS: frozenset[str] = frozenset({"17", "21"})
+ALLOWED_JAVA_VERSIONS: frozenset[str] = frozenset({"17", "21", "25"})
+_MAX_SYMLINK_HOPS: int = 40
 LOCALHOST_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 HASH_CHUNK_SIZE: int = 65536  # 64 KiB
 MAX_REL_PATH_LENGTH: int = 4096
@@ -634,8 +635,25 @@ def normalize_rel_path(relative_path: str) -> str:
     return normalized
 
 
+def _is_reparse_link(path: Path) -> bool:
+    """Return ``True`` for POSIX/Windows symlinks and Windows NTFS junctions."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        return bool(is_junction())
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        mount_point_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+        return bool(getattr(st, "st_reparse_tag", 0) == mount_point_tag)
+    return False
+
+
 def has_symlink_component(resolved_base: Path, normalized_rel: str) -> bool:
-    """Return ``True`` if any path segment under ``resolved_base`` is a symlink."""
+    """Return ``True`` if any path segment under ``resolved_base`` is a symlink or NTFS junction."""
     if not normalized_rel:
         return True
     current = resolved_base
@@ -644,11 +662,65 @@ def has_symlink_component(resolved_base: Path, normalized_rel: str) -> bool:
             return True
         current = current / segment
         try:
-            if current.is_symlink():
+            if _is_reparse_link(current):
                 return True
         except OSError:
             return True
     return False
+
+
+def _strip_windows_extended_prefix(raw_target: str) -> str:
+    if raw_target.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw_target[8:]
+    if raw_target.startswith("\\\\?\\"):
+        return raw_target[4:]
+    return raw_target
+
+
+def _check_no_symlink_loop(
+    resolved_base: Path,
+    normalized_rel: str,
+    relative_path: str,
+    *,
+    max_hops: int = _MAX_SYMLINK_HOPS,
+) -> None:
+    current = resolved_base
+    remaining = normalized_rel.split("/")
+    hops = 0
+    while remaining:
+        segment = remaining.pop(0)
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            current = current.parent
+            continue
+        nxt = current / segment
+        try:
+            is_link = _is_reparse_link(nxt)
+        except OSError as exc:
+            raise PathTraversalError(f"Cannot safely resolve path: {relative_path!r}") from exc
+        if not is_link:
+            current = nxt
+            continue
+        hops += 1
+        if hops > max_hops:
+            raise PathTraversalError(f"Symlink loop detected in path: {relative_path!r}")
+        try:
+            raw_target = os.readlink(nxt)
+        except OSError as exc:
+            raise PathTraversalError(f"Cannot safely resolve path: {relative_path!r}") from exc
+        target_path = Path(_strip_windows_extended_prefix(raw_target))
+        if target_path.is_absolute():
+            current = Path(target_path.anchor)
+            remaining = list(target_path.parts[1:]) + remaining
+        elif target_path.anchor:
+            if target_path.root:
+                current = Path(current.drive + target_path.anchor)
+                remaining = list(target_path.parts[1:]) + remaining
+            else:
+                raise PathTraversalError(f"Cannot safely resolve path: {relative_path!r}")
+        else:
+            remaining = list(target_path.parts) + remaining
 
 
 def resolve_within(
@@ -662,8 +734,11 @@ def resolve_within(
     try:
         resolved_base = base.resolve()
         candidate = resolved_base.joinpath(*normalized.split("/"))
-        if reject_symlinks and has_symlink_component(resolved_base, normalized):
+        has_symlink = has_symlink_component(resolved_base, normalized)
+        if reject_symlinks and has_symlink:
             raise PathTraversalError(f"Path contains a symlink component: {relative_path!r}")
+        if has_symlink:
+            _check_no_symlink_loop(resolved_base, normalized, relative_path)
         resolved_target = candidate.resolve()
     except PathTraversalError:
         raise
@@ -1936,7 +2011,7 @@ def setup_java(
     system_java_checker: Callable[[str], bool] | None = None,
     max_metadata_bytes: int | None = None,
 ) -> Path:
-    """Provision a verified Java runtime matching ``java_version`` (allowlist: 17, 21)."""
+    """Provision a verified Java runtime matching ``java_version`` (allowlist: 17, 21, 25)."""
     validated = validate_java_version(java_version)
     meta_limit = (
         DEFAULT_MAX_METADATA_JSON_BYTES if max_metadata_bytes is None else max_metadata_bytes
@@ -2692,6 +2767,124 @@ def _has_standalone_flag(argv: Sequence[str]) -> bool:
     return False
 
 
+_TUNNEL_PROVIDER_STEMS: dict[str, str] = {
+    "frp": "frpc",
+    "rathole": "rathole",
+    "cloudflared": "cloudflared",
+}
+_WINERROR_DEFENDER_PUA: frozenset[int] = frozenset({225, 226})
+
+
+def check_tunnel_binary(
+    runtime_dir: Path,
+    *,
+    provider: str = "frp",
+    expected_sha256: str | None = None,
+    which: Callable[[str], str | None] = shutil.which,
+    hasher: Callable[[Path], str] | None = None,
+) -> tuple[bool, str]:
+    """Verify local reverse-tunnel binary availability, SHA-256 pin, and Defender accessibility."""
+    norm_provider = provider.strip().lower() if isinstance(provider, str) else ""
+    if norm_provider not in {"frp", "rathole", "cloudflared", "none"}:
+        raise ValueError(
+            f"Unsupported tunnel provider {provider!r}; "
+            "expected frp, rathole, cloudflared, or none."
+        )
+
+    cleaned_pin: str | None = None
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str):
+            raise ValueError("expected_sha256 must be a string.")
+        stripped_pin = expected_sha256.strip().lower()
+        if stripped_pin:
+            if not is_valid_sha256(stripped_pin):
+                raise ValueError(
+                    "PEERHOST_TUNNEL_BIN_SHA256 must be a 64-character hexadecimal SHA-256 digest."
+                )
+            cleaned_pin = stripped_pin
+
+    if norm_provider == "none":
+        return (
+            True,
+            "Tunnel provider 'none' selected; no external tunnel binary required "
+            "(use WireGuard/Tailscale/LAN).",
+        )
+
+    stem = _TUNNEL_PROVIDER_STEMS[norm_provider]
+    exe_name = f"{stem}.exe" if sys.platform == "win32" else stem
+    resolved_runtime = runtime_dir.expanduser().resolve()
+
+    located: Path | None = None
+    for rel in (exe_name, f"{norm_provider}/{exe_name}"):
+        if has_symlink_component(resolved_runtime, rel):
+            return (False, f"Refusing symlinked {stem} binary under runtime_dir: {rel}")
+        candidate = resolved_runtime.joinpath(*rel.split("/"))
+        try:
+            st = os.lstat(candidate)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            located = candidate
+            break
+
+    if located is None:
+        found_in_path = which(exe_name) or which(stem)
+        if found_in_path:
+            path_candidate = Path(found_in_path)
+            try:
+                resolved_path = path_candidate.resolve(strict=True)
+                if stat.S_ISREG(resolved_path.stat().st_mode):
+                    located = resolved_path
+            except (OSError, RuntimeError):
+                located = None
+
+    if located is None:
+        return (
+            False,
+            f"Tunnel binary '{exe_name}' for provider '{norm_provider}' not found in "
+            f"'{resolved_runtime}' or PATH. Download the official release into "
+            f"'{resolved_runtime / exe_name}', verify its checksum and pin "
+            f"PEERHOST_TUNNEL_BIN_SHA256, or set PEERHOST_TUNNEL_PROVIDER=none. "
+            f"(Note: Windows Defender may quarantine official {exe_name} as PUA; verify "
+            f"its SHA-256 before adding a scoped exclusion in Windows Security.)",
+        )
+
+    hash_fn = sha256_file if hasher is None else hasher
+    try:
+        actual_sha = hash_fn(located).lower()
+    except OSError as exc:
+        winerror = getattr(exc, "winerror", None)
+        if winerror in _WINERROR_DEFENDER_PUA:
+            return (
+                False,
+                f"Blocked reading '{located}' by Windows Defender / SmartScreen "
+                f"(WinError {winerror}). Verify the official release checksum "
+                f"(`Get-FileHash '{located}' -Algorithm SHA256`), pin "
+                f"PEERHOST_TUNNEL_BIN_SHA256, allow the verified binary in Windows Security, "
+                f"or set PEERHOST_TUNNEL_PROVIDER=none.",
+            )
+        return (False, f"Unable to read tunnel binary '{located}': {exc}")
+
+    if cleaned_pin is not None:
+        if not verify_sha256(actual_sha, cleaned_pin):
+            return (
+                False,
+                f"Tunnel binary '{located}' SHA-256 mismatch: expected {cleaned_pin}, "
+                f"got {actual_sha}.",
+            )
+        return (
+            True,
+            f"Tunnel binary '{located}' OK (provider={norm_provider}, "
+            f"SHA-256 verified={actual_sha}).",
+        )
+
+    return (
+        True,
+        f"Tunnel binary '{located}' OK (provider={norm_provider}, SHA-256={actual_sha}; "
+        f"set PEERHOST_TUNNEL_BIN_SHA256={actual_sha} to pin).",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="launcher.py",
@@ -2711,6 +2904,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-update", action="store_true")
     parser.add_argument("--skip-deps", action="store_true")
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--check-tunnel", action="store_true")
+    parser.add_argument("--tunnel-provider", default=None)
+    parser.add_argument("--tunnel-bin-sha256", default=None)
     parser.add_argument(
         "--standalone",
         action="store_true",
@@ -2743,6 +2939,33 @@ def main(argv: Sequence[str] | None = None, *, standalone: bool = False) -> int:
             "secrets in process listings; set PEERHOST_API_KEY or configure api_key in "
             "launcher.json instead."
         )
+
+    if args.check_tunnel:
+        base_dir = (Path.cwd() if args.base_dir is None else args.base_dir).expanduser().resolve()
+        provider = (
+            args.tunnel_provider
+            if args.tunnel_provider is not None
+            else os.environ.get("PEERHOST_TUNNEL_PROVIDER", "frp")
+        )
+        expected_sha = (
+            args.tunnel_bin_sha256
+            if args.tunnel_bin_sha256 is not None
+            else os.environ.get("PEERHOST_TUNNEL_BIN_SHA256")
+        )
+        try:
+            ok, message = check_tunnel_binary(
+                base_dir / "runtime",
+                provider=provider,
+                expected_sha256=expected_sha,
+            )
+        except ValueError as exc:
+            logger.error("Invalid tunnel check options: %s", exc)
+            return 2
+        if ok:
+            logger.info("%s", message)
+            return 0
+        logger.error("%s", message)
+        return 1
 
     try:
         config = load_config(

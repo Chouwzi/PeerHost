@@ -62,6 +62,7 @@ from peerhost.client.config import ClientSettings
 from peerhost.client.game_server import (
     _WORLD_SAVED_LOG_RE,
     GameServerManager,
+    build_java_command,
     clear_java_verify_cache,
     verify_java_executable,
 )
@@ -1789,7 +1790,7 @@ class TestWave7BClientNetHardening:
         assert settings.frp_tls_trusted_ca_file == ca_path.as_posix()
         assert settings.standby_dummy_world == "peerhost_void_standby"
 
-        for bad in (
+        bad_values = [
             "ca.pem\nevil = true",
             "ca.pem\revil = true",
             "ca.pem\u2028evil",
@@ -1797,11 +1798,21 @@ class TestWave7BClientNetHardening:
             'ca"bad.pem',
             "ca[0].pem",
             "ca]0.pem",
-            "ca\\bad.pem",
             "{{.Envs.SECRET}}",
             "../escape.pem",
             "-flag.pem",
-        ):
+        ]
+        if os.name == "nt":
+            bad_values.extend(
+                [
+                    r"..\escape.pem",
+                    r"\\server\share\ca.pem",
+                    "ca\\bad.pem\\",
+                ]
+            )
+        else:
+            bad_values.append("ca\\bad.pem")
+        for bad in bad_values:
             with pytest.raises(ValueError, match="frp_tls_trusted_ca_file"):
                 ClientSettings.load(
                     base_dir=tmp_path,
@@ -3025,6 +3036,448 @@ class TestDifferentialReviewClientModuleFixes:
         # Stream is still open (no EOF sent yet); close cleanly.
         await queue.put(None)
         await response.aclose()
+
+
+
+class TestV3Track4And5Regressions:
+    def test_build_java_command_strips_zgenerational_on_jdk_24_plus(self, tmp_path: Path) -> None:
+        """BUG-V3-12: Strip removed -XX:+ZGenerational on JDK 24+/25 (JEP 490), keep -XX:+UseZGC."""
+        world = tmp_path / "world"
+        world.mkdir()
+        (world / "server.jar").write_bytes(b"jar")
+
+        cfg_25 = _make_world_config().model_copy(update={"java_version": "25"})
+        argv_25 = build_java_command(
+            cfg_25,
+            world,
+            "java",
+            extra_jvm_flags=["-XX:+UseZGC", "-XX:+ZGenerational"],
+        )
+        assert "-XX:+UseZGC" in argv_25
+        assert "-XX:+ZGenerational" not in argv_25
+
+        # Explicit java_major_version >= 24 overrides config.java_version="21".
+        cfg_21 = _make_world_config().model_copy(update={"java_version": "21"})
+        argv_override_24 = build_java_command(
+            cfg_21,
+            world,
+            "java",
+            extra_jvm_flags=["-XX:+UseZGC", "-XX:+ZGenerational"],
+            java_major_version=24,
+        )
+        assert "-XX:+UseZGC" in argv_override_24
+        assert "-XX:+ZGenerational" not in argv_override_24
+
+        # JDK 21 preserves -XX:+ZGenerational for backward compatibility.
+        argv_21 = build_java_command(
+            cfg_21,
+            world,
+            "java",
+            extra_jvm_flags=["-XX:+UseZGC", "-XX:+ZGenerational"],
+        )
+        assert "-XX:+UseZGC" in argv_21
+        assert "-XX:+ZGenerational" in argv_21
+
+        # Legacy start_command also strips -XX:+ZGenerational on JDK 24+/25.
+        legacy_25 = _make_world_config().model_copy(
+            update={
+                "java_version": "25",
+                "start_command": (
+                    "java -Xms4G -Xmx4G -XX:+UseZGC -XX:+ZGenerational -jar server.jar nogui"
+                ),
+            }
+        )
+        legacy_argv_25 = build_java_command(
+            legacy_25,
+            world,
+            "java",
+            allow_legacy_start_command=True,
+        )
+        assert "-XX:+UseZGC" in legacy_argv_25
+        assert "-XX:+ZGenerational" not in legacy_argv_25
+
+        legacy_21 = _make_world_config().model_copy(
+            update={
+                "java_version": "21",
+                "start_command": (
+                    "java -Xms4G -Xmx4G -XX:+UseZGC -XX:+ZGenerational -jar server.jar nogui"
+                ),
+            }
+        )
+        legacy_argv_21 = build_java_command(
+            legacy_21,
+            world,
+            "java",
+            allow_legacy_start_command=True,
+            java_major_version=21,
+        )
+        assert "-XX:+UseZGC" in legacy_argv_21
+        assert "-XX:+ZGenerational" in legacy_argv_21
+
+    async def test_game_server_start_probes_jdk25_and_strips_zgenerational(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """BUG-V3-12: GameServerManager.start strips -XX:+ZGenerational when actual JDK is 25."""
+        from peerhost.client import game_server as gs_mod
+
+        assert gs_mod.parse_java_major_version('openjdk version "25.0.5" 2026-10-20 LTS') == 25
+        assert gs_mod.parse_java_major_version('openjdk version "25" 2025-09-16 LTS') == 25
+        assert gs_mod.parse_java_major_version('openjdk version "21.0.4" 2024-07-16 LTS') == 21
+        assert gs_mod.parse_java_major_version('java version "1.8.0_401"') == 8
+        assert gs_mod.parse_java_major_version("not java") is None
+
+        world = tmp_path / "world"
+        world.mkdir()
+        (world / "server.jar").write_bytes(b"jar")
+
+        captured_argv: list[str] = []
+
+        class _DummyStream:
+            async def readline(self) -> bytes:
+                return b""
+
+        class _DummyProc:
+            pid = 42424
+            returncode: int | None = None
+            stdout = _DummyStream()
+            stderr = _DummyStream()
+            stdin = None
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        async def fake_detect_major(_java_path: str, **_kwargs: Any) -> int | None:
+            return 25
+
+        async def fake_exec(*cmd: str, **_kwargs: Any) -> _DummyProc:
+            captured_argv.extend(cmd)
+            return _DummyProc()
+
+        monkeypatch.setattr(gs_mod, "detect_java_major_version", fake_detect_major)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+        mgr = GameServerManager(world)
+        ok = await mgr.start(
+            _make_world_config().model_copy(update={"java_version": "21"}),
+            java_executable="java",
+            extra_jvm_flags=["-XX:+UseZGC", "-XX:+ZGenerational"],
+        )
+        assert ok is True
+        assert "-XX:+UseZGC" in captured_argv
+        assert "-XX:+ZGenerational" not in captured_argv
+        await mgr._cancel_drains()
+
+    def test_frp_tls_ca_windows_backslash_normalization_and_injection_guards(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """BUG-V3-03: Windows backslash CA paths normalize to POSIX without TOML injection."""
+        from pathlib import PureWindowsPath
+
+        # Test Windows normalization semantics explicitly even on POSIX CI
+        # without mutating global os.name (which breaks pathlib.Path on Linux).
+        monkeypatch.setattr("peerhost.client.config._is_windows_os", lambda: True)
+        monkeypatch.setattr("peerhost.client.tunnel._is_windows_os", lambda: True)
+
+        win_abs = r"C:\Users\alice\peerhost\frps-ca.pem"
+        normalized_abs = ClientSettings._validate_frp_tls_trusted_ca_file(win_abs)
+        assert normalized_abs == "C:/Users/alice/peerhost/frps-ca.pem"
+        assert "\\" not in normalized_abs
+
+        win_rel = r".\certs\frps-ca.pem"
+        normalized_rel = ClientSettings._validate_frp_tls_trusted_ca_file(win_rel)
+        assert normalized_rel == "certs/frps-ca.pem"
+        assert "\\" not in normalized_rel
+
+        assert (
+            ClientSettings._validate_frp_tls_trusted_ca_file(PureWindowsPath(win_abs))
+            == "C:/Users/alice/peerhost/frps-ca.pem"
+        )
+
+        # ClientTunnelManager also normalizes Windows str paths and emits backslash-free TOML.
+        mgr = ClientTunnelManager(
+            tmp_path / "world",
+            cache_dir=tmp_path / "cache",
+            provider="frp",
+            server_addr="vps.example.com:7000",
+            auth_token="clean-token",
+            trusted_ca_file=win_abs,
+        )
+        assert mgr._trusted_ca_file is not None
+        assert "\\" not in mgr._trusted_ca_file.as_posix()
+        rendered = render_frpc_toml(
+            server_addr="vps.example.com:7000",
+            auth_token="clean-token",
+            host_id="win-host",
+            epoch=1,
+            slot_port=25600,
+            trusted_ca_file=win_abs,
+        )
+        assert 'transport.tls.trustedCaFile = "C:/Users/alice/peerhost/frps-ca.pem"' in rendered
+        assert "\\" not in rendered
+
+        # Traversal, UNC, trailing slash, quotes, brackets, braces, control chars remain blocked.
+        for bad in (
+            r"..\escape.pem",
+            r"certs\..\escape.pem",
+            r"\\evil-smb\share\ca.pem",
+            "//evil-smb/share/ca.pem",
+            r'C:\Users\bob\"evil.pem',
+            r"C:\Users\bob\[bad]\ca.pem",
+            r"C:\Users\bob\{{.Envs.SECRET}}",
+            "C:\\Users\\bob\\ca.pem\\",
+            "C:\\Users\\bob\\ca.pem\nevil = true",
+            "-leading-dash\\ca.pem",
+        ):
+            with pytest.raises(ValueError, match="frp_tls_trusted_ca_file"):
+                ClientSettings._validate_frp_tls_trusted_ca_file(bad)
+
+        # On POSIX, backslashes remain strictly rejected.
+        monkeypatch.setattr("peerhost.client.config._is_windows_os", lambda: False)
+        with pytest.raises(ValueError, match="frp_tls_trusted_ca_file"):
+            ClientSettings._validate_frp_tls_trusted_ca_file(r"ca\bad.pem")
+
+    def test_client_settings_local_game_port_validation_and_env(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """BUG-V3-06: ClientSettings supports validated optional PEERHOST_LOCAL_GAME_PORT."""
+        default_cfg = ClientSettings.load(base_dir=tmp_path, server_url="https://coord.example.com")
+        assert default_cfg.local_game_port is None
+
+        monkeypatch.setenv("PEERHOST_LOCAL_GAME_PORT", "25566")
+        env_cfg = ClientSettings.load(base_dir=tmp_path, server_url="https://coord.example.com")
+        assert env_cfg.local_game_port == 25566
+
+        monkeypatch.setenv("PEERHOST_LOCAL_GAME_PORT", "   ")
+        blank_cfg = ClientSettings.load(base_dir=tmp_path, server_url="https://coord.example.com")
+        assert blank_cfg.local_game_port is None
+        monkeypatch.delenv("PEERHOST_LOCAL_GAME_PORT", raising=False)
+
+        for bad_port in (0, 80, 1023, 65536, -1, True, False, "abc"):
+            with pytest.raises(ValueError):
+                ClientSettings.load(
+                    base_dir=tmp_path,
+                    server_url="https://coord.example.com",
+                    local_game_port=bad_port,  # type: ignore[arg-type]
+                )
+
+    async def test_tunnel_spawn_and_hash_detect_winerror_225_defender_pua(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """BUG-V3-05: WinError 225 Defender PUA emits actionable guidance & cleans temp TOML."""
+        import logging
+
+        world = tmp_path / "world"
+        world.mkdir()
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        fake_frpc = runtime / ("frpc.exe" if sys.platform == "win32" else "frpc")
+        fake_frpc.write_bytes(b"fake-frpc-binary")
+        expected_sha = sha256_file(fake_frpc)
+        ca_file = tmp_path / "frps-ca.crt"
+        ca_file.write_text(
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+            encoding="utf-8",
+        )
+
+        def _make_winerror_225() -> OSError:
+            err = OSError(
+                22,
+                "Operation did not complete successfully because the file contains a virus "
+                "or potentially unwanted software",
+            )
+            err.winerror = 225  # type: ignore[attr-defined]
+            return err
+
+        async def _raise_225_spawn(*_args: Any, **_kwargs: Any) -> Any:
+            raise _make_winerror_225()
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _raise_225_spawn)
+
+        mgr = ClientTunnelManager(
+            world,
+            runtime_dir=runtime,
+            cache_dir=cache,
+            provider="frp",
+            server_addr="vps.example.com:7000",
+            auth_token="valid-token",
+            trusted_ca_file=ca_file,
+            tunnel_bin_sha256=expected_sha,
+            host_id="win-host",
+            epoch=7,
+            startup_grace_seconds=0.0,
+        )
+        with caplog.at_level(logging.ERROR):
+            started = await mgr.start_host_mode()
+        assert started is False
+        # Ephemeral TOML must be cleaned up on WinError 225 failure.
+        assert list(cache.glob("frpc-e*.toml")) == []
+        joined_spawn_logs = "\n".join(caplog.messages)
+        assert "WinError 225" in joined_spawn_logs
+        assert "Defender" in joined_spawn_logs
+        assert "PEERHOST_TUNNEL_BIN_SHA256" in joined_spawn_logs
+        assert "Get-FileHash" in joined_spawn_logs
+        assert "PEERHOST_TUNNEL_PROVIDER=none" in joined_spawn_logs
+
+        # Also detect WinError 225 when Defender blocks reading the binary during SHA-256 check.
+        caplog.clear()
+
+        def _raise_225_hash(_path: Path) -> str:
+            raise _make_winerror_225()
+
+        monkeypatch.setattr("peerhost.client.tunnel.sha256_file", _raise_225_hash)
+        with caplog.at_level(logging.ERROR):
+            verified = mgr._verify_executable_ready(fake_frpc)
+        assert verified is False
+        joined_hash_logs = "\n".join(caplog.messages)
+        assert "WinError 225" in joined_hash_logs
+        assert "Defender" in joined_hash_logs
+
+    def test_frp_tls_ca_blocks_drive_relative_dotdot_and_prestrip_control_chars(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SEC-R1-04: Reject drive-relative Windows paths, Windows '..', and pre-strip controls."""
+        from pathlib import PureWindowsPath
+
+        from peerhost.client.tunnel import _normalize_trusted_ca_path
+
+        for win_flag in (True, False):
+            monkeypatch.setattr("peerhost.client.config._is_windows_os", lambda f=win_flag: f)
+            monkeypatch.setattr("peerhost.client.tunnel._is_windows_os", lambda f=win_flag: f)
+
+            bad_inputs: list[str | PureWindowsPath] = [
+                r"C:..\evil.crt",
+                "C:../evil.crt",
+                "C:evil.crt",
+                "d:certs/ca.pem",
+                "C:",
+                PureWindowsPath(r"C:..\evil.crt"),
+                PureWindowsPath(r"C:evil.crt"),
+                "ca.pem\r\n",
+                "ca.pem\n",
+                "\tca.pem",
+                "\r\n",
+                "\n",
+                "\u2028ca.pem",
+                "ca.pem\u2029",
+                "C:\\Users\\alice\\ca.pem\r\n",
+            ]
+            for bad in bad_inputs:
+                with pytest.raises(ValueError, match="frp_tls_trusted_ca_file"):
+                    ClientSettings._validate_frp_tls_trusted_ca_file(bad)
+                with pytest.raises(ValueError, match="trusted_ca_file"):
+                    _normalize_trusted_ca_path(bad)
+                with pytest.raises(ValueError, match="trusted_ca_file"):
+                    render_frpc_toml(
+                        server_addr="vps.example.com:7000",
+                        auth_token="clean-token",
+                        host_id="win-host",
+                        epoch=1,
+                        slot_port=25600,
+                        trusted_ca_file=bad,
+                    )
+
+        # Valid paths with ASCII spaces still strip cleanly.
+        monkeypatch.setattr("peerhost.client.config._is_windows_os", lambda: True)
+        monkeypatch.setattr("peerhost.client.tunnel._is_windows_os", lambda: True)
+        assert ClientSettings._validate_frp_tls_trusted_ca_file("   ") == ""
+        assert _normalize_trusted_ca_path("   ") == ""
+        assert (
+            ClientSettings._validate_frp_tls_trusted_ca_file(r"  C:\Users\alice\frps-ca.pem  ")
+            == "C:/Users/alice/frps-ca.pem"
+        )
+        assert (
+            _normalize_trusted_ca_path(r"  C:\Users\alice\frps-ca.pem  ")
+            == "C:/Users/alice/frps-ca.pem"
+        )
+
+    async def test_tunnel_start_host_mode_serializes_concurrent_spawns(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """OBS-V3-01: Concurrent start_host_mode calls spawn exactly one tunnel process."""
+        world = tmp_path / "world"
+        world.mkdir()
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        ca_file = tmp_path / "ca.crt"
+        ca_file.write_text("DUMMY CA", encoding="utf-8")
+        fake_frpc = tmp_path / ("frpc.exe" if sys.platform == "win32" else "frpc")
+        fake_frpc.write_bytes(b"fake-binary")
+
+        mgr = ClientTunnelManager(
+            world,
+            cache_dir=cache,
+            provider="frp",
+            binary_path=fake_frpc,
+            server_addr="vps.example.com:7000",
+            auth_token="clean-token",
+            trusted_ca_file=ca_file,
+            host_id="host-race",
+            epoch=5,
+            slot_port=25611,
+            startup_grace_seconds=0.05,
+        )
+
+        spawned_pids: list[int] = []
+        stopped_pids: list[int] = []
+        next_pid = 1000
+
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.stdout = None
+                self.stderr = None
+
+            def terminate(self) -> None:
+                self.returncode = 0
+                stopped_pids.append(self.pid)
+
+            async def wait(self) -> int:
+                self.returncode = 0
+                return 0
+
+        async def _fake_create_subprocess_exec(*_args: Any, **_kwargs: Any) -> _FakeProc:
+            nonlocal next_pid
+            next_pid += 1
+            proc = _FakeProc(next_pid)
+            spawned_pids.append(proc.pid)
+            return proc
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+
+        results = await asyncio.gather(
+            mgr.start_host_mode(host_id="host-race", epoch=5, slot_port=25611),
+            mgr.start_host_mode(host_id="host-race", epoch=5, slot_port=25611),
+        )
+        try:
+            assert results == [True, True]
+            assert len(spawned_pids) == 1
+            assert mgr.is_host_running() is True
+            assert mgr._host is not None
+            assert mgr._host.process.pid == spawned_pids[0]
+        finally:
+            await mgr.stop_host()
+
+        assert stopped_pids == spawned_pids
+
+
+
+
 
 
 

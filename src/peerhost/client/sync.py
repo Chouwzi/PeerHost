@@ -1051,9 +1051,13 @@ def _verify_cold_entry_against_spec(
             actual_blake3, spec.blake3_hex
         ):
             return
-        # Server cold archives stream canonically compacted .mca files (and re-compress
-        # codec=1 canonical NBT chunks using ZLIB), whereas snapshots of fragmented Host
-        # regions or different ZLIB levels may record different byte sizes and digests.
+        # Server cold archives stream canonically compacted 4 KiB-aligned .mca files (and
+        # re-compress codec=1 canonical NBT chunks using ZLIB), whereas snapshots of fragmented
+        # Host regions, different ZLIB levels, or unpadded final sector tails (up to
+        # SECTOR_BYTES - 1 bytes smaller) may record different byte sizes and digests.
+        padded_expected_size = (
+            (spec.size_bytes + SECTOR_BYTES - 1) // SECTOR_BYTES
+        ) * SECTOR_BYTES
         if not spec.chunks:
             if written <= spec.size_bytes:
                 # F-17: Fragmented empty .mca (size_bytes >= 8192, chunks=[]) compacts to an
@@ -1071,7 +1075,7 @@ def _verify_cold_entry_against_spec(
                     ) from exc
                 if raw_mca == (b"\x00" * 8192):
                     return
-        elif has_canonical or written <= spec.size_bytes:
+        elif has_canonical or written <= padded_expected_size:
             try:
                 raw_mca = staged_path.read_bytes()
             except OSError as exc:

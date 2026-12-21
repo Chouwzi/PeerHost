@@ -119,7 +119,7 @@ export function OverviewView({
       : null;
 
   const gameAddress = infra?.tunnel.hostname
-    ? infra.tunnel.local_port && infra.tunnel.local_port !== 25565
+    ? !infra.proxy.enabled && infra.tunnel.local_port && infra.tunnel.local_port !== 25565
       ? `${infra.tunnel.hostname}:${infra.tunnel.local_port}`
       : infra.tunnel.hostname
     : "";

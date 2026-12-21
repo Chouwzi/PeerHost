@@ -142,6 +142,30 @@ def _read_level_name_from_properties(watch_dir: Path, *, default: str = "world")
         return default
 
 
+def _read_server_port_from_properties(watch_dir: Path, *, default: int = 25565) -> int:
+    """Best-effort validated ``server-port`` extraction from ``watch_dir/server.properties``."""
+    props_path = watch_dir / "server.properties"
+    try:
+        if props_path.is_symlink() or not props_path.is_file():
+            return default
+        raw = props_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return default
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, val = stripped.partition("=")
+        if sep and key.strip() == "server-port":
+            candidate = val.strip()
+            if candidate.isdigit():
+                port = int(candidate)
+                if 1024 <= port <= 65535:
+                    return port
+            return default
+    return default
+
+
 class ClientApp:
     """Top-level PeerHost client orchestrating Coordinator, Sync, Game Server, and Tunnel."""
 
@@ -265,6 +289,7 @@ class ClientApp:
         self._command_task: asyncio.Task[None] | None = None
 
         self._teardown_lock = asyncio.Lock()
+        self._hosting_start_lock = asyncio.Lock()
         self._snapshot_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
         self._handoff_lock = asyncio.Lock()
@@ -317,6 +342,7 @@ class ClientApp:
                 frp_require_trusted_ca=self._settings.frp_require_trusted_ca,
                 host_id=self._settings.host_id,
                 epoch=self._host_epoch,
+                local_game_port=self._resolve_local_game_port(),
                 process_tracker=self._process_tracker,
                 debug=self._settings.debug,
                 logger=self._ui.get_logger("peerhost.client.tunnel"),
@@ -1255,6 +1281,8 @@ class ClientApp:
                             "sync.",
                             exc.status_code,
                         )
+                        if self._hosting_started and self._watch_task is None:
+                            self._start_watch_task(token)
                         return
                     self._log.warning("[Snapshot] Periodic snapshot failed: %s", exc)
                 except SnapshotError as exc:
@@ -1278,6 +1306,11 @@ class ClientApp:
             self._settings.watch_dir,
             default="world",
         )
+
+    def _resolve_local_game_port(self) -> int:
+        if self._settings.local_game_port is not None:
+            return self._settings.local_game_port
+        return _read_server_port_from_properties(self._settings.watch_dir, default=25565)
 
     async def _recycle_prewarmed_standby_jvm(self, *, reason: str) -> bool:
         """Stop an idle prewarmed standby JVM so updated policy/plugins load cleanly on promote."""
@@ -1944,130 +1977,122 @@ class ClientApp:
         known_server_hashes: Mapping[str, str] | None = None,
     ) -> bool:
         """Idempotently start World sync watcher, Minecraft server, Host tunnel, and snapshots."""
-        if self._hosting_started:
-            return True
+        async with self._hosting_start_lock:
+            if self._hosting_started:
+                return True
 
-        prewarm = self._prewarm_task
-        self._prewarm_task = None
-        if prewarm is not None and prewarm is not asyncio.current_task():
-            if not prewarm.done():
-                prewarm.cancel()
-            await asyncio.gather(prewarm, return_exceptions=True)
+            prewarm = self._prewarm_task
+            self._prewarm_task = None
+            if prewarm is not None and prewarm is not asyncio.current_task():
+                if not prewarm.done():
+                    prewarm.cancel()
+                await asyncio.gather(prewarm, return_exceptions=True)
 
-        token = self._active_token or await anyio.to_thread.run_sync(self._token_store.load)
-        if not token:
-            self._log.error("[Client] Cannot start hosting services: missing session token.")
-            return False
-        self._active_token = token
-        self._sync_engine.set_expected_epoch(self._get_active_epoch())
+            token = self._active_token or await anyio.to_thread.run_sync(self._token_store.load)
+            if not token:
+                self._log.error("[Client] Cannot start hosting services: missing session token.")
+                return False
+            self._active_token = token
+            self._sync_engine.set_expected_epoch(self._get_active_epoch())
 
-        game_server, tunnel_manager = self._ensure_managers()
-        config = await self._refresh_world_config(force=False)
-        if config is None:
-            self._log.error("[Client] Cannot start hosting services without world config.")
-            return False
+            game_server, tunnel_manager = self._ensure_managers()
+            config = await self._refresh_world_config(force=False)
+            if config is None:
+                self._log.error("[Client] Cannot start hosting services without world config.")
+                return False
 
-        if not self._should_use_delta_snapshots():
-            try:
-                scan_report = await self._sync_engine.scan_and_upload(
-                    token,
-                    known_hashes=known_server_hashes,
-                    expected_epoch=self._get_active_epoch(),
-                    phase_name="Initial Upload",
-                )
-                if not scan_report.success:
-                    self._log.warning(
-                        "[Sync] Initial upload finished with %d failed file(s).",
-                        len(scan_report.failed),
+            if not self._should_use_delta_snapshots():
+                try:
+                    scan_report = await self._sync_engine.scan_and_upload(
+                        token,
+                        known_hashes=known_server_hashes,
+                        expected_epoch=self._get_active_epoch(),
+                        phase_name="Initial Upload",
                     )
-            except UnauthorizedError:
-                self._signal_hosting_lost(
-                    "initial upload unauthorized (401)",
-                    offline_mode=True,
-                    skip_session_release=True,
-                )
-                return False
-            except EpochStaleError as exc:
-                self._on_sync_epoch_stale(exc)
-                return False
+                    if not scan_report.success:
+                        self._log.warning(
+                            "[Sync] Initial upload finished with %d failed file(s).",
+                            len(scan_report.failed),
+                        )
+                except UnauthorizedError:
+                    self._signal_hosting_lost(
+                        "initial upload unauthorized (401)",
+                        offline_mode=True,
+                        skip_session_release=True,
+                    )
+                    return False
+                except EpochStaleError as exc:
+                    self._on_sync_epoch_stale(exc)
+                    return False
 
-        watch_kwargs: dict[str, Any] = {
-            "on_session_lost": lambda: self._signal_hosting_lost(
-                "watcher upload unauthorized (401)",
-                offline_mode=True,
-                skip_session_release=True,
-            ),
-            "on_epoch_stale": self._on_sync_epoch_stale,
-        }
-        if _supports_kwarg(self._sync_engine.watch_and_sync, "revert_only"):
-            watch_kwargs["revert_only"] = self._should_use_delta_snapshots
-
-        self._watch_stop_event = asyncio.Event()
-        self._watch_task = asyncio.create_task(
-            self._sync_engine.watch_and_sync(
-                token,
-                self._watch_stop_event,
-                **watch_kwargs,
-            ),
-            name="peerhost-sync-watch",
-        )
-
-        try:
-            if self._settings.standby_mode == "hot_paper" or (
-                self._standby_manager is not None and self._standby_manager.mode == "hot_paper"
+            interval = self._effective_snapshot_interval(config)
+            use_delta_snapshots = self._should_use_delta_snapshots() and interval > 0
+            if not use_delta_snapshots or _supports_kwarg(
+                self._sync_engine.watch_and_sync, "revert_only"
             ):
-                standby = self._ensure_standby_manager()
-                world_name = self._resolve_active_world_name()
-                mode_used = await standby.ensure_warm_or_fallback(
-                    game_server,
-                    config,
-                    world_name=world_name,
-                )
-                self._log.info(
-                    "[GameServer] Started world '%s' via %s.",
-                    world_name,
-                    mode_used,
-                )
+                self._start_watch_task(token)
             else:
-                await game_server.start(config)
-        except (StandbyError, CommandValidationError, FileNotFoundError, OSError) as exc:
-            self._log.error("[GameServer] Failed to start server: %s", exc)
-            return False
+                self._log.debug(
+                    "[Sync] V3 delta snapshots active; skipping concurrent v2 watch_and_sync loop."
+                )
 
-        if _supports_kwarg(tunnel_manager.start_host_mode, "epoch"):
-            tunnel_kwargs: dict[str, Any] = {
-                "host_id": self.host_id,
-                "epoch": self._host_epoch,
-                "slot_port": self._pending_slot_port,
-            }
-            if self._pending_slot_name is not None and _supports_kwarg(
-                tunnel_manager.start_host_mode, "slot_name"
-            ):
-                tunnel_kwargs["slot_name"] = self._pending_slot_name
-            tunnel_ok = await tunnel_manager.start_host_mode(**tunnel_kwargs)
-        else:
-            tunnel_ok = await tunnel_manager.start_host_mode()
-        self._pending_slot_port = None
-        self._pending_slot_name = None
-        if not tunnel_ok:
-            self._log.error("[Tunnel] Host tunnel failed to start.")
-            return False
+            try:
+                if self._settings.standby_mode == "hot_paper" or (
+                    self._standby_manager is not None and self._standby_manager.mode == "hot_paper"
+                ):
+                    standby = self._ensure_standby_manager()
+                    world_name = self._resolve_active_world_name()
+                    mode_used = await standby.ensure_warm_or_fallback(
+                        game_server,
+                        config,
+                        world_name=world_name,
+                    )
+                    self._log.info(
+                        "[GameServer] Started world '%s' via %s.",
+                        world_name,
+                        mode_used,
+                    )
+                else:
+                    await game_server.start(config)
+            except (StandbyError, CommandValidationError, FileNotFoundError, OSError) as exc:
+                self._log.error("[GameServer] Failed to start server: %s", exc)
+                return False
 
-        self._hosting_started = True
-        self._handoff_flushed = False
-        self._sync_ws_state()
+            if _supports_kwarg(tunnel_manager.start_host_mode, "epoch"):
+                tunnel_kwargs: dict[str, Any] = {
+                    "host_id": self.host_id,
+                    "epoch": self._host_epoch,
+                    "slot_port": self._pending_slot_port,
+                }
+                if self._pending_slot_name is not None and _supports_kwarg(
+                    tunnel_manager.start_host_mode, "slot_name"
+                ):
+                    tunnel_kwargs["slot_name"] = self._pending_slot_name
+                if _supports_kwarg(tunnel_manager.start_host_mode, "local_game_port"):
+                    tunnel_kwargs["local_game_port"] = self._resolve_local_game_port()
+                tunnel_ok = await tunnel_manager.start_host_mode(**tunnel_kwargs)
+            else:
+                tunnel_ok = await tunnel_manager.start_host_mode()
+            self._pending_slot_port = None
+            self._pending_slot_name = None
+            if not tunnel_ok:
+                self._log.error("[Tunnel] Host tunnel failed to start.")
+                return False
 
-        interval = self._effective_snapshot_interval(config)
-        if self._should_use_delta_snapshots() and interval > 0:
-            self._ensure_snapshot_manager()
-            self._snapshot_stop_event = asyncio.Event()
-            self._snapshot_task = asyncio.create_task(
-                self._run_snapshot_loop(token, float(interval)),
-                name="peerhost-snapshot-loop",
-            )
+            self._hosting_started = True
+            self._handoff_flushed = False
+            self._sync_ws_state()
 
-        self._log.info("[Client] Hosting services are active (epoch=%d).", self._host_epoch)
-        return True
+            if use_delta_snapshots and self._should_use_delta_snapshots():
+                self._ensure_snapshot_manager()
+                self._snapshot_stop_event = asyncio.Event()
+                self._snapshot_task = asyncio.create_task(
+                    self._run_snapshot_loop(token, float(interval)),
+                    name="peerhost-snapshot-loop",
+                )
+
+            self._log.info("[Client] Hosting services are active (epoch=%d).", self._host_epoch)
+            return True
 
     async def stop_hosting_services(
         self,
@@ -2247,6 +2272,29 @@ class ClientApp:
                     )
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self.stop(), timeout=max(0.5, exit_timeout + 1.0))
+
+    def _start_watch_task(self, token: str) -> None:
+        if self._watch_task is not None and not self._watch_task.done():
+            return
+        watch_kwargs: dict[str, Any] = {
+            "on_session_lost": lambda: self._signal_hosting_lost(
+                "watcher upload unauthorized (401)",
+                offline_mode=True,
+                skip_session_release=True,
+            ),
+            "on_epoch_stale": self._on_sync_epoch_stale,
+        }
+        if _supports_kwarg(self._sync_engine.watch_and_sync, "revert_only"):
+            watch_kwargs["revert_only"] = self._should_use_delta_snapshots
+        self._watch_stop_event = asyncio.Event()
+        self._watch_task = asyncio.create_task(
+            self._sync_engine.watch_and_sync(
+                token,
+                self._watch_stop_event,
+                **watch_kwargs,
+            ),
+            name="peerhost-sync-watch",
+        )
 
     async def _stop_watch_task(self) -> None:
         self._watch_stop_event.set()
